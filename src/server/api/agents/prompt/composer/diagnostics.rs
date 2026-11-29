@@ -63,7 +63,7 @@ pub(super) fn refusal(
         .position(|(a, b)| a != b);
     let normalized_match = normalized_body == normalized_expected;
     let collapsed_match = super::collapsed_paste(kind, text, expected);
-    let image_match = kind == AgentKind::Claude && super::lifted_images(text, expected, normalize)
+    let image_match = kind == AgentKind::Claude && super::lifted_images(text, expected, 0)
         || kind == AgentKind::Codex && super::codex_image_attachment(text, expected);
     let marker = match kind {
         AgentKind::Claude => '❯',

@@ -163,17 +163,12 @@ pub(super) fn observe_since_launch(
             osc_progress: "",
         },
     );
-    let normalize = |text: &str| {
-        text.chars()
-            .filter(|c| !c.is_whitespace())
-            .collect::<String>()
-    };
     let body = input_since_launch(kind, screen, cursor, pristine);
     let owned = body.as_deref().is_some_and(|body| {
         !body.is_empty()
-            && (normalize(body) == normalize(expected)
+            && (same_displayed_text(body, expected)
                 || collapsed_paste(kind, body, expected)
-                || kind == AgentKind::Claude && lifted_images(body, expected, normalize)
+                || kind == AgentKind::Claude && lifted_images(body, expected, 0)
                 || kind == AgentKind::Codex && codex_image_attachment(body, expected))
     });
     // A proven current composer retains ownership of its literal message text.
@@ -217,13 +212,34 @@ fn composer_frame(kind: AgentKind, screen: &str) -> bool {
         .is_some_and(|region| lines[region.start].trim_start().starts_with(marker))
 }
 
+fn same_displayed_text(left: &str, right: &str) -> bool {
+    left.chars()
+        .filter(|c| !c.is_whitespace())
+        .eq(right.chars().filter(|c| !c.is_whitespace()))
+}
+
+/// A stopped Claude turn can return the submitted paste inside a two-line
+/// `<pasted_content>` frame. The chip reveals only its line count, so callers
+/// must already have proved ownership through the unedited stop.
+fn claude_returned_framed_paste_chip(body: &str, expected: &str) -> bool {
+    const FRAME_NEWLINES: usize = 2;
+    if let Some(count) = pasted_text_count(body) {
+        let framed_lines = paste_newline_count(expected) + FRAME_NEWLINES;
+        // Claude can omit the paste's terminal line break from the returned
+        // frame while retaining the last line's trailing spaces.
+        return count == framed_lines
+            || (expected.ends_with(['\r', '\n']) && count == framed_lines - 1);
+    }
+    lifted_images(body, expected, FRAME_NEWLINES)
+}
+
 /// Claude Code shows a pasted line that is one quoted image path as a leading
 /// `[Image #N]` chip. The remaining text follows as typed, or as one collapsed
 /// `[Pasted text #N +K lines]` chip when it is long (live 2026-10-21: a
 /// developer message with an image was withdrawn as never shown, forever).
 /// The draft is ours only when every chip stands for one of our image lines
 /// and the rest is exactly our remaining text.
-fn lifted_images(body: &str, expected: &str, normalize: impl Fn(&str) -> String) -> bool {
+fn lifted_images(body: &str, expected: &str, frame_newlines: usize) -> bool {
     use crate::agents::providers::claude_code::hooks::{
         claude_lifted_images, claude_text_after_image_reads, split_quoted_attachment_lines,
     };
@@ -243,15 +259,17 @@ fn lifted_images(body: &str, expected: &str, normalize: impl Fn(&str) -> String)
             - text_lines;
         let captions = lifted - standalone;
         let failed = lifted - images;
-        let minimum = (text_lines + failed.saturating_sub(captions)).saturating_sub(1);
-        let maximum = (text_lines + failed.min(standalone)).saturating_sub(1);
+        let minimum =
+            (text_lines + failed.saturating_sub(captions)).saturating_sub(1) + frame_newlines;
+        let maximum = (text_lines + failed.min(standalone)).saturating_sub(1) + frame_newlines;
         if pasted_text_count(rest).is_some_and(|count| (minimum..=maximum).contains(&count)) {
             return true;
         }
     }
     claude_text_after_image_reads(images, rest, &expected).is_some_and(|text| {
-        normalize(&text) == normalize(&remaining)
-            || collapsed_paste(AgentKind::Claude, &text, &remaining)
+        (frame_newlines == 0 && same_displayed_text(&text, &remaining))
+            || pasted_text_count(&text)
+                .is_some_and(|count| count == paste_newline_count(&remaining) + frame_newlines)
     })
 }
 
@@ -327,17 +345,20 @@ pub(super) fn collapsed_paste(kind: AgentKind, body: &str, expected: &str) -> bo
     };
     // Installed provider renderers differ: Claude counts newline separators;
     // Cursor counts logical lines, including the first line.
-    let newlines = expected
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .matches('\n')
-        .count();
+    let newlines = paste_newline_count(expected);
     match kind {
         AgentKind::Claude => count == newlines,
         AgentKind::Cursor => count == newlines + 1,
         AgentKind::Antigravity => count == newlines || count == newlines + 1,
         _ => false,
     }
+}
+
+fn paste_newline_count(text: &str) -> usize {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .matches('\n')
+        .count()
 }
 
 fn pasted_text_count(body: &str) -> Option<usize> {

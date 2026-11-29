@@ -68,6 +68,52 @@ fn claude_aborted_image_cleanup_pins_the_remaining_chips() {
 }
 
 #[test]
+fn claude_aborted_framed_text_chip_accounts_for_lifted_images() {
+    let kind = AgentKind::Claude;
+    let payload = "[Bus message 6 from peer]\n\"/tmp/first.png\"\nline one\nline two";
+    let returned = screen(kind, "[Image #7][Pasted text #3 +4 lines]");
+    let mut matcher = AbortedMatcher::new(payload.into());
+    for (frame, unedited) in [
+        (returned.clone(), false),
+        (
+            screen(kind, "[Image #7] [Image #8][Pasted text #3 +4 lines]"),
+            true,
+        ),
+        (screen(kind, "[Image #7][Pasted text #3 +5 lines]"), true),
+    ] {
+        assert_eq!(
+            matcher.observe(kind, &frame, None, false, unedited),
+            InputObservation::Other,
+            "{frame}"
+        );
+    }
+    assert_eq!(
+        matcher.observe(kind, &returned, None, false, true),
+        InputObservation::Pending
+    );
+    assert_eq!(
+        matcher.observe(
+            kind,
+            &screen(kind, "[Pasted text #3 +4 lines]"),
+            None,
+            false,
+            true
+        ),
+        InputObservation::Pending
+    );
+    assert_eq!(
+        matcher.observe(
+            kind,
+            &screen(kind, "[Pasted text #4 +4 lines]"),
+            None,
+            false,
+            true
+        ),
+        InputObservation::Other
+    );
+}
+
+#[test]
 fn claude_aborted_paste_frame_requires_the_whole_unedited_return() {
     let payload = "Bus prompt\nline two";
     let framed =

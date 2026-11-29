@@ -80,6 +80,7 @@ impl AbortedMatcher {
                         .eq(self.normalized.chars())
                 });
             if framed
+                || (opaque && super::claude_returned_framed_paste_chip(&body, &self.payload))
                 || super::observe_since_launch(kind, screen, &self.payload, cursor, pristine)
                     == InputObservation::Pending
             {
