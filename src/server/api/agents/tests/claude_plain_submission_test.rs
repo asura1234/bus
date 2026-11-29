@@ -543,6 +543,102 @@ async fn claude_interrupt_chain_replays_framed_pastes_once_without_stashing() {
 }
 
 #[tokio::test]
+async fn claude_interrupt_chain_replays_collapsed_framed_pastes_without_stashing() {
+    let _env = IsolatedDraftEnv::new();
+    let kind = AgentKind::Claude;
+    let first = concat!(
+        "[Bus message 61035 from you (room 13389)]\n",
+        "onboarding on 1127 breaks after first step\n",
+        "it just goes to empty canvas after the first double tap\n",
+        "go investigate it on oppo and try to fix it ",
+    );
+    let second = concat!(
+        "[Bus message 61037 from you (room 13389)]\n",
+        "if you can pin the cause and test fix on real device you can auto-merge-pr with this",
+    );
+    let third = "[Bus message 61039 from you (room 13389)]\nReport the result.";
+
+    for first in [first.to_owned(), format!("{first}\n")] {
+        let (mut app, template, mut writes) = provider_fixture(kind, true, "");
+        let pane = app.state.workspaces[0].tabs[0].root_pane;
+        let agent = app.agent_info(0, pane).unwrap();
+        let stop = Method::AgentSendKeys(crate::protocol::api::schema::AgentSendKeysParams {
+            target: agent.pane_id,
+            keys: vec!["esc".into()],
+            expected_terminal_id: Some(agent.terminal_id),
+            expected_activity: None,
+            native_interrupt: None,
+        });
+        let mut submitted = String::new();
+        for (index, text) in [first.as_str(), second, third].into_iter().enumerate() {
+            let mut method = template.clone();
+            let Method::AgentPromptIfIdle(params) = &mut method else {
+                unreachable!();
+            };
+            params.text = text.into();
+            let replaying = index > 0;
+            let returned = if replaying {
+                let response = app.handle_api_request(Request {
+                    id: format!("stop-{index}"),
+                    method: stop.clone(),
+                });
+                assert!(response.contains("\"type\":\"ok\""), "{response}");
+                assert_eq!(next_write(&mut writes).await.as_ref(), b"\x1b");
+                // Claude's frame adds two delimiters. The recorded first
+                // frame excluded the final newline of the original paste.
+                let newlines = submitted
+                    .strip_suffix('\n')
+                    .unwrap_or(&submitted)
+                    .matches('\n')
+                    .count();
+                let returned = format!("[Pasted text #{} +{} lines]", index * 2, newlines + 2);
+                redraw(&app, kind, &returned);
+                params.discard_aborted_payload =
+                    Some(crate::protocol::api::schema::AbortedPayloadAction::Replay {
+                        replay: submitted.clone(),
+                    });
+                submitted = format!("{submitted}\n\n{text}");
+                Some(returned)
+            } else {
+                submitted = text.into();
+                None
+            };
+
+            let response = start(&mut app, method);
+            if let Some(returned) = returned {
+                assert_eq!(
+                    next_write(&mut writes).await.as_ref(),
+                    b"\x01",
+                    "{returned} must be cleared without Ctrl+S"
+                );
+                redraw(&app, kind, &returned);
+                assert_eq!(next_write(&mut writes).await.as_ref(), b"\x0b");
+                redraw(&app, kind, "");
+            }
+            assert_eq!(
+                next_write(&mut writes).await,
+                Bytes::from(format!("\x1b[200~{submitted}\x1b[201~"))
+            );
+            let newlines = submitted.matches('\n').count();
+            let pasted = format!("[Pasted text #{} +{newlines} lines]", index * 2 + 1);
+            redraw(&app, kind, &pasted);
+            assert_eq!(next_write(&mut writes).await.as_ref(), b"\r");
+            redraw(&app, kind, "");
+
+            let reply: serde_json::Value =
+                serde_json::from_str(&response.recv_timeout(WAIT).unwrap()).unwrap();
+            assert_eq!(reply["result"]["type"], "agent_prompted", "{reply}");
+            assert_eq!(
+                reply["result"]["discarded_aborted_payload"].as_bool(),
+                replaying.then_some(true),
+                "{reply}"
+            );
+            assert!(writes.try_recv().is_err(), "no additional composer writes");
+        }
+    }
+}
+
+#[tokio::test]
 async fn claude_interrupt_delivery_discards_returned_collapsed_payload() {
     let _env = IsolatedDraftEnv::new();
     claude_collapsed_interrupt(false).await;
@@ -563,7 +659,11 @@ async fn claude_collapsed_interrupt(typed_draft: bool) {
         "Include evidence with the report.",
     ]
     .join("\n");
-    let collapsed = "[Pasted text #12 +4 lines]";
+    let collapsed = if typed_draft {
+        "[Pasted text #12 +6 lines]"
+    } else {
+        "[Pasted text #12 +4 lines]"
+    };
     let kind = AgentKind::Claude;
     let (mut app, mut lead_method, mut writes) = provider_fixture(kind, true, "");
     let mut follow_method = lead_method.clone();
@@ -611,7 +711,11 @@ async fn claude_collapsed_interrupt(typed_draft: bool) {
     let Method::AgentPromptIfIdle(params) = &mut follow_method else {
         unreachable!();
     };
-    params.discard_aborted_payload = Some(aborted.into());
+    params.discard_aborted_payload = Some(if typed_draft {
+        crate::protocol::api::schema::AbortedPayloadAction::Replay { replay: aborted }
+    } else {
+        aborted.into()
+    });
     let response = start(&mut app, follow_method);
 
     let first_key = next_write(&mut writes).await;
