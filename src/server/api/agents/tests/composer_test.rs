@@ -2208,6 +2208,69 @@ fn agy_task_tray_keeps_the_framed_composer_available() {
 }
 
 #[test]
+fn agy_status_only_task_footer_preserves_composer_input() {
+    let agy = AgentKind::Antigravity;
+    let expected = "first line\nsecond line";
+    let framed_tray = include_str!("fixtures/agy_working_with_task_tray.txt")
+        .trim_end()
+        .rsplit_once('\n')
+        .unwrap()
+        .0;
+
+    for mode in ["auto", "plan", "accept-edits", "yolo"] {
+        let empty = format!(
+            "{framed_tray}\n                                                  {mode} · Gemini 4 Neon · high · 1 task(s) · /tasks\n"
+        );
+        assert_eq!(
+            observe(agy, &empty, expected),
+            InputObservation::Empty,
+            "{mode}"
+        );
+        assert_eq!(input(agy, &empty).as_deref(), Some(""), "{mode}");
+
+        let pasted = empty.replacen("\n>\n", "\n> first line\n  second line\n", 1);
+        assert_eq!(
+            observe(agy, &pasted, expected),
+            InputObservation::Pending,
+            "{mode}"
+        );
+        assert_eq!(input(agy, &pasted).as_deref(), Some(expected), "{mode}");
+        assert_eq!(
+            observe(agy, &pasted, "unrelated"),
+            InputObservation::Other,
+            "{mode}"
+        );
+    }
+
+    let rule = "─".repeat(40);
+    let footer = |status| format!("{rule}\n>\n{rule}\n{status}\n");
+    for status in [
+        "plan · Gemini 4 Neon · /tasks",
+        "yolo · Gemini 4 Neon · medium",
+    ] {
+        assert_eq!(
+            observe(agy, &footer(status), expected),
+            InputObservation::Empty
+        );
+        assert_eq!(input(agy, &footer(status)).as_deref(), Some(""));
+    }
+    for status in [
+        "custom · Gemini 4 Neon · high · 1 task(s) · /tasks",
+        "auto · unframed tool output",
+    ] {
+        assert_eq!(input(agy, &footer(status)), None);
+    }
+
+    let tray_only = include_str!("fixtures/agy_working_with_task_tray_no_composer.txt").replacen(
+        "? for shortcuts",
+        "               ",
+        1,
+    );
+    assert_eq!(input(agy, &tray_only), None);
+    assert_ne!(observe(agy, &tray_only, expected), InputObservation::Empty);
+}
+
+#[test]
 fn agy_task_tray_alone_or_live_permission_has_no_submittable_composer() {
     use crate::terminal::runtime::SubmissionInspector;
 
