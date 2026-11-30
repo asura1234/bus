@@ -53,6 +53,7 @@ pub(crate) use agents::{
     is_launch_wait_error, AGENT_WAITING_FOR_HOOKS, AGENT_WAITING_FOR_TERMINAL,
 };
 pub(crate) use attention::{AttentionDelivery, AttentionOrigin};
+pub(crate) use callbacks::AWAITING_TURN_OWNERSHIP_PROOF;
 pub(crate) use developer_notifications::{developer_alerts, new_developer_notifications};
 pub(crate) use error::{
     is_recipient_deleted_refusal, recipient_deleted_message, ModelError, RECIPIENT_DELETED_REFUSAL,

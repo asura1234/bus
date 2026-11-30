@@ -1,7 +1,9 @@
 use super::{BusUi, Pending};
 use crate::messaging::{
     coordinator::BusCommand,
-    model::{AgentId, BusState, Request, RequestId, RoomId},
+    model::{
+        AgentId, BusState, Request, RequestId, RequestPhase, RoomId, AWAITING_TURN_OWNERSHIP_PROOF,
+    },
 };
 use std::collections::BTreeMap;
 
@@ -21,6 +23,12 @@ pub(super) struct RequestNotices {
 
 impl RequestNotices {
     fn from_request(request: &Request) -> Option<Self> {
+        if request.phase == RequestPhase::Submitting
+            && request.failure_reason.is_none()
+            && request.submission_error.as_deref() == Some(AWAITING_TURN_OWNERSHIP_PROOF)
+        {
+            return None;
+        }
         (request.failure_reason.is_some() || request.submission_error.is_some()).then(|| Self {
             reason: request.failure_reason.clone(),
             detail: request.submission_error.clone(),
