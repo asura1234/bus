@@ -1,4 +1,4 @@
-//! Status polls must not lose their caller's deadline behind queued work.
+//! Control reads must not lose their caller's deadline behind queued work.
 use super::super::{mpsc, BusCommand, RoomId};
 use super::command_queue::{next_command, STATUS_POLL_MAX_WAIT, STATUS_POLL_OVERTAKES};
 use crate::messaging::control::{server::ControlCall, Request};
@@ -8,9 +8,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// A follower's `message.status` read. Only a transport-dispatched call
-/// carries a deadline; direct callers leave it out.
 fn poll(id: u64, waited: Duration) -> (u64, BusCommand) {
+    read(id, "message.status", waited)
+}
+
+/// Model a read dispatched by the control transport, with a reply deadline.
+fn read(id: u64, method: &str, waited: Duration) -> (u64, BusCommand) {
     let (reply, _) = mpsc::sync_channel(1);
     let deadline =
         Some(Instant::now() + Duration::from_secs(15) - waited.min(Duration::from_secs(14)));
@@ -18,8 +21,8 @@ fn poll(id: u64, waited: Duration) -> (u64, BusCommand) {
         id,
         BusCommand::Control(ControlCall {
             request: Request {
-                id: format!("poll-{id}"),
-                method: "message.status".into(),
+                id: format!("read-{id}"),
+                method: method.into(),
                 params: json!({"message": "1"}),
             },
             reply,
@@ -80,6 +83,52 @@ fn serve(
 }
 
 #[test]
+fn an_interactive_read_keeps_its_place_in_a_draft_burst() {
+    let mut commands = vec![
+        poll(0, Duration::ZERO),
+        draft(1),
+        read(2, "agent.read", Duration::ZERO),
+    ];
+    commands.extend((3..=22).map(draft));
+    let commands = queued(commands);
+    let mut pending = VecDeque::new();
+    let mut overtakes = 0;
+
+    let served = serve(&commands, &mut pending, &mut overtakes, 23);
+    assert_eq!(&served[..2], [1, 2]);
+    assert_eq!(
+        served.into_iter().filter(|id| *id != 0).collect::<Vec<_>>(),
+        (1..=22).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn an_aged_interactive_read_runs_before_earlier_ui_commands() {
+    let commands = queued([
+        draft(1),
+        poll(2, Duration::ZERO),
+        draft(3),
+        read(4, "state", STATUS_POLL_MAX_WAIT),
+    ]);
+    let mut pending = VecDeque::new();
+    let mut overtakes = 0;
+
+    assert_eq!(serve(&commands, &mut pending, &mut overtakes, 1), [4]);
+}
+
+#[test]
+fn an_aged_interactive_read_respects_the_status_poll_budget() {
+    let commands = queued([
+        read(1, "state", STATUS_POLL_MAX_WAIT),
+        poll(2, Duration::ZERO),
+    ]);
+    let mut pending = VecDeque::new();
+    let mut overtakes = STATUS_POLL_OVERTAKES;
+
+    assert_eq!(serve(&commands, &mut pending, &mut overtakes, 2), [2, 1]);
+}
+
+#[test]
 fn a_status_poll_runs_within_the_overtake_budget_behind_ui_commands() {
     let mut commands = vec![poll(1, Duration::ZERO)];
     commands.extend((2..=20).map(draft));
@@ -123,6 +172,19 @@ fn a_status_poll_does_not_jump_a_mutation_queued_before_it() {
         [2, 1],
         "the mutation keeps its place; the poll runs next"
     );
+}
+
+#[test]
+fn an_aged_interactive_read_does_not_jump_a_mutation() {
+    let commands = queued([
+        mutation(1),
+        draft(2),
+        read(3, "history", STATUS_POLL_MAX_WAIT),
+    ]);
+    let mut pending = VecDeque::new();
+    let mut overtakes = 0;
+
+    assert_eq!(serve(&commands, &mut pending, &mut overtakes, 3), [1, 3, 2]);
 }
 
 #[test]
