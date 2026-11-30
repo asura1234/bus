@@ -8,6 +8,9 @@ use super::{
 mod callback_latency;
 mod kimi;
 
+pub(crate) const AWAITING_TURN_OWNERSHIP_PROOF: &str =
+    "Provider turn ended without claiming this input; awaiting turn ownership proof.";
+
 impl BusState {
     pub(crate) fn retire_unstarted_claude_session(
         &mut self,
@@ -613,10 +616,9 @@ impl BusState {
             if let Some(member) = self.requests.get_mut(member) {
                 member.phase = RequestPhase::Submitting;
                 member.uncertain_outcome = true;
-                member.submission_error.get_or_insert_with(|| {
-                    "Provider turn ended without claiming this input; awaiting turn ownership proof."
-                        .into()
-                });
+                member
+                    .submission_error
+                    .get_or_insert_with(|| AWAITING_TURN_OWNERSHIP_PROOF.into());
             }
         }
         for member in members {

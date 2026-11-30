@@ -199,6 +199,85 @@ fn agy_steered_prompt_after_empty_planner_step_reconciles_from_transcript_23176(
 }
 
 #[test]
+fn agy_stop_recovers_follow_up_turn_before_idle() {
+    let mut fixture = agy_fixture_for_session(SESSION_23176);
+    let lead = fixture.send("original request", false);
+    fixture.deliver();
+    let lead_payload = fixture.typed().last().unwrap().0.clone();
+    let user = |step, prompt: &str| {
+        json!({
+            "step_index": step,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": format!("<USER_REQUEST>\n{prompt}\n</USER_REQUEST>"),
+        })
+    };
+    let planner = |step, content: &str, tool_calls: Value| {
+        json!({
+            "step_index": step,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": content,
+            "tool_calls": tool_calls,
+        })
+    };
+    let mut rows = vec![user(6, &lead_payload)];
+    let transcript = write_transcript(&fixture, SESSION_23176, &rows);
+    record_agy_pre_invocation(&fixture, SESSION_23176, 6, 0, &lead_payload, &transcript);
+    fixture.consume();
+    fixture.status(RuntimeStatus::Working);
+    rows.push(planner(279, "original answer", json!([])));
+
+    let mut steered = Vec::new();
+    for (step, text) in [
+        (280, "first follow-up"),
+        (297, "second follow-up"),
+        (300, "third follow-up"),
+    ] {
+        let id = fixture.send(text, false);
+        fixture.deliver();
+        let payload = fixture.typed().last().unwrap().0.clone();
+        assert_eq!(fixture.request(id).group, Some(lead));
+        assert!(!fixture.request(id).trusted_start_bound);
+        rows.push(user(step, &payload));
+        if step != 300 {
+            rows.push(planner(step + 1, "", json!([{"name": "shell"}])));
+        }
+        record_agy_pre_invocation(&fixture, SESSION_23176, step, 9, &payload, &transcript);
+        steered.push(id);
+    }
+    rows.push(planner(301, "shared follow-up answer", json!([])));
+    write_transcript(&fixture, SESSION_23176, &rows);
+    record_agy_stop(&fixture, SESSION_23176, &transcript);
+    let spool = fixture.dir.join("callbacks/launch");
+    fixture
+        .worker
+        .consume_callbacks(fixture.agent, &spool)
+        .unwrap();
+
+    let owner = fixture.worker.state.agent(fixture.agent).unwrap();
+    assert_eq!(owner.status, RuntimeStatus::Working);
+    assert_eq!(fixture.request(lead).phase, RequestPhase::Completed);
+    assert_eq!(fixture.reply(lead).as_deref(), Some("original answer"));
+    for id in steered {
+        let request = fixture.request(id);
+        assert_eq!(request.phase, RequestPhase::Completed, "{request:?}");
+        assert_eq!(request.provider_turn_id.as_deref(), Some("280"));
+        assert_eq!(
+            fixture.reply(id).as_deref(),
+            Some("shared follow-up answer")
+        );
+        assert!(request.trusted_start_bound);
+        assert!(!request.uncertain_outcome);
+        assert_eq!(request.submission_error, None);
+    }
+    assert_eq!(owner.current_request, None);
+    assert!(fixture.request(lead).pending_final.is_none());
+}
+
+#[test]
 fn agy_confirmed_unbound_prompt_binds_and_settles_on_stop_without_prior_pre_invocation() {
     let mut fixture = agy_fixture_for_session(SESSION_23176);
 
@@ -296,6 +375,8 @@ fn agy_neighbour_ownership_failure_before_any_input_never_binds_another_turn() {
     // Stop fires for turn 6 ONLY; transcript has no step for `unreceived`.
     record_agy_stop(&fixture, SESSION_23176, &transcript);
     fixture.consume();
+    assert_eq!(fixture.request(unreceived).phase, RequestPhase::Submitting);
+    assert_eq!(fixture.request(unreceived).failure_reason, None);
     fixture.status(RuntimeStatus::Idle);
     fixture.worker.settle_requests().unwrap();
 

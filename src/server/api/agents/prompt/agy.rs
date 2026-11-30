@@ -118,6 +118,24 @@ fn is_mode_placeholder(text: &str) -> bool {
     })
 }
 
+fn is_agy_footer(footer: &str) -> bool {
+    if footer.starts_with("? for shortcuts") || footer.starts_with("esc to cancel") {
+        return true;
+    }
+    // Between model calls, AGY can render only its right-aligned status.
+    let Some((mode, details)) = footer.split_once(" · ") else {
+        return false;
+    };
+    matches!(mode, "auto" | "plan" | "accept-edits" | "yolo")
+        && details.split_once(" · ").is_some_and(|(model, status)| {
+            !model.is_empty()
+                && (matches!(
+                    status,
+                    "minimal" | "low" | "medium" | "high" | "max" | "/tasks"
+                ) || status.ends_with(" · /tasks"))
+        })
+}
+
 fn rows_from_styled(
     styled: &[Vec<super::StyledChar>],
     plain_lines: &[String],
@@ -128,7 +146,7 @@ fn rows_from_styled(
         .iter()
         .find(|line| !line.trim().is_empty())
         .map(|line| line.trim().to_ascii_lowercase())?;
-    if !footer.starts_with("? for shortcuts") && !footer.starts_with("esc to cancel") {
+    if !is_agy_footer(&footer) {
         return None;
     }
     // The background task tray sits between the composer and status bar.

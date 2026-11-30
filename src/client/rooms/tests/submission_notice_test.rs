@@ -1409,6 +1409,81 @@ fn tui_error_text_hidden_envelopes_and_cache_never_enter_composer_recall() {
 }
 
 #[test]
+fn pending_steering_warns_only_after_terminal_abandonment() {
+    let (mut ui, room, agent, lead) = submitting();
+    let mut snapshot = (*ui.snapshot).clone();
+    let state = &mut snapshot.state;
+    confirm_and_bind(state, lead, agent, 1, "turn");
+    state
+        .observe_status(agent, RuntimeStatus::Working, 1002)
+        .unwrap();
+    state.set_draft_text(room, "steered follow-up").unwrap();
+    let steering = state.submit_draft(room, 1003).unwrap()[0];
+    state.begin_steering(steering, lead).unwrap();
+    state
+        .record_steering(
+            steering,
+            SubmissionOutcome::Confirmed {
+                provider_session_id: Some("session".into()),
+                provider_turn_id: None,
+            },
+        )
+        .unwrap();
+    let payload = state.render_request_payload(lead).unwrap();
+    assert_eq!(
+        state.accept_callback(ProviderCallback::final_event(
+            "steering-lead-final",
+            2,
+            agent,
+            "launch",
+            "session",
+            "turn",
+            &payload,
+            "lead answer",
+        )),
+        CallbackDisposition::AcceptedPendingSettlement
+    );
+    let pending = state.request(steering).unwrap();
+    assert_eq!(pending.phase, RequestPhase::Submitting);
+    assert_eq!(pending.failure_reason, None);
+    assert_eq!(
+        pending.submission_error.as_deref(),
+        Some("Provider turn ended without claiming this input; awaiting turn ownership proof.")
+    );
+    let capture = crate::utils::logging::test_capture::Capture::default();
+    capture.run(|| {
+        snapshot.revision += 1;
+        ui.receive_snapshot(Arc::new(snapshot.clone()));
+    });
+    assert!(
+        !capture.text().contains("bus.request.failed"),
+        "{}",
+        capture.text()
+    );
+
+    snapshot
+        .state
+        .observe_status(agent, RuntimeStatus::Idle, 1004)
+        .unwrap();
+    assert!(snapshot
+        .state
+        .settle_unclaimed_steering(agent, 1004, |_| None));
+    assert_eq!(
+        snapshot.state.request(steering).unwrap().phase,
+        RequestPhase::Abandoned
+    );
+    capture.run(|| {
+        snapshot.revision += 1;
+        ui.receive_snapshot(Arc::new(snapshot.clone()));
+        snapshot.revision += 1;
+        ui.receive_snapshot(Arc::new(snapshot));
+    });
+    let log = capture.text();
+    assert_eq!(log.matches("bus.request.failed").count(), 1, "{log}");
+    assert!(log.contains("submission_unconfirmed"), "{log}");
+}
+
+#[test]
 fn tui_error_text_uncertain_steering_retains_native_detail_in_log_only() {
     const CAUSE: &str = "STEERING_NATIVE_FAILURE_DETAIL_SENTINEL";
     let (mut ui, room, agent, lead) = submitting();
