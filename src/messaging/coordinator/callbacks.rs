@@ -705,9 +705,13 @@ impl Worker {
                 return Ok(CallbackFlow::Stop);
             }
             state.record_claude_session_turn(id);
-            let disposition = self.apply_request_callback(id, &mut state, callback)?;
-            if disposition.is_none() {
+            let Some(disposition) = self.apply_request_callback(id, &mut state, callback)? else {
                 return Ok(CallbackFlow::Next);
+            };
+            if record.manifest.provider == Provider::Agy
+                && disposition == CallbackDisposition::AcceptedPendingSettlement
+            {
+                self.recover_agy_steering(id, &mut state, crate::messaging::storage::io::now_ms());
             }
         }
         self.save_callback_state(state)?;

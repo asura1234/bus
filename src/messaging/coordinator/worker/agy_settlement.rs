@@ -1,4 +1,5 @@
 //! Read AGY transcript evidence before settling an unclaimed or unbound request.
+use super::Worker;
 use crate::agents::providers::agy::completion::{
     find_turn_for_prompt, read_turn_completion, TurnResolution,
 };
@@ -6,6 +7,27 @@ use crate::messaging::model::{
     AgentId, BusState, Provider, RecordedTurnEnd, Request, RequestPhase, RoomAgent,
 };
 use std::path::{Path, PathBuf};
+
+impl Worker {
+    pub(in crate::messaging::coordinator) fn recover_agy_steering(
+        &self,
+        agent: AgentId,
+        state: &mut BusState,
+        now_ms: u64,
+    ) {
+        let Some((session, transcript)) = self.agy_transcripts.get(&agent) else {
+            return;
+        };
+        let owner_session = state
+            .agent(agent)
+            .and_then(|owner| owner.runtime_identity.session_id.as_deref());
+        if owner_session == Some(session.as_str()) {
+            state.recover_pending_steered_answers(agent, now_ms, |state, request| {
+                recorded_agy_end(state, transcript, request)
+            });
+        }
+    }
+}
 
 pub(super) fn state_provider_is_agy(state: &BusState, agent: AgentId) -> bool {
     state
