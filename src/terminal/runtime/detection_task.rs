@@ -641,16 +641,8 @@ impl DetectionTask {
             screen_detection = adjusted;
         }
         if !process_exited {
-            let grok_scrollback = agent == Some(AgentKind::Grok)
-                && crate::agents::grok_surface::scrollback_has_composer(&content);
-            screen_detection = self.obligation_detection(
-                status,
-                agent,
-                screen_detection,
-                has_obligation,
-                grok_scrollback,
-                now,
-            );
+            screen_detection =
+                self.obligation_detection(status, agent, screen_detection, has_obligation, now);
         }
         let decision = decide_screen_detection_publish(
             ScreenDetectionPublishInput {
@@ -676,7 +668,6 @@ impl DetectionTask {
         agent: Option<AgentKind>,
         screen_detection: crate::agents::AgentDetection,
         has_obligation: bool,
-        grok_scrollback: bool,
         now: Instant,
     ) -> crate::agents::AgentDetection {
         let screen = self.terminal.active_ansi();
@@ -688,7 +679,8 @@ impl DetectionTask {
             .detection_context
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let ready = grok_scrollback
+        let ready = (agent == Some(AgentKind::Grok)
+            && agents::grok_surface::scrollback_has_composer(&status.last_detection_text))
             || context
                 .ready(agent, &screen, cursor)
                 .unwrap_or(screen_detection.visible_idle);
