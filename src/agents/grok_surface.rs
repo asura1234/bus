@@ -53,6 +53,43 @@ fn plain_box(line: &str) -> bool {
             .all(|c| matches!(c, '─' | '╭' | '╮' | '╰' | '╯' | '┌' | '┐' | '└' | '┘'))
 }
 
+/// In scrollback focus, Space hands the keyboard back to the composer.
+/// This proves the composer is present for lifecycle detection only.
+pub(crate) fn scrollback_has_composer(screen: &str) -> bool {
+    let mut rows = screen
+        .lines()
+        .map(str::trim)
+        .filter(|row| !row.is_empty())
+        .rev();
+    let Some(footer) = rows.next() else {
+        return false;
+    };
+    let mut bindings = footer.split(['│', '|']).map(str::trim);
+    if bindings.next() != Some("Space:prompt")
+        || !matches!(
+            bindings.next_back(),
+            Some("Ctrl+.:shortcuts" | "Ctrl+x:shortcuts")
+        )
+        || !rows.next().is_some_and(labeled_grok_border)
+    {
+        return false;
+    }
+    while let Some(row) = rows.next() {
+        let Some(body) = row
+            .strip_prefix('│')
+            .and_then(|inner| inner.strip_suffix('│'))
+        else {
+            return false;
+        };
+        if body.trim_start().starts_with('❯') {
+            return rows
+                .next()
+                .is_some_and(|top| top.starts_with('╭') && top.ends_with('╮') && plain_box(top));
+        }
+    }
+    false
+}
+
 /// A labelled bottom rule is a composer only for `Grok {model} ─` or the
 /// captured quota label `Weekly limit left: N% · Grok {model} ─`.
 /// Other text between the corners is not a composer.

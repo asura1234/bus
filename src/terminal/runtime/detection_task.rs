@@ -641,8 +641,16 @@ impl DetectionTask {
             screen_detection = adjusted;
         }
         if !process_exited {
-            screen_detection =
-                self.obligation_detection(status, agent, screen_detection, has_obligation, now);
+            let grok_scrollback = agent == Some(AgentKind::Grok)
+                && crate::agents::grok_surface::scrollback_has_composer(&content);
+            screen_detection = self.obligation_detection(
+                status,
+                agent,
+                screen_detection,
+                has_obligation,
+                grok_scrollback,
+                now,
+            );
         }
         let decision = decide_screen_detection_publish(
             ScreenDetectionPublishInput {
@@ -668,6 +676,7 @@ impl DetectionTask {
         agent: Option<AgentKind>,
         screen_detection: crate::agents::AgentDetection,
         has_obligation: bool,
+        grok_scrollback: bool,
         now: Instant,
     ) -> crate::agents::AgentDetection {
         let screen = self.terminal.active_ansi();
@@ -679,9 +688,10 @@ impl DetectionTask {
             .detection_context
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let ready = context
-            .ready(agent, &screen, cursor)
-            .unwrap_or(screen_detection.visible_idle);
+        let ready = grok_scrollback
+            || context
+                .ready(agent, &screen, cursor)
+                .unwrap_or(screen_detection.visible_idle);
         let pty_working = status.state == AgentState::Working
             && status.last_pty_activity_at.is_some_and(|at| {
                 now.saturating_duration_since(at) < super::detection_policy::AGENT_PENDING_IDLE_CAP
