@@ -679,9 +679,11 @@ impl DetectionTask {
             .detection_context
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let ready = context
-            .ready(agent, &screen, cursor)
-            .unwrap_or(screen_detection.visible_idle);
+        let ready = (agent == Some(AgentKind::Grok)
+            && agents::grok_surface::scrollback_has_composer(&status.last_detection_text))
+            || context
+                .ready(agent, &screen, cursor)
+                .unwrap_or(screen_detection.visible_idle);
         let pty_working = status.state == AgentState::Working
             && status.last_pty_activity_at.is_some_and(|at| {
                 now.saturating_duration_since(at) < super::detection_policy::AGENT_PENDING_IDLE_CAP

@@ -246,6 +246,47 @@ async fn grok_welcome_without_composer_blocks_but_empty_native_composer_is_ready
     );
 }
 
+// Transcribed from the reported viewport with task-specific identifiers removed.
+const GROK_SCROLLBACK_REVIEW: &str =
+    include_str!("../../../../../tests/fixtures/grok-composer/idle-scrollback-review.txt");
+
+#[tokio::test]
+async fn grok_completed_review_with_scrollback_focus_is_idle() {
+    let screen = format!("\x1b]0;grok\x07{GROK_SCROLLBACK_REVIEW}");
+    assert!(
+        crate::terminal::driver::blocker_from_text(GROK_SCROLLBACK_REVIEW, false).is_none(),
+        "the review and its scrollback shortcuts have no dialog controls"
+    );
+    for obligation in [false, true] {
+        assert_eq!(
+            detect(AgentKind::Grok, &screen, obligation, None, false).await,
+            AgentState::Idle
+        );
+    }
+    let input = crate::server::api::agents::prompt::detection_composer(AgentKind::Grok).unwrap();
+    assert!(!input.draft_ready(GROK_SCROLLBACK_REVIEW, None, false));
+}
+
+#[tokio::test]
+async fn grok_scrollback_focus_preserves_working_and_blocked_states() {
+    let working = GROK_SCROLLBACK_REVIEW.replace("Worked for 2m6s", "⠹ Thinking… [stop]");
+    assert_eq!(
+        detect(AgentKind::Grok, &working, true, None, false).await,
+        AgentState::Working
+    );
+    let incomplete = GROK_SCROLLBACK_REVIEW.replace('╭', "");
+    let permission = include_str!("../../../../../tests/fixtures/grok-dialog/permission.txt");
+    let parked = include_str!("../../../../../tests/fixtures/grok-dialog/parked-focus.txt");
+    for screen in [&incomplete, permission, parked] {
+        let screen = format!("\x1b]0;grok\x07{screen}");
+        assert_eq!(
+            detect(AgentKind::Grok, &screen, true, None, false).await,
+            AgentState::Blocked,
+            "{screen}"
+        );
+    }
+}
+
 #[tokio::test]
 #[cfg(feature = "dev-tools")]
 async fn a_provider_without_observed_submission_keeps_its_visible_idle_signal() {
