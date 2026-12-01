@@ -876,6 +876,50 @@ fn bus_resume_rejects_unattested_or_suspended_ownership() {
 }
 
 #[test]
+fn bus_resume_classifies_legacy_retired_owners_with_or_without_a_session() {
+    use crate::messaging::coordinator::resume::{unstarted_plan, RETIRED_OWNER};
+
+    let mut fixture = Fixture::new(Provider::Codex);
+    fixture.state.delete_agent(fixture.agent, 1).unwrap();
+    let retired = serde_json::to_value(&fixture.state).unwrap();
+    let key = fixture.agent.0.to_string();
+    let mut legacy = retired.clone();
+    legacy["retired_agents"][&key]
+        .as_object_mut()
+        .unwrap()
+        .remove("provider")
+        .unwrap();
+    let mut mismatch = retired.clone();
+    mismatch["retired_agents"][&key]["provider"] = json!("cursor");
+
+    let mut unstarted = fixture.facts.clone();
+    unstarted.session = None;
+    let fresh_plan = unstarted_plan(&unstarted, None).unwrap();
+
+    for (record, state, saved_reason, fresh_reason) in [
+        ("legacy", legacy, RETIRED_OWNER, RETIRED_OWNER),
+        ("matching provider", retired, RETIRED_OWNER, RETIRED_OWNER),
+        (
+            "mismatched provider",
+            mismatch,
+            "Bus resume has no matching saved owner",
+            "Bus resume has no matching unstarted provider owner",
+        ),
+    ] {
+        fixture.state = serde_json::from_value(state).unwrap();
+        fixture.save();
+
+        let saved = fixture.load().unwrap_err();
+        let fresh = load(&fixture.context(), &unstarted, &fresh_plan).unwrap_err();
+        assert_eq!(
+            (saved.as_str(), fresh.as_str()),
+            (saved_reason, fresh_reason),
+            "{record}"
+        );
+    }
+}
+
+#[test]
 fn bus_resume_follows_the_conversation_bus_bound_when_the_terminal_kept_another() {
     let mut fixture = Fixture::new(Provider::Cursor);
     let mut value = serde_json::to_value(&fixture.state).unwrap();

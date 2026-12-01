@@ -18,18 +18,24 @@ fn missing_owner_reason(
     facts: &NativeResumeFacts,
     fallback: &'static str,
 ) -> &'static str {
-    let retired_provider = || {
+    let retired_owner = || {
         let name = facts.agent_name.as_deref()?;
         let (_, id) = name.strip_prefix("bus-r")?.split_once("-a")?;
         let id = AgentId(id.parse().ok()?);
         let retired = state.retired_agent(id)?;
         (state.agent(id).is_none() && name == identity::managed_name(retired.room, id))
-            .then_some(retired.provider?)
+            .then_some(retired)
     };
-    if retired_provider()
+    if retired_owner()
         .zip(facts.managed_agent.as_deref())
-        .is_some_and(|(provider, managed)| {
-            crate::agents::same_detected_agent(identity::provider_kind(provider).label(), managed)
+        .is_some_and(|(retired, managed)| {
+            // Legacy retirement records did not save the provider.
+            retired.provider.is_none_or(|provider| {
+                crate::agents::same_detected_agent(
+                    identity::provider_kind(provider).label(),
+                    managed,
+                )
+            })
         })
     {
         return RETIRED_OWNER;
