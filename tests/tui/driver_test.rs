@@ -1984,7 +1984,7 @@ fn scriptable_fake_replies_to_a_room_message_without_provider_configuration() {
     let script = work.join("fake-script.json");
     std::fs::write(
         &script,
-        r#"{"version":1,"turns":[{"contains":"CASE_REPLY_7","actions":[{"type":"reply","text":"REPLY_7"}]}]}"#,
+        r#"{"version":1,"turns":[{"contains":"CASE_REPLY_7","actions":[{"type":"reply","text":"SCRIPTED_ANSWER_7"}]}]}"#,
     )
     .unwrap();
     let args = format!("--script {}", script.display());
@@ -2022,10 +2022,8 @@ fn scriptable_fake_replies_to_a_room_message_without_provider_configuration() {
     let id = sent["result"]["message_id"].to_string();
     let result = session.ok(&["wait", "--message", &id, "--timeout", "30s"]);
     assert_turn_ended(&result);
-    assert!(
-        agent_screen(&session, "scripted-worker").contains("REPLY_7"),
-        "{result}"
-    );
+    // The final callback can settle before the reply is rendered in the viewport.
+    wait_for_scripted_screen(&session, "scripted-worker", "SCRIPTED_ANSWER_7");
     assert!(!work.join(".claude").exists());
     assert!(!work.join(".codex").exists());
     assert!(!work.join(".cursor").exists());
@@ -2376,10 +2374,7 @@ fn scriptable_fake_resumes_without_reusing_prior_turns() {
     };
     let first = send("CASE_RESUME_7");
     assert_turn_ended(&first);
-    assert!(
-        agent_screen(&session, "resume-worker").contains("ONCE_7"),
-        "{first}"
-    );
+    wait_for_scripted_screen(&session, "resume-worker", "ONCE_7");
     let before = bus_state(&session)["agents"][0]["runtime_identity"]["session_id"].clone();
     session.ok(&["restart"]);
     session.ok(&[
