@@ -110,10 +110,15 @@ fn prompt_fact(prompt: &str) -> Parsed {
 #[test]
 fn claude_adapter_paste_normalization_preserves_images_and_exact_utf8_body() {
     let text = "  Reply: 你好\n\n- one\n- two\n ";
-    let images = "[Image #1][Image #22]";
-    let framed =
-        format!("{images}\n\n<pasted_content id=\"a1\">\n{text}\n</pasted_content id=\"a1\">\n");
-    assert_eq!(started(&framed), prompt_fact(&format!("{images}{text}")));
+    for (images, separator) in [
+        ("[Image #1][Image #22]", "\n\n"),
+        ("[Image #65] [Image #66]", ""),
+    ] {
+        let framed = format!(
+            "{images}{separator}<pasted_content id=\"a1\">\n{text}\n</pasted_content id=\"a1\">\n"
+        );
+        assert_eq!(started(&framed), prompt_fact(&format!("{images}{text}")));
+    }
     assert_eq!(started(text), prompt_fact(text));
 }
 
@@ -144,6 +149,10 @@ fn paste_correlation_candidate_preserves_the_whole_body_and_rejects_ambiguous_fr
         claude_paste_candidate(&format!("[Image #1]\n{}\nextra", frame("owned"))),
         Some("[Image #1]owned".into())
     );
+    assert_eq!(
+        claude_paste_candidate(&format!("[Image #1] [Image #2]{}\nextra", frame("owned"))),
+        Some("[Image #1] [Image #2]owned".into())
+    );
     for prompt in [
         "<pasted_content id=\"a1\">\nowned\n</pasted_content id=\"b2\">".to_owned(),
         "<pasted_content id=\"\">\nowned\n</pasted_content id=\"\">".to_owned(),
@@ -157,15 +166,25 @@ fn paste_correlation_candidate_preserves_the_whole_body_and_rejects_ambiguous_fr
 
 #[test]
 fn claude_adapter_image_prefix_counts_only_consecutive_ascii_numbered_placeholders() {
-    let prefix = "[Image #01][Image #2]";
-    assert_eq!(
-        claude_image_placeholders(&format!("{prefix}你好")),
-        (prefix.len(), 2)
-    );
-    assert_eq!(
-        claude_image_placeholders("[Image #1][Image #x]"),
-        ("[Image #1]".len(), 1)
-    );
+    for prefix in ["[Image #01][Image #2]", "[Image #65] [Image #66]"] {
+        assert_eq!(
+            claude_image_placeholders(&format!("{prefix}你好")),
+            (prefix.len(), 2)
+        );
+    }
+    for suffix in [
+        "[Image #x]",
+        " [Image #x]",
+        " [Image #١]",
+        " text",
+        "  [Image #2]",
+        "\t[Image #2]",
+    ] {
+        let prompt = format!("[Image #1]{suffix}");
+        let (length, count) = claude_image_placeholders(&prompt);
+        assert_eq!(count, 1, "{prompt}");
+        assert_eq!(&prompt[length..], suffix);
+    }
     for prompt in [
         "text[Image #1]",
         "[Image #]",

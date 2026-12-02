@@ -301,20 +301,10 @@ fn codex_image_attachment(body: &str, expected: &str) -> bool {
 }
 
 /// The leading `[Image #N]` chips of a Claude composer and the text after them.
-/// The composer separates chips with one space (2.1.306), unlike the
-/// submit hook's prompt.
 fn image_chips(body: &str) -> (usize, &str) {
     use crate::agents::providers::claude_code::hooks::claude_image_placeholders;
-    let (mut images, mut rest) = (0, body);
-    loop {
-        let (length, count) = claude_image_placeholders(rest);
-        images += count;
-        rest = &rest[length..];
-        match rest.strip_prefix(' ') {
-            Some(next) if count > 0 && claude_image_placeholders(next).1 > 0 => rest = next,
-            _ => return (images, rest),
-        }
-    }
+    let (length, count) = claude_image_placeholders(body);
+    (count, &body[length..])
 }
 
 pub(super) fn collapsed_paste(kind: AgentKind, body: &str, expected: &str) -> bool {

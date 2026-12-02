@@ -152,18 +152,35 @@ pub(crate) fn claude_paste_candidate(prompt: &str) -> Option<String> {
 }
 
 /// Byte length and count of consecutive leading `[Image #N]` placeholders.
-/// Messaging may use this provider fact without copying its normalization.
+/// One ASCII space may separate two valid placeholders.
 pub(crate) fn claude_image_placeholders(prompt: &str) -> (usize, usize) {
-    let (mut length, mut count) = (0, 0);
-    while let Some(digits) = prompt[length..].strip_prefix("[Image #") {
-        let Some(end) = digits.find(']') else { break };
+    image_placeholder_prefixes(prompt, true)
+        .last()
+        .unwrap_or_default()
+}
+
+/// Byte length and image count at each valid leading placeholder boundary.
+pub(crate) fn image_placeholder_prefixes(
+    prompt: &str,
+    allow_spaces: bool,
+) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut candidate = prompt;
+    let mut count = 0;
+    std::iter::from_fn(move || {
+        let digits = candidate.strip_prefix("[Image #")?;
+        let end = digits.find(']')?;
         if end == 0 || !digits[..end].bytes().all(|b| b.is_ascii_digit()) {
-            break;
+            return None;
         }
-        length += "[Image #".len() + end + 1;
+        let rest = &digits[end + 1..];
+        candidate = if allow_spaces {
+            rest.strip_prefix(' ').unwrap_or(rest)
+        } else {
+            rest
+        };
         count += 1;
-    }
-    (length, count)
+        Some((prompt.len() - rest.len(), count))
+    })
 }
 
 /// Claude Code lifts quoted image paths, unquoted absolute PNG paths, and a

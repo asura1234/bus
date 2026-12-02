@@ -273,35 +273,45 @@ pub(super) fn payload_matches(payload: &str, typed: &str) -> bool {
 
 pub(super) fn payload_matches_for_provider(payload: &str, typed: &str, provider: Provider) -> bool {
     use crate::agents::providers::claude_code::hooks::{
-        claude_image_placeholders, claude_lifted_images, claude_text_after_image_reads,
-        claude_text_matches, lifted_images, text_after_image_reads,
+        claude_lifted_images, claude_text_after_image_reads, claude_text_matches,
+        image_placeholder_prefixes, lifted_images, text_after_image_reads,
     };
     let payload = normalized_payload(payload);
     let typed = normalized_payload(typed);
     if payload == typed {
         return true;
     }
-    let (length, images) = claude_image_placeholders(&payload);
     let claude = provider.uses_claude_harness();
-    let (_, remaining) = if claude {
+    let (liftable, remaining) = if claude {
         claude_lifted_images(&typed)
     } else {
         lifted_images(&typed, false)
     };
     let remaining = remaining.trim_end_matches(|character: char| character.is_ascii_whitespace());
-    let remaining_after_reads = if claude {
-        claude_text_after_image_reads(images, &payload[length..], &typed)
-    } else {
-        text_after_image_reads(images, &payload[length..], &typed, false)
-    };
-    if remaining_after_reads.is_some_and(|text| {
-        let text = text.trim_end_matches(|c: char| c.is_ascii_whitespace());
-        if claude {
-            claude_text_matches(text, remaining)
+    let prefixes = image_placeholder_prefixes(&payload, claude);
+    let matches_lifted = |(length, images)| {
+        let text = if claude {
+            claude_text_after_image_reads(images, &payload[length..], &typed)
         } else {
-            text == remaining
-        }
-    }) {
+            text_after_image_reads(images, &payload[length..], &typed, false)
+        };
+        text.is_some_and(|text| {
+            let text = text.trim_end_matches(|c: char| c.is_ascii_whitespace());
+            if claude {
+                claude_text_matches(text, remaining)
+            } else {
+                text == remaining
+            }
+        })
+    };
+    let image_match = if claude {
+        // The unwrapped body can start with a literal image marker. Verify the
+        // boundary against the submitted text and image paths.
+        prefixes.take(liftable).any(matches_lifted)
+    } else {
+        prefixes.last().is_some_and(matches_lifted)
+    };
+    if image_match {
         return true;
     }
     let (expected_images, expected_text) =
