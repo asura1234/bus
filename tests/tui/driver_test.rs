@@ -1977,16 +1977,33 @@ fn the_dev_performance_overlay_turns_on_updates_and_turns_off() {
     session.ok(&["wait", "--text", "MB FPS", "--gone", "--timeout", "5s"]);
 }
 
+const SCRIPTED_BOOTSTRAP_READY: &str = "SCRIPTED_BOOTSTRAP_READY";
+
+fn write_scripted_room_case(script: &Path, agent: &str, prompt: &str, actions: &[Value]) {
+    let scenario = serde_json::json!({
+        "version": 1,
+        "turns": [
+            {
+                "contains": format!("Bus messaging: you are {agent}"),
+                "actions": [{"type": "reply", "text": SCRIPTED_BOOTSTRAP_READY}],
+            },
+            {"contains": prompt, "actions": actions},
+        ],
+    });
+    std::fs::write(script, serde_json::to_vec(&scenario).unwrap()).unwrap();
+}
+
 #[test]
 fn scriptable_fake_replies_to_a_room_message_without_provider_configuration() {
     let session = Session::start("scripted");
     let work = session_dir(&session.0).join("work");
     let script = work.join("fake-script.json");
-    std::fs::write(
+    write_scripted_room_case(
         &script,
-        r#"{"version":1,"turns":[{"contains":"CASE_REPLY_7","actions":[{"type":"reply","text":"SCRIPTED_ANSWER_7"}]}]}"#,
-    )
-    .unwrap();
+        "scripted-worker",
+        "CASE_REPLY_7",
+        &[serde_json::json!({"type": "reply", "text": "SCRIPTED_ANSWER_7"})],
+    );
     let args = format!("--script {}", script.display());
     let (code, added) = parse(scratch_bus(
         &session,
@@ -2006,6 +2023,9 @@ fn scriptable_fake_replies_to_a_room_message_without_provider_configuration() {
         ],
     ));
     assert_eq!(code, 0, "{added}");
+    // A developer send during launch can run before onboarding, whose
+    // subsequent output would scroll the test reply out of the viewport.
+    wait_for_scripted_screen(&session, "scripted-worker", SCRIPTED_BOOTSTRAP_READY);
     let (code, sent) = parse(scratch_bus(
         &session,
         &[
@@ -2022,6 +2042,10 @@ fn scriptable_fake_replies_to_a_room_message_without_provider_configuration() {
     let id = sent["result"]["message_id"].to_string();
     let result = session.ok(&["wait", "--message", &id, "--timeout", "30s"]);
     assert_turn_ended(&result);
+    assert_eq!(
+        result["message"]["result"]["requests"][0]["reply"]["text"],
+        "SCRIPTED_ANSWER_7"
+    );
     // The final callback can settle before the reply is rendered in the viewport.
     wait_for_scripted_screen(&session, "scripted-worker", "SCRIPTED_ANSWER_7");
     assert!(!work.join(".claude").exists());
@@ -2221,7 +2245,15 @@ fn scriptable_fake_sends_before_its_final_reply() {
     let session = Session::start("f-send");
     let work = session_dir(&session.0).join("work");
     let script = work.join("send.json");
-    std::fs::write(&script, r#"{"version":1,"turns":[{"contains":"CASE_SEND_7","actions":[{"type":"send","room":"bus","to":"you","text":"SCRIPTED_NOTICE_7"},{"type":"reply","text":"SENT_7"}]}]}"#).unwrap();
+    write_scripted_room_case(
+        &script,
+        "sender-worker",
+        "CASE_SEND_7",
+        &[
+            serde_json::json!({"type": "send", "room": "bus", "to": "you", "text": "SCRIPTED_NOTICE_7"}),
+            serde_json::json!({"type": "reply", "text": "SENT_7"}),
+        ],
+    );
     let args = format!("--script {}", script.display());
     let (code, added) = parse(scratch_bus(
         &session,
@@ -2241,6 +2273,7 @@ fn scriptable_fake_sends_before_its_final_reply() {
         ],
     ));
     assert_eq!(code, 0, "{added}");
+    wait_for_scripted_screen(&session, "sender-worker", SCRIPTED_BOOTSTRAP_READY);
     let (code, sent) = parse(scratch_bus(
         &session,
         &[
@@ -2257,10 +2290,11 @@ fn scriptable_fake_sends_before_its_final_reply() {
     let id = sent["result"]["message_id"].to_string();
     let result = session.ok(&["wait", "--message", &id, "--timeout", "30s"]);
     assert_turn_ended(&result);
-    assert!(
-        agent_screen(&session, "sender-worker").contains("SENT_7"),
-        "{result}"
+    assert_eq!(
+        result["message"]["result"]["requests"][0]["reply"]["text"],
+        "SENT_7"
     );
+    wait_for_scripted_screen(&session, "sender-worker", "SENT_7");
     let (code, history) = parse(scratch_bus(
         &session,
         &["history", "--room", "bus", "--limit", "100"],
