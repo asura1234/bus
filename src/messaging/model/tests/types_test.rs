@@ -490,6 +490,35 @@ fn codex_image_placeholder_matching_preserves_correlation_and_body_blank_lines()
 }
 
 #[test]
+fn claude_image_matching_keeps_a_literal_marker_at_the_start_of_the_body() {
+    let text = " [Image #2] is the example token.";
+    let typed = format!("{text}\n\"/tmp/a.png\"");
+    assert!(payload_matches(&format!("[Image #1]{text}"), &typed));
+
+    let typed = format!("{typed}\n\"/tmp/b.png\"");
+    let mixed = format!("[Image #1]{text}\n\"/tmp/b.png\"");
+    assert!(payload_matches(&mixed, &typed));
+    assert!(!payload_matches(&mixed.replace("#2", "#3"), &typed));
+}
+
+#[test]
+fn codex_spaced_image_callback_requires_exact_internal_blank_lines() {
+    use super::payload::payload_matches_for_provider;
+
+    let typed = "Look\n\nagain\n\"/tmp/a.png\"\n\"/tmp/b.png\"";
+    assert!(payload_matches_for_provider(
+        "[Image #1] [Image #2] Look\n\nagain",
+        typed,
+        Provider::Codex,
+    ));
+    assert!(!payload_matches_for_provider(
+        "[Image #1] [Image #2] \nLook\nagain",
+        typed,
+        Provider::Codex,
+    ));
+}
+
+#[test]
 fn claude_space_separated_image_placeholder_callbacks_bind_and_complete_request() {
     let (mut state, room, _, agent) = state_with_room_and_agents();
     state.attach_file(room, "/tmp/a.png".into()).unwrap();
