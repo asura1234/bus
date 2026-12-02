@@ -18,4 +18,5 @@ pass reads current detector publications and writes nothing to the panes. The
 thread CPU p99 has its own 50 ms limit and excludes waits and descheduling.
 In the default gate, the test records and skips only a failing wall-clock
 assertion when an independent scheduler heartbeat was delayed at least
-50 ms within the p99 sample. The strict invocation always enforces both clocks.
+50 ms within the p99 sample or host CPU was at least 90% busy across the
+sampled batch. The strict invocation always enforces both clocks.

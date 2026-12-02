@@ -594,9 +594,28 @@ fn idle_poll_thread_cpu_time() -> Duration {
         },
         0
     );
-    let ticks =
-        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
-    Duration::from_nanos((ticks(kernel) + ticks(user)) * 100)
+    Duration::from_nanos((idle_poll_filetime_ticks(kernel) + idle_poll_filetime_ticks(user)) * 100)
+}
+
+#[cfg(windows)]
+fn idle_poll_filetime_ticks(time: windows_sys::Win32::Foundation::FILETIME) -> u64 {
+    (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
+}
+
+#[cfg(not(windows))]
+fn idle_poll_host_cpu_ticks() -> Option<(u64, u64)> {
+    crate::platform::usage::self_usage()?.system_cpu_ticks
+}
+
+#[cfg(windows)]
+fn idle_poll_host_cpu_ticks() -> Option<(u64, u64)> {
+    use windows_sys::Win32::{Foundation::FILETIME, System::Threading::GetSystemTimes};
+    let [mut idle, mut kernel, mut user] = [FILETIME::default(); 3];
+    if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
+        return None;
+    }
+    let total = idle_poll_filetime_ticks(kernel) + idle_poll_filetime_ticks(user);
+    Some((total.checked_sub(idle_poll_filetime_ticks(idle))?, total))
 }
 
 // Runs the production drain/schedule/render path with the coordinator's poll.
@@ -652,6 +671,7 @@ async fn idle_agent_poll_server_loop_p99_under_50ms() {
             .await;
     }
     const LIMIT: Duration = Duration::from_millis(50);
+    const HOST_SATURATION_PERCENT: f64 = 90.0;
     const HEARTBEAT: Duration = Duration::from_millis(5);
     let (stop_heartbeat, heartbeat_stop) = std::sync::mpsc::channel::<()>();
     let (announce_heartbeat, heartbeat_started) = std::sync::mpsc::channel();
@@ -676,6 +696,9 @@ async fn idle_agent_poll_server_loop_p99_under_50ms() {
     heartbeat_started.recv().unwrap();
     let mut wall_clock_samples = Vec::new();
     let mut thread_cpu_samples = Vec::new();
+    // Sample host load outside the loop timers. The heartbeat can run on
+    // another core when the server-loop thread loses its time slice.
+    let host_cpu_start = idle_poll_host_cpu_ticks();
     for sample in 0..45 {
         let (respond_to, response) = std::sync::mpsc::channel();
         api_tx
@@ -713,6 +736,13 @@ async fn idle_agent_poll_server_loop_p99_under_50ms() {
             thread_cpu_samples.push(cpu_elapsed);
         }
     }
+    let host_cpu_busy_percent = host_cpu_start.zip(idle_poll_host_cpu_ticks()).and_then(
+        |((busy_start, total_start), (busy_end, total_end))| {
+            let busy = busy_end.checked_sub(busy_start)?;
+            let total = total_end.checked_sub(total_start)?;
+            (total != 0 && busy <= total).then(|| 100.0 * busy as f64 / total as f64)
+        },
+    );
     drop(stop_heartbeat);
     let scheduler_delays = heartbeat.join().unwrap();
     let percentile_index = wall_clock_samples.len() * 99 / 100;
@@ -739,14 +769,21 @@ async fn idle_agent_poll_server_loop_p99_under_50ms() {
         .unwrap_or_default();
     let require_wall_clock =
         std::env::var("BUS_REQUIRE_IDLE_POLL_WALL_CLOCK").as_deref() == Ok("1");
-    if !require_wall_clock && wall_clock_p99 >= LIMIT && concurrent_scheduler_delay >= LIMIT {
-        eprintln!(
-            "server.loop wall-clock assertion skipped: an independent scheduler heartbeat was delayed {concurrent_scheduler_delay:?} within the p99 sample"
-        );
+    let load_reason = if concurrent_scheduler_delay >= LIMIT {
+        Some(format!(
+            "an independent scheduler heartbeat was delayed {concurrent_scheduler_delay:?} within the p99 sample"
+        ))
+    } else {
+        host_cpu_busy_percent
+            .filter(|usage| *usage >= HOST_SATURATION_PERCENT)
+            .map(|usage| format!("host CPU was {usage:.1}% busy across the sampled batch"))
+    };
+    if let Some(reason) = load_reason.filter(|_| !require_wall_clock && wall_clock_p99 >= LIMIT) {
+        eprintln!("server.loop wall-clock assertion skipped: {reason}");
     } else {
         assert!(
             wall_clock_p99 < LIMIT,
-            "server.loop wall-clock p99={wall_clock_p99:?} must be <50ms"
+            "server.loop wall-clock p99={wall_clock_p99:?} must be <50ms (host CPU busy across batch: {host_cpu_busy_percent:?}%)"
         );
     }
     assert!(receivers.iter_mut().all(|rx| rx.try_recv().is_err()));
