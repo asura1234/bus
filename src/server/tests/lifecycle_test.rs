@@ -561,8 +561,46 @@ async fn headless_native_interrupt_handshake_does_not_block_api_dispatch() {
     );
 }
 
+#[cfg(unix)]
+fn idle_poll_thread_cpu_time() -> Duration {
+    let mut value = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    assert_eq!(
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, value.as_mut_ptr()) },
+        0
+    );
+    let value = unsafe { value.assume_init() };
+    Duration::new(
+        value.tv_sec.try_into().unwrap(),
+        value.tv_nsec.try_into().unwrap(),
+    )
+}
+
+#[cfg(windows)]
+fn idle_poll_thread_cpu_time() -> Duration {
+    use windows_sys::Win32::{
+        Foundation::FILETIME,
+        System::Threading::{GetCurrentThread, GetThreadTimes},
+    };
+    let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+    assert_ne!(
+        unsafe {
+            GetThreadTimes(
+                GetCurrentThread(),
+                &mut created,
+                &mut exited,
+                &mut kernel,
+                &mut user,
+            )
+        },
+        0
+    );
+    let ticks =
+        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    Duration::from_nanos((ticks(kernel) + ticks(user)) * 100)
+}
+
 // Runs the production drain/schedule/render path with the coordinator's poll.
-// No providers, live Bus state, terminal IO threads, or machine-specific load.
+// No providers, live Bus state, or terminal IO threads.
 #[tokio::test]
 async fn idle_agent_poll_server_loop_p99_under_50ms() {
     use crate::agents::{AgentKind, AgentState};
@@ -613,7 +651,31 @@ async fn idle_agent_poll_server_loop_p99_under_50ms() {
             .test_scan_detection_context(AgentKind::Claude, AgentState::Unknown)
             .await;
     }
-    let mut samples = Vec::new();
+    const LIMIT: Duration = Duration::from_millis(50);
+    const HEARTBEAT: Duration = Duration::from_millis(5);
+    let (stop_heartbeat, heartbeat_stop) = std::sync::mpsc::channel::<()>();
+    let (announce_heartbeat, heartbeat_started) = std::sync::mpsc::channel();
+    let heartbeat = std::thread::spawn(move || {
+        let mut scheduler_delays = Vec::new();
+        let mut due = Instant::now() + HEARTBEAT;
+        announce_heartbeat.send(()).unwrap();
+        loop {
+            let stop = heartbeat_stop.recv_timeout(due.saturating_duration_since(Instant::now()));
+            let woke = Instant::now();
+            // Measure the scheduling delay of an independent sleeper, so a
+            // slow server call alone cannot exempt its wall-clock result.
+            if woke.saturating_duration_since(due) >= LIMIT {
+                scheduler_delays.push(due..woke);
+            }
+            if stop != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                return scheduler_delays;
+            }
+            due = woke + HEARTBEAT;
+        }
+    });
+    heartbeat_started.recv().unwrap();
+    let mut wall_clock_samples = Vec::new();
+    let mut thread_cpu_samples = Vec::new();
     for sample in 0..45 {
         let (respond_to, response) = std::sync::mpsc::channel();
         api_tx
@@ -628,9 +690,13 @@ async fn idle_agent_poll_server_loop_p99_under_50ms() {
                 respond_to,
             })
             .unwrap();
-        let started = Instant::now();
+        // Wall clock includes descheduling and blocking. Thread CPU time
+        // measures only work charged to the server-loop thread.
+        let cpu_started = idle_poll_thread_cpu_time();
+        let wall_started = Instant::now();
         server.test_loop_work();
-        let elapsed = started.elapsed();
+        let wall_finished = Instant::now();
+        let cpu_elapsed = idle_poll_thread_cpu_time() - cpu_started;
         let reply: crate::protocol::api::schema::SuccessResponse =
             serde_json::from_str(&response.try_recv().unwrap()).unwrap();
         let crate::protocol::api::schema::ResponseResult::AgentList { agents } = reply.result
@@ -643,19 +709,46 @@ async fn idle_agent_poll_server_loop_p99_under_50ms() {
                 agents.iter().all(|agent| !agent.screen_detection_skipped),
                 "the budget must measure current detector publications for all 20 panes"
             );
-            samples.push(elapsed);
+            wall_clock_samples.push(wall_started..wall_finished);
+            thread_cpu_samples.push(cpu_elapsed);
         }
     }
-    samples.sort();
-    let p99 = samples[(samples.len() * 99 / 100).min(samples.len() - 1)];
-    eprintln!(
-        "server.loop 20 idle agent panes: median={:?} p99={p99:?}",
-        samples[samples.len() / 2]
-    );
+    drop(stop_heartbeat);
+    let scheduler_delays = heartbeat.join().unwrap();
+    let percentile_index = wall_clock_samples.len() * 99 / 100;
+    wall_clock_samples.sort_unstable_by_key(|sample| sample.end - sample.start);
+    thread_cpu_samples.sort_unstable();
+    let outlier = &wall_clock_samples[percentile_index];
+    let wall_clock_p99 = outlier.end - outlier.start;
+    let thread_cpu_p99 = thread_cpu_samples[percentile_index];
+    eprintln!("server.loop 20 idle panes: wall-clock p99={wall_clock_p99:?}, thread CPU p99={thread_cpu_p99:?}");
     assert!(
-        p99 < Duration::from_millis(50),
-        "server.loop p99={p99:?} must be <50ms"
+        thread_cpu_p99 < LIMIT,
+        "server.loop thread CPU p99={thread_cpu_p99:?} must be <50ms"
     );
+
+    let concurrent_scheduler_delay = scheduler_delays
+        .iter()
+        .map(|delay| {
+            delay
+                .end
+                .min(outlier.end)
+                .saturating_duration_since(delay.start.max(outlier.start))
+        })
+        .max()
+        .unwrap_or_default();
+    let require_wall_clock =
+        std::env::var("BUS_REQUIRE_IDLE_POLL_WALL_CLOCK").as_deref() == Ok("1");
+    if !require_wall_clock && wall_clock_p99 >= LIMIT && concurrent_scheduler_delay >= LIMIT {
+        eprintln!(
+            "server.loop wall-clock assertion skipped: an independent scheduler heartbeat was delayed {concurrent_scheduler_delay:?} within the p99 sample"
+        );
+    } else {
+        assert!(
+            wall_clock_p99 < LIMIT,
+            "server.loop wall-clock p99={wall_clock_p99:?} must be <50ms"
+        );
+    }
     assert!(receivers.iter_mut().all(|rx| rx.try_recv().is_err()));
     shutdown_test_runtimes(&mut server);
 }
