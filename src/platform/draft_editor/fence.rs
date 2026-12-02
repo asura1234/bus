@@ -83,8 +83,6 @@ fn publish_and_wait(
     if remaining.is_zero() {
         return Err(timed_out());
     }
-    #[cfg(test)]
-    let (expire_wait, checkpoint) = test_hooks::take(&dir).unzip();
     let permit = WriterPermit::acquire()?;
     let (send, receive) = mpsc::channel();
     std::thread::Builder::new()
@@ -97,8 +95,6 @@ fn publish_and_wait(
                     verify_text: None,
                     ..request
                 },
-                #[cfg(test)]
-                checkpoint,
             );
             // Keep the callback excluded until both the file and directory
             // have been synced. A timed-out caller cannot see a partial receipt.
@@ -110,33 +106,16 @@ fn publish_and_wait(
     if left.is_zero() {
         return Err(timed_out());
     }
-    #[cfg(test)]
-    let left = if let Some(expire_wait) = expire_wait {
-        // Hold the waiter until the test has seen the real rename checkpoint,
-        // then exercise the real receive with the budget already expired.
-        expire_wait
-            .recv_timeout(test_hooks::STALL_WATCHDOG)
-            .map_err(io::Error::other)?;
-        Duration::ZERO
-    } else {
-        left
-    };
     receive.recv_timeout(left).map_err(|error| match error {
         mpsc::RecvTimeoutError::Timeout => timed_out(),
         mpsc::RecvTimeoutError::Disconnected => io::Error::other("Draft fence writer exited"),
     })?
 }
 
-fn write(
-    dir: &Path,
-    request: &Request,
-    #[cfg(test)] checkpoint: Option<
-        impl FnMut(crate::platform::fs::AtomicWriteStage) -> io::Result<()>,
-    >,
-) -> io::Result<()> {
+fn write(dir: &Path, request: &Request) -> io::Result<()> {
     let path = dir.join(REQUEST);
     #[cfg(test)]
-    if let Some(pause) = checkpoint {
+    if let Some(pause) = test_hooks::take(dir) {
         return crate::platform::fs::atomic_write_detailed_with_checkpoint(
             &path,
             &serde_json::to_vec(request)?,

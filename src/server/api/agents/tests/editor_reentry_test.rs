@@ -361,18 +361,17 @@ async fn editor_reentry_stalled_fence_sync_never_authorizes_fallback() {
     drop(exchange);
     pane.expire_pending_swap();
 
-    use crate::platform::draft_editor::fence_test_hooks::{stall, STALL_WATCHDOG};
-
-    let stalled = stall(pane.directory.clone());
+    let (sync_started, resume) =
+        crate::platform::draft_editor::fence_test_hooks::stall(pane.directory.clone());
     let clock = pane.runtime.test_submission_clock().unwrap();
-    // Scheduling the submission is fixture setup. Expire the publication
-    // wait only after the writer actually reaches the directory-sync fault.
+    // Give admission the full budget even if the test submission is
+    // descheduled. The fence consumes that budget using its real timed receive.
     clock.pause();
-    let reply = pane.queue_until(NEW, clock.now() + WAIT);
-    stalled
-        .parent_sync_started
-        .recv_timeout(STALL_WATCHDOG)
+    let reply = pane.queue_until(NEW, clock.now() + SHORT);
+    sync_started
+        .recv_timeout(crate::terminal::runtime::NATIVE_TEST_TIMEOUT)
         .unwrap();
+    clock.resume();
     assert!(
         pane.writes.try_recv().is_err(),
         "no copy while the fence is only renamed"
@@ -391,10 +390,9 @@ async fn editor_reentry_stalled_fence_sync_never_authorizes_fallback() {
     let file = pane.file.clone();
     let (done, callback) = std::sync::mpsc::channel();
     std::thread::spawn(move || done.send(test_run_at(&directory, &file)).unwrap());
-    stalled.expire_wait.send(()).unwrap();
     composer_busy(
         reply
-            .recv_timeout(STALL_WATCHDOG)
+            .recv_timeout(SHORT + Duration::from_millis(400))
             .expect("a stalled directory sync held the pane past its deadline"),
     );
     assert!(
@@ -402,9 +400,8 @@ async fn editor_reentry_stalled_fence_sync_never_authorizes_fallback() {
         "no native input during publication"
     );
     assert!(callback.try_recv().is_err());
-    stalled.resume_parent_sync.send(()).unwrap();
-    assert!(callback.recv_timeout(STALL_WATCHDOG).unwrap().is_err());
-    clock.resume();
+    resume.send(()).unwrap();
+    assert!(callback.recv_timeout(WAIT).unwrap().is_err());
     assert_eq!(fs::read_to_string(&pane.file).unwrap(), DRAFT);
 
     let retry = pane.queue(NEW, WAIT);
