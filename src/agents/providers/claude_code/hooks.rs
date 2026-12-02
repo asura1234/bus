@@ -152,16 +152,19 @@ pub(crate) fn claude_paste_candidate(prompt: &str) -> Option<String> {
 }
 
 /// Byte length and count of consecutive leading `[Image #N]` placeholders.
-/// Messaging may use this provider fact without copying its normalization.
+/// One ASCII space may separate two valid placeholders.
 pub(crate) fn claude_image_placeholders(prompt: &str) -> (usize, usize) {
     let (mut length, mut count) = (0, 0);
-    while let Some(digits) = prompt[length..].strip_prefix("[Image #") {
+    let mut candidate = prompt;
+    while let Some(digits) = candidate.strip_prefix("[Image #") {
         let Some(end) = digits.find(']') else { break };
         if end == 0 || !digits[..end].bytes().all(|b| b.is_ascii_digit()) {
             break;
         }
-        length += "[Image #".len() + end + 1;
+        let rest = &digits[end + 1..];
+        length = prompt.len() - rest.len();
         count += 1;
+        candidate = rest.strip_prefix(' ').unwrap_or(rest);
     }
     (length, count)
 }

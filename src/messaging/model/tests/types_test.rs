@@ -363,7 +363,7 @@ fn claude_image_placeholders_only_stand_for_lone_image_path_lines() {
     let typed = "Look\n\n\"/tmp/a.png\"";
     assert!(payload_matches("[Image #2]Look", typed));
     assert!(payload_matches("Look\n\n\"/tmp/a.png\"", typed));
-    // Two paths on one line, or a non-image file, stay as typed.
+    // A single chip cannot account for two images or a non-image file.
     assert!(!payload_matches(
         "[Image #1]Look",
         "Look\n\"/tmp/a.png\" \"/tmp/b.png\""
@@ -487,6 +487,65 @@ fn codex_image_placeholder_matching_preserves_correlation_and_body_blank_lines()
         &format!("[Image #1] [Image #2] {command}\nFirst \t\n\n  Last"),
         &two_images
     ));
+}
+
+#[test]
+fn claude_space_separated_image_placeholder_callbacks_bind_and_complete_request() {
+    let (mut state, room, _, agent) = state_with_room_and_agents();
+    state.attach_file(room, "/tmp/a.png".into()).unwrap();
+    state.attach_file(room, "/tmp/b.png".into()).unwrap();
+    let request = submit_text(&mut state, room, agent, "Compare these\n\nimages.");
+    let typed = state.render_request_payload(request).unwrap();
+    let body = typed
+        .strip_suffix("\n\"/tmp/a.png\" \"/tmp/b.png\"")
+        .unwrap();
+    let payload = format!("[Image #65] [Image #66]{body}");
+    state
+        .begin_submission(request, "launch-claude", 10)
+        .unwrap();
+    state
+        .record_submission(
+            request,
+            SubmissionOutcome::Confirmed {
+                provider_session_id: None,
+                provider_turn_id: None,
+            },
+        )
+        .unwrap();
+
+    let callback = ProviderCallback {
+        callback_id: "multi-image-start".into(),
+        sequence: 11,
+        occurred_at_ms: 11,
+        agent_id: agent,
+        launch_id: "launch-claude".into(),
+        provider_session_id: Some("provider-session".into()),
+        provider_turn_id: Some("turn-1".into()),
+        provider_prompt_id: None,
+        prompt_payload: Some(payload.clone()),
+        kind: CallbackEventKind::PromptStarted,
+    };
+    assert_eq!(
+        state.accept_callback(callback.clone()),
+        CallbackDisposition::AcceptedBinding
+    );
+    assert_eq!(
+        state.accept_callback(ProviderCallback {
+            callback_id: "multi-image-stop".into(),
+            sequence: 12,
+            occurred_at_ms: 12,
+            prompt_payload: None,
+            kind: CallbackEventKind::Final {
+                text: "Compared both.".into(),
+            },
+            ..callback
+        }),
+        CallbackDisposition::AcceptedCompleted
+    );
+    let settled = state.request(request).unwrap();
+    assert_eq!(settled.phase, RequestPhase::Completed);
+    assert_eq!(settled.reply().unwrap().text, "Compared both.");
+    assert!(payload_matches(&payload, &typed));
 }
 
 #[test]
