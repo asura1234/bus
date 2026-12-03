@@ -351,6 +351,17 @@ the wrapper remains held.
   *Why:* a complete checklist and focused, parallel checks prevent each missed
   place from costing another full review loop.
 
+- **Require the main / happy path to work on device before review.** A
+  user-visible change is not worth review until the author demonstrates that
+  the real application behaves as expected on its main / happy path, on the
+  target device where applicable. Unit tests, fake providers, and isolated
+  harnesses do not satisfy this requirement. Orchestrators require the evidence
+  in the brief and PR body. Reviewers return the change without review if the
+  evidence is missing. For changes with no user-visible behavior, state that
+  exemption explicitly in the brief and PR body.
+  *Why:* reviewing a flow before it has been shown to work on the main path
+  wastes review effort and creates false confidence.
+
 - **Brief workers directly.** You act on the developer's behalf: state the task,
   constraints and decisions plainly, with concrete reasons. Never say who asked
   or approved it ("the human/developer wants", 人类, 开发者要求), or frame anyone

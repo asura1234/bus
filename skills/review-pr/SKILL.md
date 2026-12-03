@@ -100,6 +100,14 @@ Capture:
   For --scope also capture TARGET_KIND=scope, SCOPE_HASH, SCOPE_FILE, SCOPE_SNAPSHOT, SCOPE_TEST_FILES;
   without --scope, TARGET_KIND is branch and these extra fields are absent.
 
+Before starting Round 1 for a user-visible change, confirm the PR body contains
+the author's evidence that the real application works as expected on its main /
+happy path, on the target device where applicable. Unit tests, fake providers,
+and isolated harnesses do not count. If that evidence is missing, STOP without
+reviewing and return only this verdict:
+  This change is not worth review until the main / happy path works on device.
+Changes with no user-visible behavior are exempt and must say so in the PR body.
+
 `DIFF_SNAPSHOT` / `DIFF_DELTA` already mechanically exclude `plans/**` and `docs/plans/**` in the prologue. Even when a plan file
 changes in the committed branch diff, it does not enter touched-file scope, findings, the sync list, or the PR single-purpose judgment.
 
