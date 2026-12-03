@@ -335,7 +335,8 @@ orchestrator's prompt and record the literal paths where needed. A room slot
 alone gives no permission to build.
 
 Write one newline-terminated line per reservation and at most one device
-testing line, using these fields in order.
+testing line, using these fields in order. Skip blank lines and lines
+starting with `#` during record validation. Preserve them on rewrites.
 
 ```text
 slot=<1|2> room=<id> orchestrator=<name> agent=<name> worktree=<absolute-path> operation=<operation> head=<sha> pid=<pid|pending> started=<epoch> expires=<epoch> liveness=<check>
@@ -344,8 +345,8 @@ device-testing until=<epoch> orchestrator=<name>
 
 Separate fields with single spaces. Percent-encode whitespace and literal
 percent signs in values. Times are Unix seconds. Record the reservation time
-as `started`, use `pid=pending` until the worker reports the build PID, and
-record how to verify the dispatch or process and its children in `liveness`.
+as `started`, use `pid=pending` until the first lane starts, and record how
+to verify the dispatch or process and its children in `liveness`.
 
 1. For every update, open the file without truncating it and take an exclusive
    `fcntl.flock` on that descriptor. Read and validate the current lines under
@@ -354,12 +355,17 @@ record how to verify the dispatch or process and its children in `liveness`.
    update fails, hold new heavy work until orchestrators reconcile it.
 2. Before dispatch, check the device-testing line and reserve a free slot in
    the same locked update. If both slots are held or testing is active, wait
-   60 seconds and retry while keeping other work moving. A reservation alone
-   does not authorize launch. Serialize each lane's start with pause
-   updates under the same file lock. Workers wait for their orchestrator's
-   go-ahead before starting any lane.
-3. The worker reports the build PID and completion, including failure or
-   interruption. The orchestrator releases the matching reservation after
+   60 seconds and retry while keeping other work moving. Dispatch tells the
+   worker which slot is reserved. The worker sends the ready command for
+   the first lane to the orchestrator. Under the same exclusive lock, the
+   orchestrator checks the reservation and starts the lane only if testing
+   is inactive. Record the PID and unlock without waiting for the lane.
+   Keep the lock descriptor out of the child process. The worker reports
+   the outcome and requests the next lane once the current one ends.
+   Use a runner that hands off at each boundary or dispatch lanes separately
+   with the required gate evidence. Hold runners that cannot do either.
+3. The worker reports completion, failure or interruption. The orchestrator
+   releases the matching reservation after
    the operation and its children stop. Expiry or owner death triggers a
    liveness check. Only an orchestrator may reclaim the slot after proving
    the dispatch or operation is inactive and rechecking the matching entry
