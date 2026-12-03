@@ -472,11 +472,17 @@ the wrapper remains held.
   point LLVM coverage at that same target. Never create per-run target dirs.
   Delete your inactive per-run targets after runs and close merged worktrees.
   Build outside the live Bus checkout so its running binary is not replaced.
-- **Limit the room to two full builds.** Before a gate, coverage or E2E binary
-  build, acquire `/tmp/bus-<room id>-build-slot-1` or `-2`; use your prompt's room
-  id and pass both literal paths to workers in their briefs. Wait 60 seconds and
-  retry if both are busy.
-  Release your slot with a trap on success or failure. Follow the
+- **Limit this 12-logical-CPU host to two heavy builds across all rooms.**
+  Orchestrators reserve and release slots in
+  `/Users/dylanliu/work/bus-build-slots.lock` for full gates, coverage runs,
+  E2E binary builds and release builds. Only orchestrators manage slots.
+  Workers have read-only access. Room slots serve as room bookkeeping.
+  Light runs such as one test file or lint are exempt.
+- **Give developer device testing priority over every build.** The developer's
+  orchestrator sets and renews a pause in the shared lock file, with expiry at
+  most 60 minutes away, and clears it when testing ends. While the pause is
+  active, hold new heavy builds and let running builds finish only their
+  current lane. Follow the
   [resource protocol](orchestrator-guide.md#resource-leases-and-build-slots).
 - **Preflight long or overnight device work.** Check devices are connected,
   unlocked and trusted, UI Automation is on, and the environment is right.
