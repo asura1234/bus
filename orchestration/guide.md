@@ -355,18 +355,20 @@ to verify the dispatch or process and its children in `liveness`.
    update fails, hold new heavy work until orchestrators reconcile it.
 2. Before dispatch, check the device-testing line and reserve a free slot in
    the same locked update. If both slots are held or testing is active, wait
-   60 seconds and retry while keeping other work moving. Dispatch tells the
-   worker which slot is reserved. The worker sends the ready command for
-   the first lane to the orchestrator. Under the same exclusive lock, the
-   orchestrator checks the reservation and starts the lane only if testing
-   is inactive. Record the PID and unlock without waiting for the lane.
-   Keep the lock descriptor out of the child process. The worker reports
-   the outcome and requests the next lane once the current one ends.
-   Use a runner that hands off at each boundary or dispatch lanes separately
-   with the required gate evidence. Hold runners that cannot do either.
+   60 seconds and retry while keeping other work moving. When the worker is
+   ready for a lane, the orchestrator rechecks the reservation and pause under
+   the lock, records the pending start in `liveness`, and sends a one-lane
+   go-ahead over Bus. The worker starts the lane and immediately replies to
+   that message with its PID or confirms it did not start. The orchestrator
+   holds the lock through the start reply, records the outcome and unlocks
+   without waiting for the lane to finish. If the reply is unconfirmed,
+   leave the pending start recorded and resolve it before admitting another
+   lane on that slot or setting the device-testing pause. The worker requests
+   a fresh go-ahead before each subsequent lane. Run lanes separately with
+   the required gate evidence or hold the runner if it cannot pause.
 3. The worker reports completion, failure or interruption. The orchestrator
-   releases the matching reservation after
-   the operation and its children stop. Expiry or owner death triggers a
+   releases the matching reservation after the operation and its children
+   stop. Expiry or owner death triggers a
    liveness check. Only an orchestrator may reclaim the slot after proving
    the dispatch or operation is inactive and rechecking the matching entry
    under the lock.
