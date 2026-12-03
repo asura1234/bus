@@ -323,25 +323,60 @@ remove inactive per-run targets you created, retain only the worktree target,
 and report deleted paths and measured sizes. Close a merged PR's worktree with
 `worktree-close`, preserving source/evidence and checking for unpushed work first.
 
-Each room permits **at most two full builds**. The orchestrator takes its room
-id from its prompt and resolves `/tmp/bus-<room id>-build-slot-1` and
-`/tmp/bus-<room id>-build-slot-2`. Record both literal absolute paths in the
-workflow and pass them in every build worker's brief. Workers use those supplied
-paths; they do not infer a room id. If the paths are missing, ask the orchestrator.
+**This 12-logical-CPU host has two heavy-build slots across all rooms.**
+Full gates, coverage runs, E2E binary builds and release builds each need a
+reservation. Light runs such as one test file or lint are exempt. Only
+orchestrators allocate, update and release slots in
+`/Users/dylanliu/work/bus-build-slots.lock`. Every agent can read the file.
+Workers never acquire the file lock, reserve a slot or edit the file. Room
+paths `/tmp/bus-<room id>-build-slot-1` and `/tmp/bus-<room id>-build-slot-2`
+remain room bookkeeping for existing wrappers. Use the room id from the
+orchestrator's prompt and record the literal paths where needed. A room slot
+alone gives no permission to build.
 
-Before a full gate, coverage run or E2E binary build, set `build_slot_1` and
-`build_slot_2` to the literal paths from the brief, then atomically acquire one
-slot, recording which `mkdir` succeeded; if both exist, wait 60 seconds and retry:
+Write one newline-terminated line per reservation and at most one device
+testing line, using these fields in order. Skip blank lines and lines
+starting with `#` during record validation. Preserve them on rewrites.
 
-```sh
-mkdir "$build_slot_1" 2>/dev/null || mkdir "$build_slot_2" 2>/dev/null
+```text
+slot=<1|2> room=<id> orchestrator=<name> agent=<name> worktree=<absolute-path> operation=<operation> head=<sha> pid=<pid|pending> started=<epoch> expires=<epoch> liveness=<check>
+device-testing until=<epoch> orchestrator=<name>
 ```
 
-Write owner/liveness/expiry metadata for the acquired slot before building.
-Install an exit trap that removes only your metadata and slot directory on
-success or failure. On interruption, stop and wait for the build's children
-before releasing the slot. Do not delete another live owner's slot. Keep
-non-build work moving while slots are occupied.
+Separate fields with single spaces. Percent-encode whitespace and literal
+percent signs in values. Times are Unix seconds. Record the reservation time
+as `started`, use `pid=pending` until the first lane starts, and record how
+to verify the dispatch or process and its children in `liveness`.
+
+1. For every update, open the file without truncating it and take an exclusive
+   `fcntl.flock` on that descriptor. Read and validate the current lines under
+   the lock, apply the change, then rewrite, truncate to the new length and
+   flush before unlocking. Keep the same inode. If the state is invalid or an
+   update fails, hold new heavy work until orchestrators reconcile it.
+2. Before dispatch, check the device-testing line and reserve a free slot in
+   the same locked update. If both slots are held or testing is active, wait
+   60 seconds and retry while keeping other work moving. When the worker is
+   ready for a lane, the orchestrator rechecks the reservation and pause under
+   the lock, records the pending start in `liveness`, and sends a one-lane
+   go-ahead over Bus. The worker starts the lane and immediately replies to
+   that message with its PID or confirms it did not start. The orchestrator
+   holds the lock through the start reply, records the outcome and unlocks
+   without waiting for the lane to finish. If the reply is unconfirmed,
+   leave the pending start recorded and resolve it before admitting another
+   lane on that slot or setting the device-testing pause. The worker requests
+   a fresh go-ahead before each subsequent lane. Run lanes separately with
+   the required gate evidence or hold the runner if it cannot pause.
+3. The worker reports completion, failure or interruption. The orchestrator
+   releases the matching reservation after the operation and its children
+   stop. Expiry or owner death triggers a
+   liveness check. Only an orchestrator may reclaim the slot after proving
+   the dispatch or operation is inactive and rechecking the matching entry
+   under the lock.
+4. The developer's orchestrator sets the device-testing line before testing
+   starts. Renew it while testing runs, with `until` no more than 60 minutes
+   ahead, and explicitly remove it when testing ends. While `until` is in the
+   future, testing takes priority over every build. Hold new heavy builds and
+   let running builds finish their current lane without starting another.
 
 ## Preflight long or overnight device work
 
