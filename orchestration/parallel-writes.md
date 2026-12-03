@@ -100,11 +100,13 @@ target or checkout.
 
 ## Reviews and investigations
 
-Review, investigation and exploration are read-only and get no new worktree,
-clone or scratch repository copy. Only authoring work gets a worktree. Use the
-author's existing worktree, or read with `git show` / `git diff` from the main
-checkout. If investigation leads to a fix, assign authoring work before using
-`worktree-new`; investigation alone does not justify a checkout.
+No agent creates a worktree, clone or scratch repository copy for review,
+investigation or exploration. Reviewers use the author's existing worktree
+and may add permitted probe tests only there. For orchestrator-dispatched
+investigation and exploration, use the main checkout or an existing worktree
+that is otherwise idle, and keep every action read-only. Only authoring work
+that writes and commits changes may get a dedicated worktree. If an
+investigation leads to a fix, assign authoring work before using `worktree-new`.
 
 Never build in the main checkout or touch the live Bus or its target. Reuse the
 author's single target and prefer its already-built binary for the exact head.

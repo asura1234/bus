@@ -269,9 +269,14 @@ the wrapper remains held.
   writer at a time, or give them one owner. Use separate worktrees and branches
   for parallel authors with heavy overlap or conflicting gates/builds; control
   their integration. Follow [Parallel writes](parallel-writes.md).
-- **Apply the read-only workspace policy.** Follow
+- **Reserve dedicated worktrees for authoring.** Only work that writes and
+  commits changes may get a dedicated worktree. Run read-only exploration and
+  investigation in the main checkout or an existing worktree that is otherwise
+  idle, and keep every action read-only. Follow
   [Reviews and investigations](parallel-writes.md#reviews-and-investigations)
-  when briefing reviews, investigations or exploration.
+  for review and probe rules.
+  *Why:* a worktree costs disk space, provisioning time and a separate target
+  directory, while read-only work gains nothing from isolation.
 - **Give every parallel worker the installed write guide.** Each brief tells
   the worker to read the absolute session `docs/parallel-writes.md` path and
   includes its ownership map; resolve the path before sending the brief.
