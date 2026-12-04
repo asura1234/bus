@@ -72,6 +72,7 @@ pub(crate) fn run(args: &[String]) -> i32 {
         }
         Some("__host") => run_host(&args[1..]),
         Some("__replay") => run_replay(&args[1..]),
+        Some("__inspect-frames") => screen::run_inspect_frames(&args[1..]),
         Some("snapshot") if args.iter().any(|a| a == "--plain") => {
             let rest: Vec<String> = args[1..]
                 .iter()

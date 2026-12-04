@@ -432,7 +432,9 @@ impl History {
             return;
         }
         if let Some(layout) = background.layouts.get(&room) {
-            self.lines = if layout.filters == filters && layout.key.submissions == key.submissions {
+            // Keep the displayed history while a new submission layout is in flight.
+            // A filter change must still hide rows from the previous filter.
+            self.lines = if layout.filters == filters {
                 Arc::clone(&layout.lines)
             } else {
                 Arc::default()
