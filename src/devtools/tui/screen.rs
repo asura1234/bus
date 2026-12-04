@@ -131,6 +131,34 @@ impl Screen {
     }
 }
 
+pub(super) fn inspect_frames(
+    raw: &[u8],
+    cols: u16,
+    rows: u16,
+    after_byte: usize,
+    first_screenshot: Option<&std::path::Path>,
+) -> Result<Vec<String>, String> {
+    let mut screen = Screen::new(cols, rows).map_err(|error| error.to_string())?;
+    let mut frames = Vec::new();
+    let mut start = 0;
+    for (index, marker) in raw.windows(FRAME_END.len()).enumerate() {
+        if marker != FRAME_END {
+            continue;
+        }
+        let end = index + FRAME_END.len();
+        screen.feed(&raw[start..end]);
+        if end > after_byte {
+            let grid = screen.grid();
+            if let Some(path) = first_screenshot.filter(|_| frames.is_empty()) {
+                super::picture::write_png(&grid, path)?;
+            }
+            frames.push(grid.text());
+        }
+        start = end;
+    }
+    Ok(frames)
+}
+
 pub(super) const CELL_WIDTH_PX: u32 = 8;
 pub(super) const CELL_HEIGHT_PX: u32 = 16;
 
