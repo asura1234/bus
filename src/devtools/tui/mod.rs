@@ -72,7 +72,7 @@ pub(crate) fn run(args: &[String]) -> i32 {
         }
         Some("__host") => run_host(&args[1..]),
         Some("__replay") => run_replay(&args[1..]),
-        Some("__inspect-frames") => run_inspect_frames(&args[1..]),
+        Some("__inspect-frames") => screen::run_inspect_frames(&args[1..]),
         Some("snapshot") if args.iter().any(|a| a == "--plain") => {
             let rest: Vec<String> = args[1..]
                 .iter()
@@ -770,38 +770,6 @@ fn fixture(name: &str, parsed: &mut args::Parsed) -> Result<Value, String> {
         ));
     }
     fixtures::create(&paths, &kind, file, text, pattern)
-}
-
-/// Replay a scratch PTY recording for tests that must see every displayed
-/// frame, including ones that disappear before an input command settles.
-fn run_inspect_frames(args: &[String]) -> i32 {
-    let inspect = || -> Result<Value, String> {
-        let mut parsed = args::Parsed::parse(args)?;
-        let raw = parsed.take_value("--raw").ok_or("missing --raw")?;
-        let size = parsed.take_value("--size").ok_or("missing --size")?;
-        let screenshot = parsed.take_value("--first-screenshot");
-        let offset: usize = parsed
-            .take_value("--after-byte")
-            .as_deref()
-            .unwrap_or("0")
-            .parse()
-            .map_err(|_| "invalid --after-byte")?;
-        parsed.finish()?;
-        let (cols, rows) = args::parse_size(&size)?;
-        let raw = std::fs::read(raw).map_err(|error| error.to_string())?;
-        let frames = screen::inspect_frames(
-            &raw,
-            cols,
-            rows,
-            offset,
-            screenshot.as_deref().map(Path::new),
-        )?;
-        Ok(json!({"ok": true, "frames": frames}))
-    };
-    match inspect() {
-        Ok(response) => emit(&response),
-        Err(message) => usage(message),
-    }
 }
 
 /// Runs inside the `screenshot --real` mirror window.

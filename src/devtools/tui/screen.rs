@@ -4,6 +4,8 @@ use crate::terminal::emulator::GhosttyPaneTerminal;
 use crate::utils::ids::PaneId;
 use bytes::Bytes;
 use serde::Serialize;
+use serde_json::{json, Value};
+use std::path::Path;
 use unicode_width::UnicodeWidthStr;
 
 /// `CSI ? 2026 l`: the client ends every frame with it.
@@ -131,12 +133,44 @@ impl Screen {
     }
 }
 
-pub(super) fn inspect_frames(
+/// Replay a scratch PTY recording for tests that must see every displayed
+/// frame, including ones that disappear before an input command settles.
+pub(super) fn run_inspect_frames(args: &[String]) -> i32 {
+    let inspect = || -> Result<Value, String> {
+        let mut parsed = super::args::Parsed::parse(args)?;
+        let raw = parsed.take_value("--raw").ok_or("missing --raw")?;
+        let size = parsed.take_value("--size").ok_or("missing --size")?;
+        let screenshot = parsed.take_value("--first-screenshot");
+        let offset: usize = parsed
+            .take_value("--after-byte")
+            .as_deref()
+            .unwrap_or("0")
+            .parse()
+            .map_err(|_| "invalid --after-byte")?;
+        parsed.finish()?;
+        let (cols, rows) = args::parse_size(&size)?;
+        let raw = std::fs::read(raw).map_err(|error| error.to_string())?;
+        let frames = inspect_frames(
+            &raw,
+            cols,
+            rows,
+            offset,
+            screenshot.as_deref().map(Path::new),
+        )?;
+        Ok(json!({"ok": true, "frames": frames}))
+    };
+    match inspect() {
+        Ok(response) => super::emit(&response),
+        Err(message) => super::usage(message),
+    }
+}
+
+fn inspect_frames(
     raw: &[u8],
     cols: u16,
     rows: u16,
     after_byte: usize,
-    first_screenshot: Option<&std::path::Path>,
+    first_screenshot: Option<&Path>,
 ) -> Result<Vec<String>, String> {
     let mut screen = Screen::new(cols, rows).map_err(|error| error.to_string())?;
     let mut frames = Vec::new();
