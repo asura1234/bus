@@ -148,7 +148,7 @@ pub(super) fn run_inspect_frames(args: &[String]) -> i32 {
             .parse()
             .map_err(|_| "invalid --after-byte")?;
         parsed.finish()?;
-        let (cols, rows) = args::parse_size(&size)?;
+        let (cols, rows) = super::args::parse_size(&size)?;
         let raw = std::fs::read(raw).map_err(|error| error.to_string())?;
         let frames = inspect_frames(
             &raw,
