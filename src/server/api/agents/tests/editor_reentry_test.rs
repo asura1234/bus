@@ -65,13 +65,17 @@ impl Pane {
     }
 
     fn queue(&self, payload: &str, budget: Duration) -> Receiver<io::Result<()>> {
+        self.queue_until(payload, Instant::now() + budget)
+    }
+
+    fn queue_until(&self, payload: &str, deadline: Instant) -> Receiver<io::Result<()>> {
         self.runtime
             .queue_observed_input_with_inspector(
                 Bytes::from(format!("\x1b[200~{payload}\x1b[201~")),
                 Bytes::from_static(b"\r"),
                 vec![Bytes::from_static(b"\x01"), Bytes::from_static(b"\x0b")],
                 Duration::ZERO,
-                Some(Instant::now() + budget),
+                Some(deadline),
                 Box::new(preserving_observer(
                     AgentKind::Codex,
                     payload.into(),
@@ -359,27 +363,46 @@ async fn editor_reentry_stalled_fence_sync_never_authorizes_fallback() {
 
     let (sync_started, resume) =
         crate::platform::draft_editor::fence_test_hooks::stall(pane.directory.clone());
-    let reply = pane.queue(NEW, SHORT);
-    sync_started.recv_timeout(WAIT).unwrap();
+    let clock = pane.runtime.test_submission_clock().unwrap();
+    // Give admission the full budget even if the test submission is
+    // descheduled. The fence consumes that budget using its real timed receive.
+    clock.pause();
+    let reply = pane.queue_until(NEW, clock.now() + SHORT);
+    sync_started
+        .recv_timeout(crate::terminal::runtime::NATIVE_TEST_TIMEOUT)
+        .unwrap();
+    clock.resume();
     assert!(
         pane.writes.try_recv().is_err(),
         "no copy while the fence is only renamed"
+    );
+    let callback_lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(pane.directory.join("exchange.lock"))
+        .unwrap();
+    assert!(
+        matches!(callback_lock.try_lock(), Err(fs::TryLockError::WouldBlock)),
+        "the published rename must still exclude the callback"
     );
     fs::write(&pane.file, DRAFT).unwrap();
     let directory = pane.directory.clone();
     let file = pane.file.clone();
     let (done, callback) = std::sync::mpsc::channel();
     std::thread::spawn(move || done.send(test_run_at(&directory, &file)).unwrap());
-    let result = reply.recv_timeout(SHORT + Duration::from_millis(400));
-    let waiting = callback.try_recv().is_err();
+    composer_busy(
+        reply
+            .recv_timeout(SHORT + Duration::from_millis(400))
+            .expect("a stalled directory sync held the pane past its deadline"),
+    );
     assert!(
         pane.writes.try_recv().is_err(),
         "no native input during publication"
     );
+    assert!(callback.try_recv().is_err());
     resume.send(()).unwrap();
-    assert!(waiting && callback.recv_timeout(WAIT).unwrap().is_err());
+    assert!(callback.recv_timeout(WAIT).unwrap().is_err());
     assert_eq!(fs::read_to_string(&pane.file).unwrap(), DRAFT);
-    composer_busy(result.expect("a stalled directory sync held the pane past its deadline"));
 
     let retry = pane.queue(NEW, WAIT);
     pane.pump(retry).await.unwrap();
