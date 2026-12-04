@@ -31,7 +31,6 @@ branch, resolvable base, and exact branch-level Goal/Non-goals locks; no branch 
 For production review the developer's locked Goal must authorize reviewing the entire chunk.
 
 ========== 1. VERIFICATION BOUNDARY ==========
-
 The proof routes (a red probe or a failing real TUI run), probe lifecycle, and the `未证明` mark all live in guide.md
 "Write behavioral suspicion as a test first, then as a finding"; this section defines only **permissions** —
 they must be visible before acting, and when they fail they must fail on the safe side.
@@ -59,7 +58,6 @@ MUST NOT:
     **including** filtered forms. Those belong to CI and gate-and-fix
   - run unfiltered full suites or live end-to-end checks
 ========== 2. DETERMINISTIC PROLOGUE ==========
-
 Read $SKILL_DIR/../_bus/orchestration/parallel-writes.md; in the author's PR-branch worktree, confirm HEAD matches the requested head.
 
 Run:
@@ -121,7 +119,6 @@ Missing/corrupt prior snapshots fail closed. PREV_REVIEWS and TRIAGE_LEDGER are 
 branch + chunk; branch reviews, other chunks, and other reviewer histories never enter the lane.
 
 ========== 3. LOAD LOCKED CONTEXT ==========
-
 Read($SKILL_DIR/../review-pr/guide.md) completely
 Read($SKILL_DIR/../_bus/docs/guides/code-review-guide.md) completely
 Read($SKILL_DIR/../_bus/docs/guides/architecture-principles.md) completely
@@ -167,20 +164,17 @@ IF TRIAGE_LEDGER != none:
     flagged  -> do not duplicate as a finding
 
 ========== 4. POSTURE ==========
-
 IF POSTURE == devils-advocate:
   actively falsify per guide.md's adversarial posture, without changing scope, lane, MODE, or the proof standard.
 ELSE:
   use the standard posture.
 
 ========== 5. MODE = full ==========
-
 IF MODE == full:
   Read($SKILL_DIR/../review-pr/scripts/full_review.md) completely and execute its procedure.
   Its GOTO REPORT continues at section 7 below.
 
 ========== 6. MODE = incremental ==========
-
 IF MODE == incremental:
   prev_reviews = Read every file in PREV_REVIEWS
   delta = Read(DIFF_DELTA)
@@ -215,7 +209,6 @@ IF MODE == incremental:
     Collect, deduplicate, and close the subagents.
 
 ========== 7. REPORT ==========
-
 REPORT:
   Recheck every candidate's goal relevance and consequence; out-of-goal committed diff is classified only under dimension 6, and other out-of-scope observations are not output.
   Every finding must be an evidence-backed fact; a dimension 2 / 3 / 7 finding is proven where possible and otherwise marked `未证明` (guide.md):
@@ -241,7 +234,6 @@ REPORT:
   the existing sections, reconciliation table, finding format, and verdicts stay the same.
 
 ========== 8. DETERMINISTIC RESPONSE GATE ==========
-
 Run:
   python3 "$SKILL_DIR/../_bus/cli_extensions/review_artifact.py" render-response \
     --review-file <round-NN/review.md> \
