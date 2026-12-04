@@ -32,7 +32,7 @@ pub(crate) enum Archived {
     #[serde(rename = "room_deleted")]
     Room { id: RoomId, name: String },
     #[serde(rename = "notice")]
-    Notice { room: RoomId, prompt: Prompt },
+    Notice { room: RoomId, prompt: Box<Prompt> },
 }
 
 fn settled_at_ms(request: &Request) -> u64 {
@@ -56,7 +56,7 @@ impl History {
             .chain(self.notices.iter().flat_map(|(room, notices)| {
                 notices.values().map(|prompt| Archived::Notice {
                     room: *room,
-                    prompt: Prompt::clone(prompt),
+                    prompt: Box::new(Prompt::clone(prompt)),
                 })
             }))
             .chain(self.rooms.iter().map(|(id, name)| Archived::Room {
@@ -85,7 +85,7 @@ impl History {
                     })
                     .map(move |(_, prompt)| Archived::Notice {
                         room: *room,
-                        prompt: Prompt::clone(prompt),
+                        prompt: Box::new(Prompt::clone(prompt)),
                     })
             }))
             .chain(
@@ -135,7 +135,7 @@ impl History {
                 self.notices
                     .entry(room)
                     .or_default()
-                    .insert(prompt.id, Arc::new(prompt));
+                    .insert(prompt.id, Arc::from(prompt));
             }
         }
     }
@@ -454,7 +454,10 @@ impl super::BusState {
         for (room, old) in notices {
             if let Some(live) = self.rooms.get_mut(&room) {
                 for prompt in live.notices.drain(..old) {
-                    history.insert(Archived::Notice { room, prompt });
+                    history.insert(Archived::Notice {
+                        room,
+                        prompt: Box::new(prompt),
+                    });
                 }
             }
         }
@@ -466,7 +469,10 @@ impl super::BusState {
         if let Some(live) = self.rooms.get_mut(&room) {
             let history = Arc::make_mut(&mut self.history);
             for prompt in live.notices.drain(..) {
-                history.insert(Archived::Notice { room, prompt });
+                history.insert(Archived::Notice {
+                    room,
+                    prompt: Box::new(prompt),
+                });
             }
         }
     }
