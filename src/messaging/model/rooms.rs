@@ -498,6 +498,7 @@ impl BusState {
             attention_origin: None,
             dialog_subject: None,
             in_reply_to: None,
+            reply_to_message_id: None,
         };
         // The latest prompt is what rings and what the composer recalls, as
         // for an agent's `send --as` to other agents.

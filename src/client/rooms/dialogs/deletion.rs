@@ -203,7 +203,7 @@ pub(super) fn target_exists(command: &BusCommand, state: &BusState) -> bool {
         | BusCommand::RemoveFile(id, _)
         | BusCommand::Submit(id, _)
         | BusCommand::SubmitQueued(id, _)
-        | BusCommand::SubmitWithMode(id, _, _) => state.room(*id).is_some(),
+        | BusCommand::SubmitWithMode(id, _, _, _) => state.room(*id).is_some(),
         BusCommand::RenameAgent(id, _)
         | BusCommand::SetDetails(id, _)
         | BusCommand::FocusTerminal(id)

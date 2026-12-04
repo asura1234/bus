@@ -609,8 +609,10 @@ fn quote_padding_in_a_scrolled_history_is_inert_while_neighbor_rows_still_select
         let line = ui.history.cached()[ui.main_scroll + usize::from(row - text.y)].clone();
         ui.history_selection = None;
         assert_eq!(pointer(&mut ui, Down(Left), edge, row), None);
-        let selects =
-            line.action.is_none() || matches!(line.action, Some(render::Action::OpenFile(_)));
+        let selects = matches!(
+            line.action,
+            None | Some(render::Action::OpenFile(_) | render::Action::Reply(..))
+        );
         assert_eq!(
             ui.history_selection.is_some(),
             selects,

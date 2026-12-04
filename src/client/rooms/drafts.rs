@@ -2,7 +2,7 @@
 use super::{editor::Editor, forms::Form, BusUi, Effect};
 use crate::messaging::{
     coordinator::BusCommand,
-    model::{AgentRecipients, Draft, Room, RoomId, SendMode},
+    model::{AgentId, AgentRecipients, Draft, PromptId, Room, RoomId, SendMode},
 };
 
 pub(super) fn attachment_path(input: &str) -> std::path::PathBuf {
@@ -34,6 +34,7 @@ pub(super) struct LocalSubmission {
     pub command_id: u64,
     pub room: RoomId,
     pub draft: Draft,
+    pub reply: Option<HistoryReply>,
     pub delivery: SendMode,
     pub requested_at: std::time::Instant,
     pub submitted_at_ms: u64,
@@ -65,10 +66,17 @@ impl Recalled {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct HistoryReply {
+    pub source: PromptId,
+    pub sender: AgentId,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct LocalRoom {
     pub text: Editor,
     pub recipients: AgentRecipients,
+    pub reply: Option<HistoryReply>,
     pub composer_size: ComposerSize,
     pub delivery: SendMode,
     // None follows the caret; Some is an independently scrolled viewport.
@@ -87,6 +95,7 @@ impl From<&Room> for LocalRoom {
         Self {
             text: Editor::new(room.draft.text.clone()),
             recipients: room.draft.recipient_ids.clone(),
+            reply: None,
             composer_size: ComposerSize::Auto,
             delivery: SendMode::default(),
             composer_scroll: None,
@@ -99,6 +108,18 @@ impl From<&Room> for LocalRoom {
             saved_text_generation: 0,
             saved_recipient_generation: 0,
         }
+    }
+}
+
+impl LocalRoom {
+    pub(super) fn composer_recipients(&self) -> impl Iterator<Item = AgentId> + '_ {
+        let (sender, normal) = match self.reply {
+            Some(reply) => (Some(reply.sender), None),
+            None => (None, Some(&self.recipients)),
+        };
+        sender
+            .into_iter()
+            .chain(normal.into_iter().flatten().copied())
     }
 }
 
@@ -157,7 +178,7 @@ impl BusUi {
         if self
             .locals
             .get(&room)
-            .is_none_or(|local| local.recipients.is_empty())
+            .is_none_or(|local| local.composer_recipients().next().is_none())
         {
             self.recipient_menu = true;
             // A repeated submit key must not activate the picker's All row.
@@ -173,7 +194,7 @@ impl BusUi {
         let failed = std::mem::take(&mut self.failed);
         if let Some(local) = self.locals.get(&room) {
             tracing::debug!(event = "bus.message.requested", room_id = room.0,
-                recipients = ?local.recipients, text_bytes = local.text.text.len(),
+                recipients = ?local.composer_recipients().collect::<Vec<_>>(), text_bytes = local.text.text.len(),
                 "Room send requested");
         }
         for pending in failed {
@@ -195,7 +216,9 @@ impl BusUi {
         };
         let requested_at = std::time::Instant::now();
         let submitted_at_ms = crate::utils::time::now_ms();
+        let mut reply = None;
         if let Some(local) = self.locals.get_mut(&room) {
+            reply = local.reply.take();
             let text = local.text.text.clone();
             if !text.is_empty() && local.recall.last().map(|r| &r.text) != Some(&text) {
                 local.recall.push(Recalled::now(text));
@@ -211,16 +234,24 @@ impl BusUi {
             .locals
             .get(&room)
             .map_or_else(SendMode::default, |local| local.delivery);
-        let command = match delivery {
-            SendMode::Interrupt if alt_enter => BusCommand::SubmitQueued(room, draft.clone()),
-            SendMode::Interrupt => BusCommand::Submit(room, draft.clone()),
-            _ => BusCommand::SubmitWithMode(room, draft.clone(), delivery),
+        let command = match (delivery, reply) {
+            (SendMode::Interrupt, None) if alt_enter => {
+                BusCommand::SubmitQueued(room, draft.clone())
+            }
+            (SendMode::Interrupt, None) => BusCommand::Submit(room, draft.clone()),
+            _ => BusCommand::SubmitWithMode(
+                room,
+                draft.clone(),
+                delivery,
+                reply.map(|reply| reply.source),
+            ),
         };
         let command_id = self.queue(command, Effect::Submit);
         self.submissions.push(LocalSubmission {
             command_id,
             room,
             draft,
+            reply,
             delivery,
             requested_at,
             submitted_at_ms,
@@ -234,7 +265,7 @@ impl BusUi {
         Some(Draft {
             text: local.text.text.clone(),
             files: self.current_draft_files(room),
-            recipient_ids: local.recipients.clone(),
+            recipient_ids: local.composer_recipients().collect(),
         })
     }
 
@@ -314,6 +345,9 @@ impl BusUi {
         let room = submission.room;
         let sent = submission.draft.text.clone();
         if let Some(local) = self.locals.get_mut(&room) {
+            if local.text.text.is_empty() && local.reply.is_none() {
+                local.reply = submission.reply;
+            }
             let text = if sent.is_empty() {
                 local.text.text.clone()
             } else if local.text.text.is_empty() {
@@ -349,6 +383,7 @@ impl BusUi {
                 submission.draft.clone(),
                 submission.submitted_at_ms,
                 submission.delivery,
+                submission.reply.map(|reply| reply.source),
             ) else {
                 continue;
             };

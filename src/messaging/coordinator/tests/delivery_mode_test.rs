@@ -632,7 +632,7 @@ fn composer_modes_steer_or_wait_without_stopping_a_running_turn() {
         fixture
             .worker
             .command(
-                BusCommand::SubmitWithMode(fixture.room, draft, mode),
+                BusCommand::SubmitWithMode(fixture.room, draft, mode, None),
                 &mpsc::channel().0,
             )
             .unwrap();

@@ -814,6 +814,98 @@ fn a_room_and_a_message_round_trip_through_explicit_recipient_selection() {
 }
 
 #[test]
+fn room_history_reply_targets_the_original_sender_and_preserves_the_reference() {
+    let session = Session::start("hist-rpl");
+    session.ok(&["wait", "--text", "# bus", "--timeout", "10s"]);
+    let work = session_dir(&session.0).join("work");
+    let (code, added) = parse(scratch_bus(
+        &session,
+        &[
+            "agent",
+            "add",
+            "--room",
+            "bus",
+            "--name",
+            "reply-sender",
+            "--provider",
+            "claude",
+            "--pwd",
+            work.to_str().unwrap(),
+            "--consent-hooks",
+        ],
+    ));
+    assert_eq!(code, 0, "{added}");
+    session.ok(&[
+        "wait",
+        "--state",
+        "agents.*.status == idle",
+        "--timeout",
+        "20s",
+    ]);
+    let (code, posted) = parse(scratch_bus(
+        &session,
+        &[
+            "send",
+            "--room",
+            "bus",
+            "--as",
+            "reply-sender",
+            "--to",
+            "you",
+            "--text",
+            "Original history message",
+        ],
+    ));
+    assert_eq!(code, 0, "{posted}");
+    let source = &posted["result"]["message_id"];
+    let hit = format!("reply:{source}");
+    session.ok(&["wait", "--text", "[Reply]", "--timeout", "10s"]);
+    session.ok(&["click", "--hit", &hit]);
+    session.ok(&["wait", "--text", &format!("Replying to #{source}")]);
+    session.ok(&["type", "Answer from the composer"]);
+    session.ok(&["press", "enter"]);
+    let reference = format!("[Reply to #{source}]");
+    session.ok(&["wait", "--text", &reference, "--timeout", "20s"]);
+    session.ok(&[
+        "wait",
+        "--text",
+        "fake reply: Answer from the composer",
+        "--timeout",
+        "30s",
+    ]);
+
+    let (code, history) = parse(scratch_bus(&session, &["history", "--room", "bus"]));
+    assert_eq!(code, 0, "{history}");
+    let reply = history["result"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["prompt"]["text"] == "Answer from the composer")
+        .expect("persisted reply");
+    assert_eq!(reply["prompt"]["reply_to_message_id"], *source);
+    assert_eq!(
+        reply["recipient_names"],
+        serde_json::json!(["reply-sender"])
+    );
+    let new_id = &reply["prompt"]["id"];
+    let reply_hit = format!("reply:{new_id}");
+    let hits = session.ok(&["hits"]);
+    assert!(!hits["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|hit| hit["name"] == reply_hit));
+    let room = &history["result"]["room_id"];
+    let tag = format!("[Bus message {new_id} from you (room {room}) replying to {source}]");
+    assert!(
+        agent_screen(&session, "reply-sender").contains(&tag),
+        "{tag}"
+    );
+    session.ok(&["restart"]);
+    session.ok(&["wait", "--text", &reference, "--timeout", "20s"]);
+}
+
+#[test]
 fn a_fake_claude_agent_answers_an_interrupted_request_without_retyping_it() {
     room_prompts_reach_a_fake(Session::start("cl-int"), "claude", None);
 }

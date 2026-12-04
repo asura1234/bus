@@ -122,6 +122,7 @@ enum RowKind {
     PromptBody,
     ReplyHeader,
     ReplyBody,
+    ReplyAction,
     File,
     Thumbnail,
     Gap,

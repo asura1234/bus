@@ -8,12 +8,7 @@ use crate::messaging::model::Room;
 use ratatui::layout::{Margin, Rect};
 
 impl BusUi {
-    pub(super) fn recipient_bar_view(
-        &self,
-        view: &mut View,
-        local: &LocalRoom,
-        recipients: &RecipientLayout,
-    ) {
+    pub(super) fn recipient_bar_view(&self, view: &mut View, recipients: &RecipientLayout) {
         let Rect {
             x,
             y: composer_y,
@@ -35,7 +30,7 @@ impl BusUi {
         );
         let at_x = x + 3;
         let at_width = width.saturating_sub(3);
-        let empty = local.recipients.is_empty();
+        let empty = recipients.chips.is_empty();
         let at = Rect::new(
             at_x,
             controls_y,
@@ -120,7 +115,7 @@ impl BusUi {
                 (
                     format!(
                         "[{}] {}  {}  {}",
-                        if local.recipients.contains(&agent.id) {
+                        if local.composer_recipients().any(|id| id == agent.id) {
                             "x"
                         } else {
                             " "

@@ -46,6 +46,10 @@ pub(super) enum Action {
     ReviewAgentSetup(u64),
     ScrollFiles(bool),
     Composer,
+    Reply(
+        crate::messaging::model::PromptId,
+        crate::messaging::model::AgentId,
+    ),
     Search,
     ToggleToYou,
     ToggleFromYou,

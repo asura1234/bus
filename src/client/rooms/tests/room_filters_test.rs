@@ -829,13 +829,13 @@ fn filtered_page_that_fits_viewport_still_loads_older_on_scroll() {
     snapshot.revision += 1;
     ui.receive_snapshot(Arc::new(snapshot));
     ui.open_room(room);
-    let initial = room_screen(&mut ui, 100, 200);
+    let initial = room_screen(&mut ui, 100, 250);
     assert!(!initial.contains("older direct needed"));
     assert_eq!(ui.view.history_max_scroll, 0);
     for _ in 0..3 {
         let rect = ui.view.history_text;
         mouse(&mut ui, ScrollUp, rect.x + 2, rect.y + 2);
-        room_screen(&mut ui, 100, 200);
+        room_screen(&mut ui, 100, 250);
     }
     assert!(ui.history.cached().iter().any(|line| line.text == "older direct needed"),
         "scrolling back must reach older matches even when the current filtered page fits the viewport");

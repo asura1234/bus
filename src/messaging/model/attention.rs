@@ -118,6 +118,7 @@ impl BusState {
             attention_origin: Some(origin),
             dialog_subject: None,
             in_reply_to: None,
+            reply_to_message_id: None,
         };
         room.latest_prompt = Some(prompt.clone());
         room.notices.push(prompt);

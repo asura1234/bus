@@ -250,6 +250,45 @@ impl super::BusState {
             .any(is_copy)
     }
 
+    /// Resolves a room reply only to the sender of a visible history entry.
+    pub(crate) fn history_reply_sender(&self, room: RoomId, source: PromptId) -> Option<AgentId> {
+        let notice = self
+            .room(room)
+            .and_then(|room| {
+                let index = room
+                    .notices
+                    .binary_search_by_key(&source, |notice| notice.id)
+                    .ok()?;
+                room.notices.get(index)
+            })
+            .or_else(|| {
+                self.history
+                    .notices
+                    .get(&room)?
+                    .get(&source)
+                    .map(Arc::as_ref)
+            });
+        let author = notice.map(|notice| &notice.author).or_else(|| {
+            self.requests_for_message(source)
+                .find(|request| request.room_id == room && request.visible_in_history())
+                .map(|request| &request.prompt.author)
+        });
+        let sender = match author {
+            Some(Author::Agent(sender)) => *sender,
+            Some(_) => return None,
+            None => {
+                let request = self.request(RequestId(source.0))?;
+                if request.room_id != room || self.developer_history_reply(request).is_none() {
+                    return None;
+                }
+                request.agent_id
+            }
+        };
+        self.agent(sender)
+            .filter(|agent| !agent.deletion_pending)
+            .map(|agent| agent.id)
+    }
+
     /// Establish the recovery boundary before any routing/event pass can run.
     pub(crate) fn advance_routing_floor(&mut self, now_ms: u64) {
         self.routing_before_ms = self

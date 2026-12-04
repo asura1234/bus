@@ -335,7 +335,7 @@ fn consecutive_sends_keep_checked_recipients_and_queue_the_successor() {
                 BusCommand::SetDraftText(room, text) => state.set_draft_text(room, &text),
                 BusCommand::SetRecipients(room, ids) => state.set_draft_recipients(room, ids),
                 BusCommand::Submit(room, draft) => {
-                    state.submit_draft_exact(room, draft, 10, false).map(|_| ())
+                    state.submit_draft_exact(room, draft, 10, false, None).map(|_| ())
                 }
                 command => panic!("unexpected command: {command:?}"),
             };

@@ -71,6 +71,7 @@ impl BusUi {
             Action::ScrollFiles(up) => format!("scroll-files:{}", way(*up)),
             Action::Composer => "composer".into(),
             Action::Search => "find-query".into(),
+            Action::Reply(source, _) => format!("reply:{}", source.0),
             Action::ToggleToYou => "filter-to-you".into(),
             Action::ToggleFromYou => "filter-from-you".into(),
             Action::DeliveryMode => "delivery-mode".into(),

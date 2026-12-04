@@ -303,7 +303,7 @@ fn captured_draft_and_latency_metadata_replay_together_without_resubmitting() {
     let mut captured = state.room(room).unwrap().draft.clone();
     captured.text = "captured submission".into();
     let request = state
-        .submit_draft_exact(room, captured.clone(), 1_000, true)
+        .submit_draft_exact(room, captured.clone(), 1_000, true, None)
         .unwrap()[0];
     store
         .journal(JournalOp::SubmitDraft {
@@ -311,6 +311,7 @@ fn captured_draft_and_latency_metadata_replay_together_without_resubmitting() {
             draft: captured,
             queued: true,
             mode: None,
+            reply_to: None,
             now_ms: 1_000,
         })
         .unwrap();
@@ -342,6 +343,68 @@ fn captured_draft_and_latency_metadata_replay_together_without_resubmitting() {
         assert_eq!(delivered.latency.native_requested_at_ms, Some(1_015));
         assert_eq!(reloaded.room(room).unwrap().draft.text, "later typing");
         assert_eq!(fs::read(&path).unwrap(), baseline);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn history_reply_journal_replays_with_one_off_recipient_and_source() {
+    use crate::messaging::model::SendMode;
+
+    let dir = temp_dir("history-reply-replay");
+    let path = dir.join("state.json");
+    let store = JsonStore::new(path.clone());
+    let mut state = BusState::new();
+    let room = room_with_recipient(&mut state);
+    let original = state.room(room).unwrap().draft.recipient_ids.clone();
+    let other_room = state.create_room("peer room").unwrap();
+    let sender = state
+        .create_agent(
+            other_room,
+            "sender",
+            Provider::Codex,
+            "/project".into(),
+            None,
+        )
+        .unwrap();
+    let source = state
+        .post_to_developer(room, sender, "original".into(), vec![], 1_000)
+        .unwrap();
+    assert_eq!(state.history_reply_sender(room, source), Some(sender));
+    assert_eq!(state.history_reply_sender(other_room, source), None);
+    store.save(&state).unwrap();
+
+    let draft = crate::messaging::model::Draft {
+        text: "answer".into(),
+        files: vec![],
+        recipient_ids: [sender].into(),
+    };
+    store
+        .journal(JournalOp::SubmitInterruptDraft {
+            room,
+            draft: draft.clone(),
+            now_ms: 1_001,
+            interrupts: vec![],
+            reply_to: Some(source),
+        })
+        .unwrap();
+    store
+        .journal(JournalOp::SubmitDraft {
+            room,
+            draft,
+            queued: true,
+            mode: Some(SendMode::Queue),
+            now_ms: 1_002,
+            reply_to: Some(source),
+        })
+        .unwrap();
+
+    let reloaded = JsonStore::new(path).load().unwrap().unwrap();
+    assert_eq!(reloaded.room(room).unwrap().draft.recipient_ids, original);
+    assert_eq!(reloaded.requests().count(), 2);
+    for request in reloaded.requests() {
+        assert_eq!(request.agent_id, sender);
+        assert_eq!(request.prompt.reply_to_message_id, Some(source));
     }
     fs::remove_dir_all(dir).unwrap();
 }

@@ -68,7 +68,7 @@ impl BusUi {
         });
     }
 
-    fn close_chat_search(&mut self) {
+    pub(super) fn close_chat_search(&mut self) {
         self.chat_search = None;
         self.view.search_matches.clear();
     }

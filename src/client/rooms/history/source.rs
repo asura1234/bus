@@ -89,6 +89,7 @@ pub(super) fn window_signature(state: &BusState, exchanges: &Exchanges<'_>) -> u
                     &agent.cwd,
                     agent.room_id.0,
                     agent.orchestrates.map(|room| room.0),
+                    agent.deletion_pending,
                 )
             })
             .hash(&mut hash);
