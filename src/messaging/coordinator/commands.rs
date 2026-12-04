@@ -3,7 +3,7 @@ use super::{
     mpsc, schema, AgentId, BusCommand as C, BusEvent, BusState, Method, Provider, ResponseResult,
     RoomId, Worker,
 };
-use crate::messaging::model::SendMode;
+use crate::messaging::model::{PromptId, SendMode};
 use crate::messaging::storage::state_store::JournalOp;
 
 impl Worker {
@@ -75,10 +75,10 @@ impl Worker {
             }
             C::RemoveFile(room, path) => state.remove_file(room, &path),
             C::Submit(room, draft) | C::SubmitQueued(room, draft) => {
-                return self.persist_draft_submission(room, draft, SendMode::Interrupt);
+                return self.persist_draft_submission(room, draft, SendMode::Interrupt, None);
             }
-            C::SubmitWithMode(room, draft, delivery) => {
-                return self.persist_draft_submission(room, draft, delivery);
+            C::SubmitWithMode(room, draft, delivery, reply_to) => {
+                return self.persist_draft_submission(room, draft, delivery, reply_to);
             }
             C::SetDetails(id, expanded) => state.set_agent_details_disclosed(id, expanded),
             C::CompleteHookSetup(id) => {
@@ -132,7 +132,19 @@ impl Worker {
         room: RoomId,
         mut draft: crate::messaging::model::Draft,
         delivery: SendMode,
+        reply_to: Option<PromptId>,
     ) -> Result<(), String> {
+        if let Some(source) = reply_to {
+            let sender = self.state.history_reply_sender(room, source);
+            if draft.recipient_ids.len() != 1
+                || !sender.is_some_and(|sender| draft.recipient_ids.contains(&sender))
+            {
+                return Err(format!(
+                    "Cannot reply to room history message #{}",
+                    source.0
+                ));
+            }
+        }
         for recipient in &draft.recipient_ids {
             if let Some(error) = self.check_launch_directory(*recipient)? {
                 return Err(error);
@@ -155,7 +167,7 @@ impl Worker {
         let mut state = self.state.clone();
         let queued = delivery.queue_only();
         let requests = state
-            .submit_draft_exact(room, draft.clone(), now, queued)
+            .submit_draft_exact(room, draft.clone(), now, queued, reply_to)
             .map_err(|e| e.to_string())?;
         let op = if delivery == SendMode::Interrupt {
             let interrupts = super::control_dispatch::stage_send_interrupts(&mut state, &requests)?;
@@ -164,6 +176,7 @@ impl Worker {
                 draft,
                 now_ms: now,
                 interrupts,
+                reply_to,
             }
         } else {
             state
@@ -175,6 +188,7 @@ impl Worker {
                 queued,
                 mode: Some(delivery),
                 now_ms: now,
+                reply_to,
             }
         };
         self.journal(state, op)?;

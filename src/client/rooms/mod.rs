@@ -323,6 +323,9 @@ mod tests {
     #[path = "history_links_test.rs"]
     mod history_links_tests;
 
+    #[path = "history_reply_test.rs"]
+    mod history_reply_tests;
+
     #[path = "history_scroll_test.rs"]
     mod history_scroll_tests;
 

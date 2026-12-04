@@ -11,7 +11,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::messaging::model::{
-    BusState, Draft, ModelError, RequestId, RoomId, SendInterrupt, SendInterruptOutcome, SendMode,
+    BusState, Draft, ModelError, PromptId, RequestId, RoomId, SendInterrupt, SendInterruptOutcome,
+    SendMode,
 };
 
 const JOURNAL_VERSION: u64 = 1;
@@ -43,12 +44,16 @@ pub(crate) enum JournalOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<SendMode>,
         now_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<PromptId>,
     },
     SubmitInterruptDraft {
         room: RoomId,
         draft: Draft,
         now_ms: u64,
         interrupts: Vec<(RequestId, SendInterrupt)>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<PromptId>,
     },
     SendInterruptProgress {
         room: RoomId,
@@ -128,13 +133,15 @@ impl JournalOp {
                 queued,
                 mode,
                 now_ms,
+                reply_to,
             } => {
                 if let Some(mode) = mode {
                     return state
-                        .submit_draft_with_mode(*room, draft.clone(), *now_ms, *mode)
+                        .submit_draft_with_mode(*room, draft.clone(), *now_ms, *mode, *reply_to)
                         .map(drop);
                 }
-                let requests = state.submit_draft_exact(*room, draft.clone(), *now_ms, *queued)?;
+                let requests =
+                    state.submit_draft_exact(*room, draft.clone(), *now_ms, *queued, *reply_to)?;
                 if *queued {
                     state.record_send_mode(&requests, SendMode::Queue)?;
                 }
@@ -145,8 +152,10 @@ impl JournalOp {
                 draft,
                 now_ms,
                 interrupts,
+                reply_to,
             } => {
-                let requests = state.submit_draft_exact(*room, draft.clone(), *now_ms, true)?;
+                let requests =
+                    state.submit_draft_exact(*room, draft.clone(), *now_ms, true, *reply_to)?;
                 state.record_send_mode(&requests, SendMode::Interrupt)?;
                 for id in &requests {
                     state.mark_interrupt_delivery(*id)?;

@@ -115,7 +115,7 @@ impl BusState {
             .get_mut(&room)
             .ok_or(ModelError::UnknownRoom(room))?
             .draft = draft;
-        let result = self.submit_draft_from(room, author, now_ms, queue_only, bus_generated);
+        let result = self.submit_draft_from(room, author, now_ms, queue_only, bus_generated, None);
         self.rooms
             .get_mut(&room)
             .ok_or(ModelError::UnknownRoom(room))?
@@ -128,7 +128,7 @@ impl BusState {
         room: RoomId,
         now_ms: u64,
     ) -> Result<Vec<RequestId>, ModelError> {
-        self.submit_draft_from(room, Author::Developer, now_ms, false, false)
+        self.submit_draft_from(room, Author::Developer, now_ms, false, false, None)
     }
 
     /// Sends the developer's draft to wait for each idle agent and its own turn.
@@ -137,7 +137,8 @@ impl BusState {
         room: RoomId,
         now_ms: u64,
     ) -> Result<Vec<RequestId>, ModelError> {
-        let requests = self.submit_draft_from(room, Author::Developer, now_ms, true, false)?;
+        let requests =
+            self.submit_draft_from(room, Author::Developer, now_ms, true, false, None)?;
         self.record_send_mode(&requests, SendMode::Queue)?;
         Ok(requests)
     }
@@ -148,8 +149,9 @@ impl BusState {
         draft: Draft,
         now_ms: u64,
         mode: SendMode,
+        reply_to: Option<PromptId>,
     ) -> Result<Vec<RequestId>, ModelError> {
-        let requests = self.submit_draft_exact(room, draft, now_ms, mode.queue_only())?;
+        let requests = self.submit_draft_exact(room, draft, now_ms, mode.queue_only(), reply_to)?;
         self.record_send_mode(&requests, mode)?;
         Ok(requests)
     }
@@ -160,6 +162,7 @@ impl BusState {
         draft: Draft,
         now_ms: u64,
         queued: bool,
+        reply_to: Option<PromptId>,
     ) -> Result<Vec<RequestId>, ModelError> {
         let original = std::mem::replace(
             &mut self
@@ -169,12 +172,18 @@ impl BusState {
                 .draft,
             draft,
         );
-        let result = self.submit_draft_from(room, Author::Developer, now_ms, queued, false);
+        let result =
+            self.submit_draft_from(room, Author::Developer, now_ms, queued, false, reply_to);
+        let room_draft = &mut self
+            .rooms
+            .get_mut(&room)
+            .ok_or(ModelError::UnknownRoom(room))?
+            .draft;
         if result.is_err() {
-            self.rooms
-                .get_mut(&room)
-                .ok_or(ModelError::UnknownRoom(room))?
-                .draft = original;
+            *room_draft = original;
+        } else if reply_to.is_some() {
+            // A reply uses a one-off recipient, including senders from other rooms.
+            room_draft.recipient_ids = original.recipient_ids;
         }
         result
     }
@@ -186,6 +195,7 @@ impl BusState {
         now_ms: u64,
         queue_only: bool,
         bus_generated: bool,
+        reply_to: Option<PromptId>,
     ) -> Result<Vec<RequestId>, ModelError> {
         let room_state = self.rooms.get(&room).ok_or(ModelError::UnknownRoom(room))?;
         if room_state.deletion_pending {
@@ -225,6 +235,7 @@ impl BusState {
             attention_origin: None,
             dialog_subject: None,
             in_reply_to: None,
+            reply_to_message_id: reply_to,
         };
         let mut request_ids = Vec::with_capacity(prompt.recipient_ids.len());
         for agent_id in prompt.recipient_ids.iter().copied() {

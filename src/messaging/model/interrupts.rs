@@ -730,6 +730,7 @@ impl BusState {
                 attention_origin: None,
                 dialog_subject: None,
                 in_reply_to: None,
+                reply_to_message_id: None,
             });
         self.cancel_pending_launch(agent, INTERRUPTED, now_ms);
         Ok(id)

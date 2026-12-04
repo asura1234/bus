@@ -4,7 +4,7 @@ use super::super::{
 };
 use crate::messaging::{
     coordinator::BusCommand,
-    model::{AgentId, AgentRecipients, RoomId, SendMode},
+    model::{AgentId, AgentRecipients, PromptId, RoomId, SendMode},
 };
 use crossterm::event::{KeyCode, KeyModifiers};
 
@@ -24,6 +24,27 @@ impl BusUi {
         }
     }
 
+    pub(super) fn start_history_reply(&mut self, source: PromptId, sender: AgentId) {
+        let Some(local) = self.room.and_then(|room| self.locals.get_mut(&room)) else {
+            return;
+        };
+        if self
+            .snapshot
+            .state
+            .agent(sender)
+            .is_none_or(|agent| agent.deletion_pending)
+        {
+            return;
+        }
+        local.reply = Some(super::super::drafts::HistoryReply { source, sender });
+        self.clear_selection();
+        self.close_chat_search();
+        self.history_search = None;
+        self.recipient_menu = false;
+        self.delivery_menu = None;
+        self.last_esc = None;
+    }
+
     pub(super) fn toggle_recipient(&mut self, id: Option<AgentId>) {
         let Some(room) = self.room else {
             return;
@@ -36,6 +57,7 @@ impl BusUi {
             .map(|a| a.id)
             .collect();
         if let Some(local) = self.locals.get_mut(&room) {
+            local.reply = None;
             if let Some(id) = id {
                 if !local.recipients.remove(&id) {
                     local.recipients.insert(id);
@@ -332,6 +354,12 @@ impl BusUi {
     }
 
     pub(super) fn escape(&mut self) {
+        if let Some(local) = self.room.and_then(|room| self.locals.get_mut(&room)) {
+            if local.reply.take().is_some() {
+                self.last_esc = None;
+                return;
+            }
+        }
         let now = std::time::Instant::now();
         if self.last_esc.is_some_and(|last| {
             now.saturating_duration_since(last) < std::time::Duration::from_millis(800)

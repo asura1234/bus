@@ -98,6 +98,10 @@ pub(crate) struct Prompt {
     pub(crate) dialog_subject: Option<AgentId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) in_reply_to: Option<Box<super::feishu::InReplyTo>>,
+    /// ID of the room history entry the developer replied to. Captured answers
+    /// have no standalone prompt, so they use their globally allocated request ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reply_to_message_id: Option<PromptId>,
 }
 
 fn developer_author() -> Author {

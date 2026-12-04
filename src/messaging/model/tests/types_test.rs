@@ -435,6 +435,7 @@ fn claude_image_placeholder_matches_when_text_before_the_image_ends_in_whitespac
             attention_origin: None,
             dialog_subject: None,
             in_reply_to: None,
+            reply_to_message_id: None,
         };
         // Whether the hook keeps the trailing space or not, the lifted image
         // leaves the typed text line as the whole remaining prompt.

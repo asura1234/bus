@@ -594,6 +594,7 @@ impl BusUi {
             Action::Composer => {
                 self.recipient_menu = false;
             }
+            Action::Reply(source, sender) => self.start_history_reply(source, sender),
             Action::Search => {}
             Action::ToggleToYou => self.toggle_history_filter(true),
             Action::ToggleFromYou => self.toggle_history_filter(false),

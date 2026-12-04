@@ -133,6 +133,7 @@ pub(crate) enum BusCommand {
         RoomId,
         crate::messaging::model::Draft,
         crate::messaging::model::SendMode,
+        Option<crate::messaging::model::PromptId>,
     ),
     SetDetails(AgentId, bool),
     AddAgent(AddAgent),
@@ -156,7 +157,7 @@ impl BusCommand {
         match self {
             Self::Submit(room, _)
             | Self::SubmitQueued(room, _)
-            | Self::SubmitWithMode(room, _, _) => Some(*room),
+            | Self::SubmitWithMode(room, _, _, _) => Some(*room),
             _ => None,
         }
     }

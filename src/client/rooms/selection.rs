@@ -75,7 +75,7 @@ pub(super) fn history_text(lines: &[super::history::Line], start: Point, end: Po
         .take(end.line.saturating_add(1))
         .skip(start.line)
     {
-        if line.thumbnail.is_some() {
+        if line.thumbnail.is_some() || matches!(line.action, Some(Action::Reply(..))) {
             continue;
         }
         let from = if index == start.line { start.offset } else { 0 }.max(line.copy_from);

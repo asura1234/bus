@@ -187,8 +187,12 @@ impl BusState {
                 let replace_identity = text.lines().next().unwrap_or_default().trim() == header;
                 text = named_payload(&text, &header, &marker, replace_identity);
             } else {
+                let reply = request
+                    .prompt
+                    .reply_to_message_id
+                    .map_or_else(String::new, |source| format!(" replying to {}", source.0));
                 let marker = format!(
-                    "[Bus message {message_id} from you (room {}){recipients}]",
+                    "[Bus message {message_id} from you (room {}){recipients}{reply}]",
                     request.room_id.0
                 );
                 text = if text.is_empty() {

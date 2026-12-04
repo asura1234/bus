@@ -153,7 +153,7 @@ impl BusUi {
                 false,
             );
         }
-        self.recipient_bar_view(view, local, &recipients);
+        self.recipient_bar_view(view, &recipients);
         self.composer_editor_view(view, local, layout);
         let files = self.draft_files(room);
         self.file_scroll = self.file_scroll.min(files.len().saturating_sub(1));
@@ -170,10 +170,10 @@ impl BusUi {
 
     fn recipient_layout(&self, local: &LocalRoom, width: u16) -> RecipientLayout {
         super::super::recipients::layout(
-            local.recipients.iter().filter_map(|id| {
+            local.composer_recipients().filter_map(|id| {
                 self.snapshot
                     .state
-                    .agent(*id)
+                    .agent(id)
                     .map(|agent| (agent.id, agent.name.as_str()))
             }),
             width.saturating_sub(delivery_pill_width(width)),
@@ -216,11 +216,16 @@ impl BusUi {
 
     /// The Ctrl+T recall search, which has no panel of its own.
     fn composer_title(&self, room: RoomId) -> String {
-        let Some(search) = self.history_search.as_ref() else {
-            return String::new();
-        };
-        let total = self.filtered_history(room, &search.query).len().max(1);
-        format!("search {}  {}/{total}", search.query, search.selected + 1)
+        if let Some(search) = self.history_search.as_ref() {
+            let total = self.filtered_history(room, &search.query).len().max(1);
+            return format!("search {}  {}/{total}", search.query, search.selected + 1);
+        }
+        self.locals
+            .get(&room)
+            .and_then(|local| local.reply)
+            .map_or_else(String::new, |reply| {
+                format!("Replying to #{} (Esc to cancel)", reply.source.0)
+            })
     }
 
     fn composer_layout(
@@ -403,20 +408,25 @@ impl BusUi {
             .enumerate()
         {
             let rect = Rect::new(x, history_y + index as u16, width, 1);
-            // Attachments have bounded hits, painted separately.
-            let attachment = match &line.action {
-                Some(Action::OpenFile(path)) => Some(path),
-                _ => None,
-            };
             view.row(
                 rect,
                 &line.text,
-                line.action.clone().filter(|_| attachment.is_none()),
+                None,
                 false,
                 matches!(line.tone, Tone::Muted),
             );
-            if let Some(path) = attachment {
-                view.attachment_link(rect, line, path);
+            match &line.action {
+                Some(Action::OpenFile(path)) => view.attachment_link(rect, line, path),
+                Some(action @ Action::Reply(..)) => {
+                    let label = "[Reply]";
+                    let width = label.len() as u16;
+                    if rect.width >= width {
+                        let label_rect = Rect::new(rect.x, rect.y, width, 1);
+                        view.row(label_rect, label, Some(action.clone()), false, false);
+                        view.color_last_row(label_rect, ACCENT);
+                    }
+                }
+                _ => {}
             }
             if let Some(thumbnail) = line.thumbnail.as_ref().filter(|thumbnail| {
                 // Partly scrolled thumbnails keep their blank rows and name.

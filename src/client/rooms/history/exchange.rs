@@ -7,7 +7,7 @@ use super::{
     rebuild_reason, submission_signature, History, Line, LinkScope, MarkdownSource, RowAnchor,
     RowKind, ThumbnailRow, Tone,
 };
-use crate::messaging::model::{Author, BusState, Prompt, Room, RoomId};
+use crate::messaging::model::{AgentId, Author, BusState, Prompt, PromptId, Room, RoomId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -215,6 +215,9 @@ impl History {
             .is_developer_attention_author(room, &prompt.author)
             .then(|| crate::messaging::attention::text(&prompt.text))
             .flatten();
+        if let Some(source) = prompt.reply_to_message_id {
+            header.push((format!("  [Reply to #{}]", source.0), Tone::Muted));
+        }
         if attention.is_some() {
             header.push(("  [Needs developer]".into(), Tone::Text));
         }
@@ -253,6 +256,9 @@ impl History {
         self.rendered += usize::from(cold);
         self.projected += usize::from(projected);
         push_prompt_files(lines, prompt, width, thumbnails);
+        if let Author::Agent(agent) = prompt.author {
+            push_reply_action(lines, state, prompt.id, prompt.id, agent);
+        }
         for line in &mut lines[start..] {
             line.to_developer = direction.to_you;
             line.from_developer = direction.from_you;
@@ -305,6 +311,7 @@ impl History {
             );
             self.rendered += usize::from(cold);
             self.projected += usize::from(projected);
+            push_reply_action(lines, state, prompt, PromptId(request.id.0), agent);
             for line in &mut lines[start..] {
                 line.to_developer = true;
             }
@@ -376,6 +383,24 @@ fn wrap_header(
             }
         })
         .collect()
+}
+
+fn push_reply_action(
+    lines: &mut Vec<Line>,
+    state: &BusState,
+    prompt: PromptId,
+    source: PromptId,
+    agent: AgentId,
+) {
+    if state
+        .agent(agent)
+        .is_none_or(|agent| agent.deletion_pending)
+    {
+        return;
+    }
+    let mut line = blank_row(RowAnchor::new(prompt, Some(agent), RowKind::ReplyAction));
+    line.action = Some(Action::Reply(source, agent));
+    lines.push(line);
 }
 
 fn blank_row(anchor: RowAnchor) -> Line {
