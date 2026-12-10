@@ -616,7 +616,7 @@ impl BusUi {
                         ) && super::deletion::target_exists(&pending.command, &self.snapshot.state);
                     self.record_command_failure(&pending, error, recovered, keep);
                     self.restore_failed_submission(pending.id);
-                    self.reconcile_failed_settings_command(&pending.command);
+                    self.reconcile_failed_alert_settings_command(&pending.command);
                     if keep {
                         if recovered {
                             self.retry_storage_failure(pending);

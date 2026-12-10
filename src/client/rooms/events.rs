@@ -64,25 +64,65 @@ impl BusUi {
         self.settings = settings;
     }
 
-    /// Re-reads the shared settings file and merges it through `receive_settings`,
-    /// preserving any field that still has an in-flight command.
-    pub(in crate::client::rooms) fn refresh_settings_from_disk(&mut self) {
+    /// Re-reads the five AGENTS & DISK alert settings from the shared file,
+    /// preserving any field with an in-flight command and leaving unrelated
+    /// session-only choices (such as color blind mode after a failed save) untouched.
+    pub(in crate::client::rooms) fn refresh_alert_settings_from_disk(&mut self) {
         let Some(path) = self.settings_path.as_deref() else {
             return;
         };
-        match crate::messaging::prefs::settings::load(path) {
-            Ok(saved) => self.receive_settings(saved),
-            Err(error) => tracing::warn!(
-                event = "bus.settings.load_failed",
-                path = %path.display(),
-                %error,
-            ),
+        let saved = match crate::messaging::prefs::settings::load(path) {
+            Ok(saved) => saved,
+            Err(error) => {
+                tracing::warn!(
+                    event = "bus.settings.load_failed",
+                    path = %path.display(),
+                    %error,
+                );
+                return;
+            }
+        };
+        let pending = |is: fn(&BusCommand) -> bool| {
+            self.pending
+                .iter()
+                .any(|p| p.result.is_none() && is(&p.command))
+        };
+        if !pending(|command| matches!(command, BusCommand::SetMaxCompactionsPerAgent(_))) {
+            self.settings.max_compactions_per_agent = saved.max_compactions_per_agent;
+        }
+        if !pending(|command| matches!(command, BusCommand::SetMaxCompactionsPerAgentEnabled(_))) {
+            self.settings.max_compactions_per_agent_enabled =
+                saved.max_compactions_per_agent_enabled;
+        }
+        if !pending(|command| matches!(command, BusCommand::SetIdleAgentsAlert(_))) {
+            self.settings.idle_agents_alert = saved.idle_agents_alert;
+        }
+        if !pending(|command| matches!(command, BusCommand::SetIdleAgentsAlertEnabled(_))) {
+            self.settings.idle_agents_alert_enabled = saved.idle_agents_alert_enabled;
+        }
+        if !pending(|command| matches!(command, BusCommand::SetIdleAlertMinutes(_))) {
+            self.settings.idle_alert_minutes = saved.idle_alert_minutes;
+        }
+        if !pending(|command| matches!(command, BusCommand::SetIdleAlertMinutesEnabled(_))) {
+            self.settings.idle_alert_minutes_enabled = saved.idle_alert_minutes_enabled;
+        }
+        if !pending(|command| matches!(command, BusCommand::SetDiskWarningGb(_))) {
+            self.settings.disk_warning_gb = saved.disk_warning_gb;
+        }
+        if !pending(|command| matches!(command, BusCommand::SetDiskWarningGbEnabled(_))) {
+            self.settings.disk_warning_gb_enabled = saved.disk_warning_gb_enabled;
+        }
+        if !pending(|command| matches!(command, BusCommand::SetDiskCriticalGb(_))) {
+            self.settings.disk_critical_gb = saved.disk_critical_gb;
+        }
+        if !pending(|command| matches!(command, BusCommand::SetDiskCriticalGbEnabled(_))) {
+            self.settings.disk_critical_gb_enabled = saved.disk_critical_gb_enabled;
         }
     }
 
-    /// Reconciles the displayed settings when a settings mutation command fails,
-    /// without discarding newer in-flight edits on any field.
-    pub(in crate::client::rooms) fn reconcile_failed_settings_command(
+    /// Reconciles the displayed alert settings when an alert setting command fails,
+    /// without discarding newer in-flight edits or unrelated session-only preferences.
+    pub(in crate::client::rooms) fn reconcile_failed_alert_settings_command(
         &mut self,
         command: &BusCommand,
     ) {
@@ -98,12 +138,8 @@ impl BusUi {
                 | BusCommand::SetDiskWarningGbEnabled(_)
                 | BusCommand::SetDiskCriticalGb(_)
                 | BusCommand::SetDiskCriticalGbEnabled(_)
-                | BusCommand::SetSidebarWidth(_)
-                | BusCommand::SetFeishuNotifications(_)
-                | BusCommand::SetDeveloperSoundName(_)
-                | BusCommand::SetDeveloperSoundEnabled(_)
         ) {
-            self.refresh_settings_from_disk();
+            self.refresh_alert_settings_from_disk();
         }
     }
 
