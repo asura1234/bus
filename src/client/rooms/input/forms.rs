@@ -213,6 +213,13 @@ impl BusUi {
             // Enter alone toggles (Space is deliberately inert in Settings).
             KeyCode::Enter => match self.settings_field {
                 0 => self.toggle_color_blind_mode(),
+                field if field == self.compaction_field() => self.toggle_compaction_limit(),
+                field if field == self.idle_agents_field() => self.toggle_idle_agents_alert(),
+                field if field == self.idle_alert_minutes_field() => {
+                    self.toggle_idle_alert_minutes()
+                }
+                field if field == self.disk_warning_field() => self.toggle_disk_threshold(true),
+                field if field == self.disk_critical_field() => self.toggle_disk_threshold(false),
                 field if field == self.feishu_field() + 1 => self.open_feishu_setting(false),
                 field if field == self.feishu_field() + 2 => self.open_feishu_setting(true),
                 field if field == self.feishu_field() => self.toggle_feishu_notifications(),

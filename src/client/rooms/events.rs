@@ -30,6 +30,37 @@ impl BusUi {
         if pending(|command| matches!(command, BusCommand::SetDeveloperSoundEnabled(_))) {
             settings.developer_sound_enabled = self.settings.developer_sound_enabled;
         }
+        if pending(|command| matches!(command, BusCommand::SetMaxCompactionsPerAgent(_))) {
+            settings.max_compactions_per_agent = self.settings.max_compactions_per_agent;
+        }
+        if pending(|command| matches!(command, BusCommand::SetMaxCompactionsPerAgentEnabled(_))) {
+            settings.max_compactions_per_agent_enabled =
+                self.settings.max_compactions_per_agent_enabled;
+        }
+        if pending(|command| matches!(command, BusCommand::SetIdleAgentsAlert(_))) {
+            settings.idle_agents_alert = self.settings.idle_agents_alert;
+        }
+        if pending(|command| matches!(command, BusCommand::SetIdleAgentsAlertEnabled(_))) {
+            settings.idle_agents_alert_enabled = self.settings.idle_agents_alert_enabled;
+        }
+        if pending(|command| matches!(command, BusCommand::SetIdleAlertMinutes(_))) {
+            settings.idle_alert_minutes = self.settings.idle_alert_minutes;
+        }
+        if pending(|command| matches!(command, BusCommand::SetIdleAlertMinutesEnabled(_))) {
+            settings.idle_alert_minutes_enabled = self.settings.idle_alert_minutes_enabled;
+        }
+        if pending(|command| matches!(command, BusCommand::SetDiskWarningGb(_))) {
+            settings.disk_warning_gb = self.settings.disk_warning_gb;
+        }
+        if pending(|command| matches!(command, BusCommand::SetDiskWarningGbEnabled(_))) {
+            settings.disk_warning_gb_enabled = self.settings.disk_warning_gb_enabled;
+        }
+        if pending(|command| matches!(command, BusCommand::SetDiskCriticalGb(_))) {
+            settings.disk_critical_gb = self.settings.disk_critical_gb;
+        }
+        if pending(|command| matches!(command, BusCommand::SetDiskCriticalGbEnabled(_))) {
+            settings.disk_critical_gb_enabled = self.settings.disk_critical_gb_enabled;
+        }
         self.settings = settings;
     }
 

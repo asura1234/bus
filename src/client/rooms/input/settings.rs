@@ -15,6 +15,16 @@ impl BusUi {
         });
     }
 
+    pub(super) fn toggle_compaction_limit(&mut self) {
+        self.settings_field = self.compaction_field();
+        let enabled = !self.settings.max_compactions_per_agent_enabled;
+        self.settings.max_compactions_per_agent_enabled = enabled;
+        self.queue(
+            BusCommand::SetMaxCompactionsPerAgentEnabled(enabled),
+            Effect::None,
+        );
+    }
+
     pub(super) fn adjust_compaction_limit(&mut self, forward: bool) {
         use crate::messaging::prefs::settings::{
             MAX_COMPACTIONS_PER_AGENT, MIN_COMPACTIONS_PER_AGENT,
@@ -32,6 +42,13 @@ impl BusUi {
         }
     }
 
+    pub(super) fn toggle_idle_agents_alert(&mut self) {
+        self.settings_field = self.idle_agents_field();
+        let enabled = !self.settings.idle_agents_alert_enabled;
+        self.settings.idle_agents_alert_enabled = enabled;
+        self.queue(BusCommand::SetIdleAgentsAlertEnabled(enabled), Effect::None);
+    }
+
     pub(super) fn adjust_idle_agents_alert(&mut self, up: bool) {
         use crate::messaging::prefs::settings::{MAX_IDLE_AGENTS_ALERT, MIN_IDLE_AGENTS_ALERT};
         self.settings_field = self.idle_agents_field();
@@ -47,6 +64,16 @@ impl BusUi {
         }
     }
 
+    pub(super) fn toggle_idle_alert_minutes(&mut self) {
+        self.settings_field = self.idle_alert_minutes_field();
+        let enabled = !self.settings.idle_alert_minutes_enabled;
+        self.settings.idle_alert_minutes_enabled = enabled;
+        self.queue(
+            BusCommand::SetIdleAlertMinutesEnabled(enabled),
+            Effect::None,
+        );
+    }
+
     pub(super) fn adjust_idle_alert_minutes(&mut self, up: bool) {
         use crate::messaging::prefs::settings::{MAX_IDLE_ALERT_MINUTES, MIN_IDLE_ALERT_MINUTES};
         self.settings_field = self.idle_alert_minutes_field();
@@ -59,6 +86,20 @@ impl BusUi {
         if next != current {
             self.settings.idle_alert_minutes = next;
             self.queue(BusCommand::SetIdleAlertMinutes(next), Effect::None);
+        }
+    }
+
+    pub(super) fn toggle_disk_threshold(&mut self, warning: bool) {
+        if warning {
+            self.settings_field = self.disk_warning_field();
+            let enabled = !self.settings.disk_warning_gb_enabled;
+            self.settings.disk_warning_gb_enabled = enabled;
+            self.queue(BusCommand::SetDiskWarningGbEnabled(enabled), Effect::None);
+        } else {
+            self.settings_field = self.disk_critical_field();
+            let enabled = !self.settings.disk_critical_gb_enabled;
+            self.settings.disk_critical_gb_enabled = enabled;
+            self.queue(BusCommand::SetDiskCriticalGbEnabled(enabled), Effect::None);
         }
     }
 
