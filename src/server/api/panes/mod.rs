@@ -228,9 +228,22 @@ impl App {
                         .get(terminal_id)
                         .is_some_and(crate::server::terminals::agents::runtime_is_idle_shell));
         }
-        pane.agent.as_deref().is_some_and(|current| {
-            crate::agents::same_detected_agent(current, &params.expected_agent)
-        }) && terminal.agent_name.as_deref() == Some(params.expected_managed_name.as_str())
+        let agent_matches = match pane.agent.as_deref() {
+            Some(current) => crate::agents::same_detected_agent(current, &params.expected_agent),
+            None => {
+                !pane.agent_process_exited
+                    && params.expected_session_id.is_none()
+                    && terminal.managed_agent_awaiting_startup()
+                    && terminal.managed_agent_kind().is_some_and(|kind| {
+                        crate::agents::same_detected_agent(
+                            crate::agents::agent_label(kind),
+                            &params.expected_agent,
+                        )
+                    })
+            }
+        };
+        agent_matches
+            && terminal.agent_name.as_deref() == Some(params.expected_managed_name.as_str())
             && pane
                 .agent_session
                 .as_ref()

@@ -296,3 +296,50 @@ async fn guarded_close_of_an_exited_provider_closes_its_busy_shell_only_on_exit_
         "the exited provider's busy shell must be closed; response: {response}"
     );
 }
+
+#[tokio::test]
+async fn guarded_close_allows_just_launched_managed_agent_before_first_detection() {
+    let (mut app, mut params, pane_id, _) = guarded_close_fixture();
+    let terminal_id = app.state.terminal_id_for_pane(0, pane_id).unwrap();
+    let (runtime, _rx) =
+        crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(80, 24, 0, b"", 2);
+    app.terminal_runtimes.insert(terminal_id.clone(), runtime);
+
+    let now = std::time::Instant::now();
+    let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+    terminal.clear_agent_name();
+    terminal.set_detected_state(None, AgentState::Idle);
+    terminal.persisted_agent_session = None;
+    terminal.begin_managed_agent(
+        params.expected_managed_name.clone(),
+        crate::agents::AgentKind::Claude,
+        now,
+        std::time::Duration::from_millis(200),
+        std::time::Duration::from_secs(30),
+    );
+    params.expected_agent = "claude".into();
+    params.expected_session_id = None;
+
+    let mut wrong_provider = params.clone();
+    wrong_provider.expected_agent = "codex".into();
+    let error: ErrorResponse = serde_json::from_str(
+        &app.handle_pane_close_if_identity("wrong-provider".into(), wrong_provider),
+    )
+    .unwrap();
+    assert_eq!(error.error.code, "terminal_identity_changed");
+
+    let mut wrong_session = params.clone();
+    wrong_session.expected_session_id = Some("unexpected-session".into());
+    let error: ErrorResponse = serde_json::from_str(
+        &app.handle_pane_close_if_identity("wrong-session".into(), wrong_session),
+    )
+    .unwrap();
+    assert_eq!(error.error.code, "terminal_identity_changed");
+
+    let response = app.handle_pane_close_if_identity("launching".into(), params);
+    let success: SuccessResponse = serde_json::from_str(&response).unwrap_or_else(|e| {
+        panic!("expected guarded close during startup to succeed: {e}: {response}")
+    });
+    assert!(matches!(success.result, ResponseResult::Ok {}));
+    assert!(app.state.workspaces[0].pane_state(pane_id).is_none());
+}
