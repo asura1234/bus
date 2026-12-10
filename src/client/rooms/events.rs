@@ -64,6 +64,49 @@ impl BusUi {
         self.settings = settings;
     }
 
+    /// Re-reads the shared settings file and merges it through `receive_settings`,
+    /// preserving any field that still has an in-flight command.
+    pub(in crate::client::rooms) fn refresh_settings_from_disk(&mut self) {
+        let Some(path) = self.settings_path.as_deref() else {
+            return;
+        };
+        match crate::messaging::prefs::settings::load(path) {
+            Ok(saved) => self.receive_settings(saved),
+            Err(error) => tracing::warn!(
+                event = "bus.settings.load_failed",
+                path = %path.display(),
+                %error,
+            ),
+        }
+    }
+
+    /// Reconciles the displayed settings when a settings mutation command fails,
+    /// without discarding newer in-flight edits on any field.
+    pub(in crate::client::rooms) fn reconcile_failed_settings_command(
+        &mut self,
+        command: &BusCommand,
+    ) {
+        if matches!(
+            command,
+            BusCommand::SetMaxCompactionsPerAgent(_)
+                | BusCommand::SetMaxCompactionsPerAgentEnabled(_)
+                | BusCommand::SetIdleAgentsAlert(_)
+                | BusCommand::SetIdleAgentsAlertEnabled(_)
+                | BusCommand::SetIdleAlertMinutes(_)
+                | BusCommand::SetIdleAlertMinutesEnabled(_)
+                | BusCommand::SetDiskWarningGb(_)
+                | BusCommand::SetDiskWarningGbEnabled(_)
+                | BusCommand::SetDiskCriticalGb(_)
+                | BusCommand::SetDiskCriticalGbEnabled(_)
+                | BusCommand::SetSidebarWidth(_)
+                | BusCommand::SetFeishuNotifications(_)
+                | BusCommand::SetDeveloperSoundName(_)
+                | BusCommand::SetDeveloperSoundEnabled(_)
+        ) {
+            self.refresh_settings_from_disk();
+        }
+    }
+
     /// The coordinator re-reads the shared settings each tick, so its Feishu
     /// status carries a change made by another Bus session. Mirror the live
     /// toggle unless this client's own toggle is still awaiting its result.

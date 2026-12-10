@@ -532,6 +532,7 @@ impl BusUi {
     }
 
     fn open_sound_settings(&mut self) {
+        self.refresh_settings_from_disk();
         self.settings_field = 0;
         self.settings_scroll = 0;
         if self.system_sounds.is_none() {

@@ -122,6 +122,93 @@ fn all_five_agent_and_disk_rows_render_checkboxes_and_toggle_via_mouse_and_enter
 }
 
 #[test]
+fn failed_alert_checkbox_save_restores_persisted_value_and_keeps_newer_pending_edits() {
+    let root = crate::utils::test_temp::unique_temp_path("bus-failed-checkbox-save");
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("settings.json");
+    crate::messaging::prefs::settings::save(
+        &path,
+        &crate::messaging::prefs::settings::BusSettings::default(),
+    )
+    .unwrap();
+
+    let (mut ui, _, _) = fixture();
+    ui.settings_path = Some(path.clone());
+    ui.action(render::Action::Settings);
+    let leave_id = ui.pending.back().unwrap().id;
+    ui.action(render::Action::ToggleDiskWarningGb);
+    let failed_id = ui.pending.back().unwrap().id;
+    // Queue a newer edit to another field so we also verify reconciliation keeps it.
+    ui.action(render::Action::ToggleDiskCriticalGb);
+    assert!(!ui.settings.disk_warning_gb_enabled);
+    assert!(!ui.settings.disk_critical_gb_enabled);
+
+    ui.receive_event(BusEvent::CommandFinished {
+        command_id: leave_id,
+        result: Ok(()),
+    });
+    ui.receive_event(BusEvent::CommandFinished {
+        command_id: failed_id,
+        result: Err("Could not save Bus settings: lock timed out".into()),
+    });
+    let mut snapshot = (*ui.snapshot).clone();
+    snapshot.last_command_id = failed_id;
+    ui.receive_snapshot(Arc::new(snapshot));
+    ui.settle();
+
+    assert!(
+        ui.settings.disk_warning_gb_enabled,
+        "failed save must restore persisted true for disk warning"
+    );
+    assert!(
+        !ui.settings.disk_critical_gb_enabled,
+        "in-flight toggle on disk critical must be preserved"
+    );
+    let screen = room_screen(&mut ui, 120, 60);
+    assert!(screen.contains("[x] Disk warning (GB free)"), "{screen}");
+    assert!(screen.contains("[ ] Disk critical (GB free)"), "{screen}");
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn opening_settings_refreshes_alert_checkboxes_from_shared_settings_file() {
+    let root = crate::utils::test_temp::unique_temp_path("bus-reopen-settings-refresh");
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("settings.json");
+    crate::messaging::prefs::settings::save(
+        &path,
+        &crate::messaging::prefs::settings::BusSettings::default(),
+    )
+    .unwrap();
+
+    let (mut ui, _, _) = fixture();
+    ui.settings_path = Some(path.clone());
+    assert!(ui.settings.disk_critical_gb_enabled);
+
+    // Another session or external writer disables disk_critical_gb_enabled.
+    crate::messaging::prefs::settings::update(&path, |saved| {
+        saved.disk_critical_gb_enabled = false;
+    })
+    .unwrap();
+
+    // Opening Settings reloads the shared file so the screen shows [ ] and the first click toggles to true.
+    ui.action(render::Action::Settings);
+    assert!(!ui.settings.disk_critical_gb_enabled);
+    let screen = room_screen(&mut ui, 120, 60);
+    assert!(screen.contains("[ ] Disk critical (GB free)"), "{screen}");
+
+    ui.action(render::Action::ToggleDiskCriticalGb);
+    assert!(ui.settings.disk_critical_gb_enabled);
+    assert!(matches!(
+        ui.pending.back().map(|p| &p.command),
+        Some(BusCommand::SetDiskCriticalGbEnabled(true))
+    ));
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn disk_settings_arrow_steppers_show_defaults_and_queue_changes() {
     let (mut ui, _, _) = fixture();
     ui.action(render::Action::Settings);
