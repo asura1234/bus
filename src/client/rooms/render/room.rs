@@ -246,16 +246,26 @@ impl BusUi {
         // in this viewport.
         let base_chrome = 4 + banner_height;
         let bar_budget = composer_bottom.saturating_sub(10 + base_chrome);
-        let bar_height = if recipients.chips.is_empty() {
+        let mut bar_height = if recipients.chips.is_empty() {
             1
         } else {
             recipients.height.min((bar_budget / 3 * 3).max(3))
         };
-        view.recipient_max_scroll = recipients.height.saturating_sub(bar_height);
         // Omit the empty attachment row only when reserving it would leave
         // the draft editor with zero visible rows on a very short terminal.
         let file_row = u16::from(has_files || composer_bottom >= bar_height + base_chrome + 1);
         let chrome_rows = 3 + file_row + banner_height;
+        // Collapse the 3-row boxed recipient bar to a single inline row when
+        // keeping it boxed (for example with an attachment and reply banner
+        // at 8 rows) would otherwise leave zero editable draft rows.
+        if bar_height > 1 && composer_bottom < bar_height + chrome_rows + 1 {
+            bar_height = 1;
+        }
+        view.recipient_max_scroll = if bar_height == 1 {
+            0
+        } else {
+            recipients.height.saturating_sub(bar_height)
+        };
         // One active draft per frame, independent of agent/pane cardinality.
         let max_height = composer_bottom.saturating_sub(bar_height + chrome_rows);
         let text_height = match local.composer_size {

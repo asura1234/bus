@@ -276,8 +276,9 @@ fn attachment_hover_keeps_top_border_and_reply_banner_clean_at_45x25() {
         .state
         .post_to_developer(room, sender, "Original".into(), vec![], 3)
         .unwrap();
-    // Nine wrapped lines at 45x25 (main width 30, editor width 26).
-    let path = std::path::PathBuf::from(format!("/tmp/{}/tail-marker.md", "segment-".repeat(28)));
+    // Nine wrapped lines at 45x25 (main width 30, editor width 26): 230 ASCII cells.
+    let path = std::path::PathBuf::from(format!("/tmp/{}/tail-marker.md", "a".repeat(210)));
+    assert_eq!(render::wrap(&path.to_string_lossy(), 26).len(), 9);
     snapshot.state.attach_file(room, path.clone()).unwrap();
     snapshot.revision += 1;
     ui.receive_snapshot(Arc::new(snapshot));
@@ -394,5 +395,57 @@ fn recipient_picker_keeps_top_border_and_reply_banner_clean_at_80x16_with_seven_
         &buffer,
         &full_banner,
         "80x16 full-composer picker fallback during reply",
+    );
+}
+
+#[test]
+fn attached_reply_keeps_draft_and_caret_visible_in_eight_rows() {
+    let (mut ui, room, sender) = fixture();
+    let mut snapshot = (*ui.snapshot).clone();
+    let source = snapshot
+        .state
+        .post_to_developer(room, sender, "Source message".into(), vec![], 3)
+        .unwrap();
+    snapshot
+        .state
+        .attach_file(room, "/tmp/evidence.txt".into())
+        .unwrap();
+    snapshot.revision += 1;
+    ui.receive_snapshot(Arc::new(snapshot));
+    ui.open_room(room);
+    ui.locals.get_mut(&room).unwrap().recipients.insert(sender);
+
+    for character in "my reply".chars() {
+        key(&mut ui, KeyCode::Char(character), KeyModifiers::NONE);
+    }
+    let before_reply = room_screen(&mut ui, 80, 8);
+    assert!(before_reply.contains("my reply") && before_reply.contains("evidence.txt"));
+    assert!(ui.view.cursor.is_some());
+
+    ui.action(render::Action::Reply(source, sender));
+    let taller = room_screen(&mut ui, 80, 9);
+    assert!(taller.contains("my reply") && taller.contains("evidence.txt"));
+    assert!(ui.view.cursor.is_some());
+
+    let buffer = render_buffer(&mut ui, 80, 8);
+    let short = room_screen(&mut ui, 80, 8);
+    let full_banner = format!("Reply to message #{} (Esc to cancel)", source.0);
+    assert_clean_top_border_and_inner_banner(
+        &ui,
+        &buffer,
+        &full_banner,
+        "80x8 attached active reply",
+    );
+    assert!(short.contains("evidence.txt"));
+    assert!(
+        short.contains("author"),
+        "inline recipient label stays visible: {short:?}"
+    );
+    assert_eq!(ui.locals[&room].text.text, "my reply");
+    assert!(
+        ui.view.composer.height >= 1 && short.contains("my reply") && ui.view.cursor.is_some(),
+        "attached reply text and caret must be visible at 80x8; editor={:?}, cursor={:?}, screen={short:?}",
+        ui.view.composer,
+        ui.view.cursor
     );
 }
