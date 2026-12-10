@@ -248,6 +248,12 @@ fn master_invalid_pwd_and_duplicate_name_stay_inline() {
     session.ok(&["click", "--hit", "add"]);
     session.ok(&["wait", "--text", "Agent PWD", "--timeout", "2s"]);
     assert!(screen(&session).contains(FORM));
+
+    // Compact 80x16 MASTER pane must still display the inline PWD diagnostic.
+    session.ok(&["resize", "80x16"]);
+    session.ok(&["click", "--hit", "add"]);
+    session.ok(&["wait", "--text", "Agent PWD", "--timeout", "2s"]);
+    session.ok(&["resize", "140x40"]);
     session.ok(&["press", "Esc"]);
     let after = screen(&session);
     assert!(!after.contains("bad-orch"), "{after}");
@@ -315,4 +321,124 @@ fn project_hook_consent_remains_required_after_the_form_closes() {
     // Only the real roster row has a provider label.
     session.ok(&["wait", "--text", "Codex"]);
     assert_eq!(bus_state(&session)["agents"][0]["name"], "codex-worker");
+}
+
+#[test]
+fn open_hook_consent_dismisses_via_sidebar_delete() {
+    let session = Session::start("add-cnsx");
+    let project = home(&session).join("review-consent");
+    fs::create_dir(&project).unwrap();
+    form(&session, "hook-review", "codex", "~/review-consent");
+    session.ok(&["press", "Enter"]);
+    session.ok(&["wait", "--text", "Bus will add a few hooks"]);
+    let open = screen(&session);
+    assert!(open.contains("Review hooks"), "{open}");
+    session.ok(&["click", "--hit", "delete-agent:hook-review"]);
+    session.ok(&[
+        "wait",
+        "--text",
+        "Bus will add a few hooks",
+        "--gone",
+        "--timeout",
+        "2s",
+    ]);
+    let after = screen(&session);
+    assert!(!after.contains("Review hooks"), "{after}");
+    assert!(!after.contains("hook-rev"), "{after}");
+    assert!(bus_state(&session)["agents"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn dismissing_slow_launch_and_readding_same_name_leaves_replacement_alive() {
+    let session = Session::start("add-rtry");
+    let bashrc = home(&session).join(".bashrc");
+    fs::write(&bashrc, "/bin/sleep 9\n").unwrap();
+    form(&session, "again", "claude", "~/");
+    session.ok(&["press", "Enter"]);
+    session.ok(&["wait", "--text", "Launching", "--timeout", "2s"]);
+    let before_click = screen(&session);
+    assert!(
+        !before_click.contains("Claude Code"),
+        "expected provisional Launching row before snapshot: {before_click}"
+    );
+    // Click the visible × by text on its row rather than `--hit`, because
+    // querying coordinator `ui hits` waits behind the in-flight slow AddAgent.
+    let row = before_click
+        .lines()
+        .enumerate()
+        .find_map(|(r, line)| (line.contains("again") && line.contains("Launching")).then_some(r))
+        .unwrap_or_else(|| panic!("missing Launching × row in:\n{before_click}"));
+    session.ok(&["click", "--text", "×", "--rows", &format!("{row}-{row}")]);
+    session.ok(&["wait", "--text", "Launching", "--gone", "--timeout", "2s"]);
+
+    // Submit the replacement via visible text click (no coordinator `ui hits`
+    // round-trip) so it queues while the first dismissed launch is still in flight.
+    session.ok(&["press", "Ctrl+n"]);
+    session.ok(&["type", "again"]);
+    session.ok(&["press", "Tab"]);
+    session.ok(&["wait", "--text", "Claude Code", "--timeout", "2s"]);
+    session.ok(&["click", "--text", "Claude Code"]);
+    session.ok(&["press", "Ctrl+a"]);
+    session.ok(&["press", "Ctrl+k"]);
+    session.ok(&["type", "~/"]);
+    session.ok(&["press", "Enter"]);
+    session.ok(&["wait", "--text", "Launching", "--timeout", "2s"]);
+    let during_retry = screen(&session);
+    assert!(
+        !during_retry.contains("Claude Code"),
+        "expected deferred replacement to show Launching while first launch is still in flight: {during_retry}"
+    );
+    // Let the replacement launch quickly once the first dismissed launch finishes
+    // its 9-second shell startup and auto-deletes.
+    let _ = fs::remove_file(&bashrc);
+    session.ok(&["wait", "--text", "Claude Code", "--timeout", "25s"]);
+    session.ok(&["wait", "--text", "Launching", "--gone", "--timeout", "25s"]);
+    session.ok(&[
+        "wait",
+        "--state",
+        "agents.*.status == idle",
+        "--timeout",
+        "25s",
+    ]);
+    let final_screen = screen(&session);
+    assert!(
+        !final_screen.contains("Could not add again"),
+        "{final_screen}"
+    );
+    assert!(!final_screen.contains("Unavailable"), "{final_screen}");
+    let agents = bus_state(&session)["agents"].as_array().unwrap().clone();
+    assert_eq!(agents.len(), 1, "{agents:?}");
+    assert_eq!(agents[0]["name"], "again");
+}
+
+#[test]
+fn inline_agent_rename_shows_reserved_name_reason_in_sidebar() {
+    let session = Session::start("add-ren");
+    let pwd = home(&session);
+    let (code, reply) = parse(scratch_bus(
+        &session,
+        &[
+            "agent",
+            "add",
+            "--room",
+            "bus",
+            "--name",
+            "worker",
+            "--provider",
+            "claude",
+            "--pwd",
+            pwd.to_str().unwrap(),
+        ],
+    ));
+    assert_eq!(code, 0, "{reply}");
+    session.ok(&["wait", "--text", "worker", "--timeout", "5s"]);
+    session.ok(&["click", "--hit", "agent:worker"]);
+    session.ok(&["press", "f2"]);
+    session.ok(&["press", "Ctrl+a"]);
+    session.ok(&["press", "Ctrl+k"]);
+    session.ok(&["type", "you"]);
+    session.ok(&["press", "Enter"]);
+    session.ok(&["wait", "--text", "reserved", "--timeout", "2s"]);
+    session.ok(&["press", "Esc"]);
+    assert_eq!(bus_state(&session)["agents"][0]["name"], "worker");
 }
