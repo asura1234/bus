@@ -251,16 +251,17 @@ Default prompt is built in (orchestration/prompt.md); --system-prompt TEXT or
 {{ROOM_ID}}, {{AGENT_NAME}}, {{DOCS}} (the session's <BUS_DATA_DIR>/docs/) and
 {{WORKFLOWS_DIR}} (the resolved workflow directory). The docs contain the guides,
 workflow-create.md, templates and shipped workflows; see the named-workflows rule.
-Bus saves system-prompt.md in the launch's callback folder and passes the prompt
-again on resume. --args combines with Bus-owned prompt arguments.
-Claude gets --append-system-prompt-file; saved Codex gets a developer_instructions
-pointer via -c; Cursor, Grok and AGY receive a first message. Kimi uses an agent
+Bus saves system-prompt.md in the launch's callback folder and re-applies launch
+prompt arguments on resume for providers that take them. --args combines with
+Bus-owned prompt arguments. Claude gets --append-system-prompt-file; saved Codex
+gets a developer_instructions pointer via -c; Cursor, Grok and AGY receive a
+first message once per conversation. Kimi uses an agent
 file for new sessions and retains it on exact --session resume. Its hooks and
 session files live in an owner-only per-agent home. New PWD trust prompts require
 an explicit answer; Bus does not pre-trust folders.
 
 Adopt an existing session with --args '--resume UUID' (Claude/Cursor),
---args 'resume UUID' (Codex) or --args '--conversation UUID' (AGY).
+--args 'resume UUID' (Codex workers) or --args '--conversation UUID' (AGY).
 Quit it elsewhere first, use its original PWD, and supply exactly one UUID,
 never a picker/--continue/--last/--fork-session. A session bound to another Bus
 agent is refused. Find IDs with provider /status or cursor-agent ls. Hooks bind
