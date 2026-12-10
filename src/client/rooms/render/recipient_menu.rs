@@ -6,6 +6,7 @@ use super::text::provider;
 use super::{Action, View, ACCENT};
 use crate::messaging::model::Room;
 use ratatui::layout::{Margin, Rect};
+use unicode_width::UnicodeWidthStr;
 
 impl BusUi {
     pub(super) fn recipient_bar_view(&self, view: &mut View, recipients: &RecipientLayout) {
@@ -41,6 +42,29 @@ impl BusUi {
         if empty && at_width > 3 {
             let hint = Rect::new(at_x + 3, controls_y, at_width - 3, 1);
             view.row(hint, "Choose agents", None, false, true);
+        }
+        if bar_height == 1 {
+            let mut chip_x = at_x + 3;
+            let right = x + width;
+            for chip in &recipients.chips {
+                let available = right.saturating_sub(chip_x);
+                if available == 0 {
+                    break;
+                }
+                let color = self
+                    .snapshot
+                    .state
+                    .agent(chip.agent)
+                    .map_or(ACCENT, |agent| {
+                        message_name_color(&self.snapshot.state, self.room, agent, &self.settings)
+                    });
+                let label_width = (chip.label.width() as u16).min(available);
+                let rect = Rect::new(chip_x, controls_y, label_width, 1);
+                view.row(rect, &chip.label, Some(Action::Recipients), false, false);
+                view.color_last_row(rect, color);
+                chip_x = chip_x.saturating_add(label_width).saturating_add(2);
+            }
+            return;
         }
         for chip in &recipients.chips {
             if chip.rect.y < self.recipient_scroll
@@ -85,12 +109,22 @@ impl BusUi {
         let entries = agents.len().saturating_add(1);
         let above = view.composer_box.y.saturating_sub(1);
         let wanted = entries.saturating_add(2);
-        // Prefer the space above the composer. An expanded draft or a short
-        // terminal instead lends the picker the main area's full height.
-        let (bottom, available) = if usize::from(above) >= wanted.min(5) {
+        // Prefer the scrollable space above the composer whenever at least one
+        // framed choice fits. When falling back over the composer, keep its
+        // top border and any inner banner uncovered when room remains.
+        let (bottom, available) = if usize::from(above) >= wanted.min(3) {
             (view.composer_box.y, above)
         } else {
-            (view.composer_box.bottom(), view.composer_box.bottom())
+            let below_banner = view
+                .composer_box
+                .bottom()
+                .saturating_sub(view.recipient_bar.y);
+            let available = if below_banner >= 3 {
+                below_banner
+            } else {
+                view.composer_box.bottom()
+            };
+            (view.composer_box.bottom(), available)
         };
         let height = wanted.min(usize::from(available)) as u16;
         let menu = Rect::new(
