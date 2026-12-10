@@ -47,7 +47,7 @@ impl BusState {
                 continue;
             }
             let queued = self
-                .requests()
+                .live_requests()
                 .find(|r| {
                     r.phase == RequestPhase::Queued
                         && r.prompt.author == Author::Agent(worker)
@@ -101,7 +101,7 @@ impl BusState {
         let mut notices = BTreeSet::new();
         let mut changed = false;
         let stored: BTreeSet<_> = self
-            .requests()
+            .live_requests()
             .filter(|request| {
                 self.orchestrator_final_to_worker(request)
                     || self.reply_needs_ack(request) && self.captured_reply_already_sent(request)
@@ -111,7 +111,7 @@ impl BusState {
         let keys: Vec<_> = if stored.is_empty() {
             vec![]
         } else {
-            self.requests()
+            self.live_requests()
                 .filter(|request| {
                     request.reply().is_some()
                         && stored.contains(&(reply_key(request), request.prompt.author.clone()))
@@ -175,7 +175,7 @@ impl BusState {
     ) -> Vec<Part> {
         let mut parts = Vec::new();
         let mut replies: BTreeMap<(RequestId, Author), Vec<&Request>> = BTreeMap::new();
-        for request in self.requests().filter(|r| self.reply_needs_ack(r)) {
+        for request in self.live_requests().filter(|r| self.reply_needs_ack(r)) {
             let key = request.id;
             if selected(
                 self.reply_routes
@@ -234,7 +234,8 @@ impl BusState {
                 continue;
             };
             let author_waits = matches!(event.kind, WorkerEventKind::Outcome)
-                && self.requests().any(|r| {
+                && !waited.is_empty()
+                && self.live_requests().any(|r| {
                     event.group == Some(reply_key(r))
                         && self.reply_orchestrator(r).is_some()
                         && waited.contains(&r.prompt.id)

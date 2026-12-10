@@ -257,8 +257,16 @@ impl BusState {
         self.requests.get(&id).or_else(|| self.history.request(id))
     }
 
+    /// Live requests only (excludes permanent `history.jsonl` archive).
+    pub(crate) fn live_requests(&self) -> impl DoubleEndedIterator<Item = &Request> {
+        self.requests.values()
+    }
+
     /// Live and archived requests, in id order.
-    pub(crate) fn requests(&self) -> impl Iterator<Item = &Request> {
+    ///
+    /// Prefer `live_requests()`, `unsettled_requests()`, `recent_room_requests()`,
+    /// or `requests_for_message()` on UI and coordinator hot paths.
+    pub(crate) fn all_requests_including_archive(&self) -> impl Iterator<Item = &Request> {
         MergeById {
             newest_first: false,
             live: self.requests.values().peekable(),
@@ -299,8 +307,21 @@ impl BusState {
         }
     }
 
+    /// Live notices for `room` only (excludes permanent `history.jsonl` archive).
+    pub(crate) fn live_notices(&self, room: RoomId) -> impl DoubleEndedIterator<Item = &Prompt> {
+        self.rooms
+            .get(&room)
+            .into_iter()
+            .flat_map(|room| room.notices.iter())
+    }
+
     /// A room's archived then live notices, in id order.
-    pub(crate) fn notices(&self, room: RoomId) -> impl DoubleEndedIterator<Item = &Prompt> {
+    ///
+    /// Prefer `live_notices()` on UI and coordinator hot paths.
+    pub(crate) fn all_notices_including_archive(
+        &self,
+        room: RoomId,
+    ) -> impl DoubleEndedIterator<Item = &Prompt> {
         self.history.room_notices(room).chain(
             self.rooms
                 .get(&room)
@@ -309,8 +330,36 @@ impl BusState {
         )
     }
 
+    /// Whether `room` has a live or archived notice with `id`.
+    pub(crate) fn has_notice(&self, room: RoomId, id: PromptId) -> bool {
+        self.rooms.get(&room).is_some_and(|room| {
+            room.notices
+                .binary_search_by_key(&id, |notice| notice.id)
+                .is_ok()
+        }) || self
+            .history
+            .notices
+            .get(&room)
+            .is_some_and(|notices| notices.contains_key(&id))
+    }
+
+    /// Whether `id` appears as the prompt of any live or archived request.
+    pub(crate) fn has_prompt_in_requests(&self, id: PromptId) -> bool {
+        self.requests_for_message(id).next().is_some()
+    }
+
     pub(crate) fn history(&self) -> &Arc<History> {
         &self.history
+    }
+
+    #[cfg(test)]
+    pub(crate) fn requests(&self) -> impl Iterator<Item = &Request> {
+        self.all_requests_including_archive()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notices(&self, room: RoomId) -> impl DoubleEndedIterator<Item = &Prompt> {
+        self.all_notices_including_archive(room)
     }
 
     /// Settles `id` with `reply` for tests that still store an explicit answer.

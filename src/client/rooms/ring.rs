@@ -20,6 +20,9 @@ pub(super) fn new_message_should_ring(previous: &BusState, next: &BusState) -> b
 /// only each room's latest, because the developer may send right after an agent
 /// within one snapshot interval.
 pub(super) fn ringing_room(previous: &BusState, next: &BusState) -> Option<RoomId> {
+    if !next.rooms().any(Room::sound_enabled) {
+        return None;
+    }
     let rings = |room: RoomId| next.room(room).is_some_and(Room::sound_enabled);
     let new_reply = next
         .rooms()
@@ -38,7 +41,7 @@ pub(super) fn ringing_room(previous: &BusState, next: &BusState) -> Option<RoomI
         return new_reply;
     }
     let known: BTreeSet<PromptId> = previous
-        .requests()
+        .live_requests()
         .map(|request| request.prompt.id)
         .chain(
             previous
@@ -48,10 +51,10 @@ pub(super) fn ringing_room(previous: &BusState, next: &BusState) -> Option<RoomI
         .chain(
             previous
                 .rooms()
-                .flat_map(|room| previous.notices(room.id).map(|prompt| prompt.id)),
+                .flat_map(|room| previous.live_notices(room.id).map(|prompt| prompt.id)),
         )
         .collect();
-    next.requests()
+    next.live_requests()
         .map(|request| (request.room_id, &request.prompt))
         .chain(
             next.rooms()
@@ -59,12 +62,14 @@ pub(super) fn ringing_room(previous: &BusState, next: &BusState) -> Option<RoomI
         )
         .chain(
             next.rooms()
-                .flat_map(|room| next.notices(room.id).map(move |prompt| (room.id, prompt))),
+                .flat_map(|room| next.live_notices(room.id).map(move |prompt| (room.id, prompt))),
         )
         .find(|(room, prompt)| {
             prompt.author != Author::Developer
-                && !known.contains(&prompt.id)
                 && rings(*room)
+                && !known.contains(&prompt.id)
+                && !previous.has_notice(*room, prompt.id)
+                && !previous.has_prompt_in_requests(prompt.id)
                 && !next.stale_dialog_notice(*room, prompt)
         })
         .map(|(room, _)| room)

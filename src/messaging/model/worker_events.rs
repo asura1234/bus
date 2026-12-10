@@ -63,7 +63,7 @@ impl BusState {
     /// Codex Stop without task metadata). Keep the original outcome immutable
     /// and route changed text as a follow-up, under the same attested turn.
     pub(crate) fn late_worker_request(&self, callback: &ProviderCallback) -> Option<&Request> {
-        self.requests().find(|r| {
+        self.live_requests().find(|r| {
             // Coalesced and steered members share the lead's submission and
             // final. The member proves who awaits the answer; the lead proves
             // which provider turn owns it, including its callback boundary.
@@ -95,7 +95,7 @@ impl BusState {
     /// deliberately backfills retained outcomes rather than guessing them seen.
     pub(crate) fn retain_worker_outcomes(&mut self, now_ms: u64) -> bool {
         let requests: Vec<_> = self
-            .requests()
+            .live_requests()
             .filter(|r| !retired_automation(r))
             // A cancelled reply wake is not an unanswered request to this worker.
             .filter(|r| !(r.bus_generated && matches!(r.prompt.author, Author::Agent(_))))
@@ -251,7 +251,7 @@ impl BusState {
         let at = request
             .completed_at_ms
             .unwrap_or(request.prompt.submitted_at_ms);
-        if self.requests().any(|other| {
+        if self.live_requests().any(|other| {
             other.agent_id == request.agent_id
                 && other.id != request.id
                 && other.prompt.submitted_at_ms >= at
@@ -295,7 +295,7 @@ impl BusState {
             return;
         }
         let requests: Vec<_> = self
-            .requests()
+            .live_requests()
             .filter(|r| {
                 r.agent_id == worker && !r.settled() && self.reply_orchestrator(r).is_some()
             })
@@ -331,7 +331,7 @@ impl BusState {
         // behind the notification payload limit.
         let mut groups = std::collections::BTreeMap::<_, Vec<&Request>>::new();
         for member in self
-            .requests()
+            .live_requests()
             .filter(|r| reply_key(r) == reply_key(request))
         {
             if member.steered && member.phase == RequestPhase::Abandoned && member.reply().is_none()
@@ -437,14 +437,14 @@ impl BusState {
 
     pub(super) fn prune_worker_events(&mut self, now_ms: u64) -> bool {
         let groups: std::collections::BTreeSet<_> = self
-            .requests()
+            .all_requests_including_archive()
             .filter(|r| self.routing_source(r))
             .map(reply_key)
             .collect();
         let messages: std::collections::BTreeSet<_> = self
             .rooms()
             .flat_map(|room| {
-                self.notices(room.id)
+                self.all_notices_including_archive(room.id)
                     .filter(|p| p.submitted_at_ms >= self.routing_before_ms)
                     .map(|p| p.id)
             })

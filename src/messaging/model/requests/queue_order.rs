@@ -95,7 +95,7 @@ impl BusState {
 
     /// The requests that joined `lead`'s group, oldest first.
     pub(crate) fn group_members(&self, lead: RequestId) -> Vec<RequestId> {
-        self.requests()
+        self.live_requests()
             .filter(|request| request.group == Some(lead))
             .map(|request| request.id)
             .collect()

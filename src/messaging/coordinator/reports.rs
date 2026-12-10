@@ -51,7 +51,7 @@ pub(super) fn pending_report(
     }
     // Keep the closed request's attested identity when its final arrives late.
     let turn = callback.provider_turn_id.as_deref()?;
-    let mut owners = state.requests().filter(|request| {
+    let mut owners = state.live_requests().filter(|request| {
         let Some(lead) = state.request(request.group.unwrap_or(request.id)) else {
             return false;
         };
@@ -175,7 +175,7 @@ pub(super) fn post_report(
         report.turn.as_deref().map(|turn| (&report.session, turn)),
     );
     let already_posted = state
-        .notices(report.master)
+        .all_notices_including_archive(report.master)
         .rev()
         .take_while(|notice| notice.id.0 >= first)
         .find(|notice| notice.author == Author::Agent(report.agent))

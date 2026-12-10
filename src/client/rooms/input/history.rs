@@ -3,11 +3,13 @@ use super::super::{editor::Editor, BusUi, HistorySearch};
 use crate::messaging::model::RoomId;
 use crossterm::event::{KeyCode, KeyModifiers};
 
+const MAX_RECALL_PROMPTS: usize = 200;
+
 impl BusUi {
     /// Recall entries oldest first. Local drafts (sent or archived with Esc
-    /// Esc) and persisted prompts merge by time, so an archived edit of a
+    /// Esc) and recent persisted prompts merge by time, so an archived edit of a
     /// sent prompt is newer than that prompt and comes back on the first Up.
-    pub(super) fn history_entries(&self, room: RoomId) -> Vec<String> {
+    pub(in crate::client::rooms) fn history_entries(&self, room: RoomId) -> Vec<String> {
         let state = &self.snapshot.state;
         let mut stamped: Vec<(u64, &str)> = self
             .locals
@@ -16,25 +18,37 @@ impl BusUi {
             .flat_map(|local| &local.recall)
             .map(|recalled| (recalled.at_ms, recalled.text.as_str()))
             .collect();
-        let prompts = state
-            .requests()
-            .filter(|request| {
-                request.room_id == room && super::super::history::visible_request(request)
-            })
-            .map(|request| &request.prompt);
-        stamped.extend(prompts.map(|prompt| (prompt.submitted_at_ms, prompt.text.as_str())));
+        let mut prompts_seen = std::collections::BTreeSet::new();
+        for request in state
+            .recent_room_requests(room, u64::MAX)
+            .filter(|request| super::super::history::visible_request(request))
+        {
+            if prompts_seen.insert(request.prompt.id) {
+                stamped.push((
+                    request.prompt.submitted_at_ms,
+                    request.prompt.text.as_str(),
+                ));
+                if prompts_seen.len() >= MAX_RECALL_PROMPTS {
+                    break;
+                }
+            }
+        }
         // Only a durable notice can supply the latest non-request recall entry.
         // The obsolete latest-only cache cannot recreate a hidden diagnostic.
         let latest = state
             .room(room)
             .and_then(|room| room.latest_prompt.as_ref())
             .map(|prompt| prompt.id);
-        stamped.extend(
-            state
-                .notices(room)
-                .filter(|prompt| Some(prompt.id) == latest)
-                .map(|prompt| (prompt.submitted_at_ms, prompt.text.as_str())),
-        );
+        if let Some(latest_id) = latest {
+            if let Some(prompt) = state
+                .all_notices_including_archive(room)
+                .rev()
+                .take_while(|prompt| prompt.id >= latest_id)
+                .find(|prompt| prompt.id == latest_id)
+            {
+                stamped.push((prompt.submitted_at_ms, prompt.text.as_str()));
+            }
+        }
         // Stable, so same-millisecond entries keep local-before-persisted order.
         stamped.sort_by_key(|(at_ms, _)| *at_ms);
         // Each text once, at its newest position: Up walks distinct prompts.

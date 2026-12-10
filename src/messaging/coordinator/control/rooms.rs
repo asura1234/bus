@@ -94,7 +94,7 @@ impl Worker {
         self.expire_queued_requests(now)?;
         // Group once: constructing each delivery must not rescan all history.
         let mut deliveries = BTreeMap::<_, Vec<_>>::new();
-        for request in self.state.requests() {
+        for request in self.state.all_requests_including_archive() {
             deliveries
                 .entry(request.prompt.id)
                 .or_default()
@@ -104,11 +104,15 @@ impl Worker {
         // developer, interrupts) were delivered to nobody.
         let mut messages = self
             .state
-            .requests()
+            .all_requests_including_archive()
             .filter(|r| r.room_id == room)
             .map(|r| (r.prompt.id, (&r.prompt, true)))
             .collect::<BTreeMap<_, _>>();
-        messages.extend(self.state.notices(room).map(|n| (n.id, (n, false))));
+        messages.extend(
+            self.state
+                .all_notices_including_archive(room)
+                .map(|n| (n.id, (n, false))),
+        );
         if let Some(before) = before {
             messages.retain(|id, _| id.0 < before);
         }
@@ -175,8 +179,8 @@ impl Worker {
     fn control_history_room(&self, selector: &str) -> Result<RoomId, String> {
         if let Ok(id) = selector.parse::<u64>().map(RoomId) {
             if self.state.history_room_name(id).is_some()
-                || self.state.requests().any(|r| r.room_id == id)
-                || self.state.notices(id).next().is_some()
+                || self.state.recent_room_requests(id, u64::MAX).next().is_some()
+                || self.state.all_notices_including_archive(id).next().is_some()
             {
                 return Ok(id);
             }

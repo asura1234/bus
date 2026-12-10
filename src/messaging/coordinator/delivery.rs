@@ -424,7 +424,7 @@ impl Worker {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
                 Err(error) => return Err(error.to_string()),
             };
-        if self.state.requests().any(|request| {
+        if self.state.live_requests().any(|request| {
             request.agent_id == agent.id
                 && request.bus_generated
                 && request.prompt.text.ends_with(&instructions)

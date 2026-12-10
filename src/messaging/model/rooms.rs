@@ -133,7 +133,7 @@ impl BusState {
                 .rooms
                 .values()
                 .any(|room| room.kind == RoomKind::Work || !room.notices.is_empty())
-            || self.requests().next().is_some()
+            || self.live_requests().next().is_some()
             || self.history.len() > 0
     }
 

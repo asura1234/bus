@@ -48,8 +48,11 @@ impl Worker {
             }
         }
         let mut state = self.state.clone();
-        let known: std::collections::BTreeSet<_> =
-            self.state.requests().map(|request| request.id).collect();
+        let known: std::collections::BTreeSet<_> = self
+            .state
+            .live_requests()
+            .map(|request| request.id)
+            .collect();
         let now = crate::messaging::storage::io::now_ms();
         let outcome = state.ingest_feishu_reply(input, &settings.feishu_recipient, now)?;
         // A Feishu reply is the developer's message. Every request this ingest
@@ -57,7 +60,7 @@ impl Worker {
         // every other developer path. Alias and parked resolutions created by
         // this ingest are included.
         let created: Vec<_> = state
-            .requests()
+            .live_requests()
             .filter(|request| {
                 !known.contains(&request.id)
                     && request.prompt.author == crate::messaging::model::Author::Developer

@@ -49,10 +49,10 @@ impl BusState {
                 latest = Some(latest.map_or(at, |prior: u64| prior.max(at)));
             }
         };
-        for prompt in self.notices(room) {
+        for prompt in self.live_notices(room) {
             note(&prompt.author, &prompt.text, prompt.submitted_at_ms);
         }
-        for other in self.requests().filter(|other| other.room_id == room) {
+        for other in self.live_requests().filter(|other| other.room_id == room) {
             note(
                 &other.prompt.author,
                 &other.prompt.text,
@@ -131,12 +131,19 @@ impl BusState {
     }
 
     fn prompt_text(&self, room: RoomId, id: PromptId) -> Option<&str> {
-        self.notices(room)
+        self.live_notices(room)
             .find(|prompt| prompt.id == id)
+            .or_else(|| {
+                self.history
+                    .notices
+                    .get(&room)
+                    .and_then(|notices| notices.get(&id))
+                    .map(std::sync::Arc::as_ref)
+            })
             .map(|prompt| prompt.text.as_str())
             .or_else(|| {
-                self.requests()
-                    .find(|request| request.room_id == room && request.prompt.id == id)
+                self.requests_for_message(id)
+                    .find(|request| request.room_id == room)
                     .map(|request| request.prompt.text.as_str())
             })
     }
@@ -232,7 +239,7 @@ impl BusState {
             .rooms()
             .filter(|source| recipient.is_some() || source.id == room)
         {
-            for prompt in self.notices(source.id) {
+            for prompt in self.live_notices(source.id) {
                 keep(
                     prompt.id,
                     prompt.submitted_at_ms,
@@ -243,7 +250,7 @@ impl BusState {
             }
         }
         for request in self
-            .requests()
+            .live_requests()
             .filter(|request| recipient.is_some() || request.room_id == room)
         {
             keep(
@@ -267,7 +274,7 @@ impl BusState {
         recipient: Option<AgentId>,
     ) -> Vec<(u64, RequestId)> {
         let mut claimants: Vec<_> = self
-            .requests()
+            .live_requests()
             .filter(|request| {
                 (recipient.is_some() || request.room_id == room)
                     && request.agent_id == worker

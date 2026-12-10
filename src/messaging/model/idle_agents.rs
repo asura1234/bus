@@ -161,14 +161,14 @@ impl BusState {
     }
 
     fn latest_message_at(&self, id: AgentId) -> Option<u64> {
-        self.requests()
+        self.all_requests_including_archive()
             .filter(|request| request.agent_id == id)
             .map(message_at)
             .max()
     }
 
     fn has_completed_request(&self, id: AgentId) -> bool {
-        self.requests()
+        self.all_requests_including_archive()
             .any(|request| request.agent_id == id && request.phase == RequestPhase::Completed)
     }
 
@@ -275,7 +275,7 @@ impl BusState {
             return false;
         }
         let last = self
-            .requests()
+            .all_requests_including_archive()
             .filter(|request| request.agent_id == agent.id)
             .last();
         last.is_some_and(|request| {
@@ -286,7 +286,7 @@ impl BusState {
 
     fn idle_alerted_before(&self, room: RoomId, idle: &[AgentId]) -> bool {
         let idle = idle.iter().copied().collect::<BTreeSet<_>>();
-        self.requests().any(|request| {
+        self.all_requests_including_archive().any(|request| {
             request.room_id == room
                 && request.prompt.author == Author::Bus
                 && request.prompt.idle_agent_ids == idle

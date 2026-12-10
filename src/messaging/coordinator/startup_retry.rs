@@ -111,7 +111,7 @@ impl Worker {
             || agent.runtime_identity.session_id.is_some()
             || agent.current_request.is_some()
             || self.native_submissions.contains_key(&agent.id)
-            || self.state.requests().any(|r| {
+            || self.state.live_requests().any(|r| {
                 r.agent_id == agent.id
                     && r.phase != RequestPhase::Queued
                     && !r.failed_during_startup()

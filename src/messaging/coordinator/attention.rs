@@ -192,14 +192,15 @@ impl Runtime {
             if *revision != worker.revision && self.status.enabled && self.status.available {
                 if let Some(settings) = &saved {
                     let mut next = worker.state.clone();
-                    next.prepare_feishu_alerts(
+                    let changed = next.prepare_feishu_alerts(
                         previous,
                         &worker.data_dir.to_string_lossy(),
                         &settings.feishu_recipient,
                         now,
-                    );
-                    next.resolve_parked_feishu()?;
-                    worker.save(next)?;
+                    ) | next.resolve_parked_feishu()?;
+                    if changed {
+                        worker.save(next)?;
+                    }
                 }
             }
         }

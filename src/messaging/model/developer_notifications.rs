@@ -51,10 +51,15 @@ pub(crate) fn developer_alerts(
     next: &BusState,
     waiting_only: bool,
 ) -> Vec<DeveloperAlert> {
-    let known = messages(previous);
-    let mut added: Vec<_> = messages(next)
+    if !has_potential_alert_changes(previous, next) {
+        return Vec::new();
+    }
+    let known = live_messages(previous);
+    let mut added: Vec<_> = live_messages(next)
         .into_iter()
-        .filter(|(key, _)| !known.contains_key(key))
+        .filter(|(key, message)| {
+            !known.contains_key(key) && !present_in_previous_archive(previous, key, message.room)
+        })
         .collect();
     added.sort_by_key(|(_, message)| message.at_ms);
     added
@@ -95,10 +100,58 @@ pub(crate) fn developer_alerts(
         .collect()
 }
 
-fn messages(state: &BusState) -> BTreeMap<Key, Message<'_>> {
+/// Fast O(live) check: skip building BTreeMaps when no new prompts/notices were
+/// allocated and no live request gained a reply or moved out of forwarded state.
+fn has_potential_alert_changes(previous: &BusState, next: &BusState) -> bool {
+    if next.next_id != previous.next_id {
+        return true;
+    }
+    if next.rooms.len() != previous.rooms.len() || next.requests.len() != previous.requests.len() {
+        return true;
+    }
+    for (id, room) in &next.rooms {
+        match previous.rooms.get(id) {
+            Some(prev_room) if prev_room.notices.len() == room.notices.len() => {
+                if room.notices.last().map(|p| p.id) != prev_room.notices.last().map(|p| p.id) {
+                    return true;
+                }
+            }
+            _ => return true,
+        }
+    }
+    for (id, request) in next.requests.iter() {
+        match previous.requests.get(id) {
+            Some(prev) => {
+                if request.reply().is_some() && prev.reply().is_none() {
+                    return true;
+                }
+                if request.prompt.id != prev.prompt.id {
+                    return true;
+                }
+            }
+            None => return true,
+        }
+    }
+    false
+}
+
+/// O(log N_archive) check ensuring an archived item already present in `previous`
+/// never replays as a new alert if live sets differ.
+fn present_in_previous_archive(previous: &BusState, key: &Key, room: RoomId) -> bool {
+    match *key {
+        Key::Prompt(prompt_id) => {
+            previous.has_notice(room, prompt_id) || previous.has_prompt_in_requests(prompt_id)
+        }
+        Key::Final(request_id) => previous
+            .request(request_id)
+            .is_some_and(|request| request.reply().is_some()),
+    }
+}
+
+fn live_messages(state: &BusState) -> BTreeMap<Key, Message<'_>> {
     let mut result = BTreeMap::new();
     for room in state.rooms() {
-        for notice in state.notices(room.id) {
+        for notice in state.live_notices(room.id) {
             insert_prompt(state, room.id, notice, &mut result);
         }
     }
@@ -113,7 +166,7 @@ fn messages(state: &BusState) -> BTreeMap<Key, Message<'_>> {
                 .filter_map(|event| event.route.notification()),
         )
         .collect();
-    for request in state.requests() {
+    for request in state.live_requests() {
         // These prompts quote an already observed reply or room fact, not a new agent send.
         insert_prompt(state, request.room_id, &request.prompt, &mut result);
         if forwarded.contains(&request.id) {

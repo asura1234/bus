@@ -12,7 +12,8 @@ impl BusState {
         session: &str,
         recipient: &str,
         now_ms: u64,
-    ) {
+    ) -> bool {
+        let mut changed = false;
         for alert in super::developer_alerts(previous, self, true) {
             if self
                 .feishu
@@ -48,6 +49,7 @@ impl BusState {
                     raising_agent: alert.sender,
                     orchestrator,
                 });
+                changed = true;
                 continue;
             }
             let digest =
@@ -80,7 +82,9 @@ impl BusState {
                     chat_id: None,
                 },
             );
+            changed = true;
         }
+        changed
     }
 
     fn feishu_target(&self, sender: AgentId) -> Option<AgentId> {
@@ -126,7 +130,8 @@ impl BusState {
 
     // A reply may beat an outbound mapping or its backfilled inbound parent.
     // Revisit exact references only; a deleted known target stays parked.
-    pub(crate) fn resolve_parked_feishu(&mut self) -> Result<(), String> {
+    pub(crate) fn resolve_parked_feishu(&mut self) -> Result<bool, String> {
+        let mut changed = false;
         let mut pending: Vec<_> = self
             .feishu
             .inbox
@@ -168,6 +173,7 @@ impl BusState {
                     saved.outcome = outcome;
                 }
                 resolved = true;
+                changed = true;
             }
             if !resolved {
                 break;
@@ -220,8 +226,9 @@ impl BusState {
                 .ok_or("Feishu reply receipt disappeared during alias reconciliation")?
                 .alias_outcomes
                 .extend(outcomes);
+            changed = true;
         }
-        Ok(())
+        Ok(changed)
     }
 
     pub(crate) fn ingest_feishu_reply(

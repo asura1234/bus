@@ -307,7 +307,7 @@ impl JsonStore {
             let kept = match &item {
                 Archived::Request(request) => state.request(request.id).is_none(),
                 Archived::Notice { room, prompt } => {
-                    state.notices(*room).all(|live| live.id != prompt.id)
+                    !state.has_notice(*room, prompt.id)
                 }
                 Archived::Room { .. } => true,
             };

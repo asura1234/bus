@@ -99,6 +99,22 @@ impl History {
             )
     }
 
+    /// Requests newly archived since `older`, without scanning unchanged
+    /// archived history when `self` and `older` share the same `Arc<History>`.
+    pub(crate) fn newly_archived_requests_since<'a>(
+        &'a self,
+        older: &'a Self,
+    ) -> impl Iterator<Item = &'a Request> {
+        let floor = older
+            .requests
+            .last_key_value()
+            .map_or(RequestId(0), |(id, _)| RequestId(id.0.saturating_add(1)));
+        self.requests
+            .range(floor..)
+            .map(|(_, request)| request.as_ref())
+            .filter(move |request| !older.requests.contains_key(&request.id))
+    }
+
     pub(crate) fn contains(&self, item: &Archived) -> bool {
         match item {
             Archived::Room { id, .. } => self.rooms.contains_key(id),
@@ -307,7 +323,7 @@ impl super::BusState {
         let routes = self.reply_routes.len();
         let (event_groups, _) = self.worker_pending_sources();
         let retained: std::collections::BTreeSet<_> = self
-            .requests()
+            .all_requests_including_archive()
             .filter(|r| {
                 self.routing_source(r)
                     || self.reply_delivery_pending(r)
