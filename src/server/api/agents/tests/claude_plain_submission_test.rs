@@ -918,7 +918,10 @@ async fn claude_interrupt_replay_survives_pane_mouse_scroll_and_clicks() {
     .unwrap();
     for _ in 0..3 {
         let mouse = next_write(&mut writes).await;
-        assert!(mouse.starts_with(b"\x1b[<"), "expected SGR mouse: {mouse:?}");
+        assert!(
+            mouse.starts_with(b"\x1b[<"),
+            "expected SGR mouse: {mouse:?}"
+        );
     }
 
     let agent = app.agent_info(0, pane).unwrap();
@@ -971,7 +974,10 @@ async fn claude_interrupt_replay_survives_pane_mouse_scroll_and_clicks() {
     let reply: serde_json::Value =
         serde_json::from_str(&follow_response.recv_timeout(WAIT).unwrap()).unwrap();
     assert_eq!(reply["result"]["type"], "agent_prompted", "{reply}");
-    assert_eq!(reply["result"]["discarded_aborted_payload"], true, "{reply}");
+    assert_eq!(
+        reply["result"]["discarded_aborted_payload"], true,
+        "{reply}"
+    );
     assert!(writes.try_recv().is_err());
 }
 
@@ -1183,9 +1189,9 @@ async fn claude_interrupt_still_stashes_after_real_developer_typing_following_mo
     app.lookup_runtime_sender(0, pane)
         .unwrap()
         .test_process_pty_bytes(
-            "\x1b[2J\x1b[H› stashed\r\n────────────────────────\r\n❯ \r\n────────────────────────\r\n"
-                .as_bytes(),
-        );
+        "\x1b[2J\x1b[H› stashed\r\n────────────────────────\r\n❯ \r\n────────────────────────\r\n"
+            .as_bytes(),
+    );
     assert_eq!(
         next_write(&mut writes).await,
         Bytes::from(format!("\x1b[200~{second}\x1b[201~"))
@@ -1206,4 +1212,3 @@ async fn claude_interrupt_still_stashes_after_real_developer_typing_following_mo
     assert_eq!(reply["result"]["type"], "agent_prompted", "{reply}");
     assert!(reply["result"].get("discarded_aborted_payload").is_none());
 }
-

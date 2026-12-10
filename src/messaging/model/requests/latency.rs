@@ -54,11 +54,7 @@ impl BusState {
             .ok_or(ModelError::UnknownRequest(request))?;
         let mut targets = vec![request];
         targets.extend(self.group_members(request).into_iter().filter(|id| {
-            *id != request
-                && self
-                    .requests
-                    .get(id)
-                    .is_some_and(|member| !member.steered)
+            *id != request && self.requests.get(id).is_some_and(|member| !member.steered)
         }));
         Ok(targets)
     }

@@ -906,23 +906,19 @@ fn claude_interrupt_carry_preserves_original_delivery_latency_when_not_replayed(
 
     let first_after = &f.request(first).latency;
     assert_eq!(
-        first_after.dispatch.started_at_ms,
-        first_before.dispatch.started_at_ms,
+        first_after.dispatch.started_at_ms, first_before.dispatch.started_at_ms,
         "carried request must keep its original dispatch.started_at_ms"
     );
     assert_eq!(
-        first_after.native_requested_at_ms,
-        first_before.native_requested_at_ms,
+        first_after.native_requested_at_ms, first_before.native_requested_at_ms,
         "carried request must keep its original native_requested_at_ms"
     );
     assert_eq!(
-        first_after.native.native_confirmed_at_ms,
-        first_before.native.native_confirmed_at_ms,
+        first_after.native.native_confirmed_at_ms, first_before.native.native_confirmed_at_ms,
         "carried request must keep its original native_confirmed_at_ms"
     );
     assert_eq!(
-        first_after.provider_started_at_ms,
-        first_before.provider_started_at_ms,
+        first_after.provider_started_at_ms, first_before.provider_started_at_ms,
         "carried request must keep its original provider_started_at_ms"
     );
     assert_ne!(
@@ -945,4 +941,3 @@ fn claude_interrupt_carry_preserves_original_delivery_latency_when_not_replayed(
         "both carried and replacement requests share reply_captured_at_ms"
     );
 }
-
