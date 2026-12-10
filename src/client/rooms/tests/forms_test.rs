@@ -1513,9 +1513,10 @@ fn agy_appears_in_both_master_orchestrator_and_worker_forms_and_submits_orchestr
         "MASTER orchestrator form must offer AGY"
     );
     ui.action(render::Action::Provider(Provider::Agy));
+    let valid_pwd = std::env::temp_dir().to_string_lossy().into_owned();
     if let Some(forms::Form::Agent { name, cwd, .. }) = &mut ui.form {
         *name = editor::Editor::new("agy-orch".into());
-        *cwd = editor::Editor::new("/repo".into());
+        *cwd = editor::Editor::new(valid_pwd);
     }
     key(&mut ui, KeyCode::Enter, KeyModifiers::CONTROL);
     assert!(ui.error.is_none(), "{:?}", ui.error);

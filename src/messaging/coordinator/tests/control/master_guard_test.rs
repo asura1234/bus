@@ -187,11 +187,17 @@ fn master_guard_allows_agy_orchestrator_in_master_and_enforces_room_rules() {
     let saved_prompt =
         std::fs::read_to_string(spool.join(crate::messaging::orchestration::PROMPT_FILE)).unwrap();
     assert!(
-        saved_prompt.contains(&format!("Your room: test (id {}). Your agent name: agy-lead.", home.0)),
+        saved_prompt.contains(&format!(
+            "Your room: test (id {}). Your agent name: agy-lead.",
+            home.0
+        )),
         "{saved_prompt}"
     );
     assert!(
-        saved_prompt.contains(&format!("you are agy-lead (agent {}, room {})", lead.id.0, master.0)),
+        saved_prompt.contains(&format!(
+            "you are agy-lead (agent {}, room {})",
+            lead.id.0, master.0
+        )),
         "{saved_prompt}"
     );
     assert!(!saved_prompt.contains("{{ROOM_NAME}}"));
