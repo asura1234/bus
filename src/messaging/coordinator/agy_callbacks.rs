@@ -1,4 +1,4 @@
-//! Bounded durable retries and transcript-backed completion settlement for AGY workers.
+//! Bounded durable retries and transcript-backed completion settlement for AGY agents.
 use super::{
     callback,
     callback_observations::{claim_with_policy, observation_paths_with_ext, Claim},

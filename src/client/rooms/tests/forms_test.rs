@@ -1491,7 +1491,7 @@ fn provider_menu_stays_below_the_model_field_and_before_pwd() {
 }
 
 #[test]
-fn agy_appears_in_worker_form_and_is_omitted_from_master_orchestrator_form() {
+fn agy_appears_in_both_master_orchestrator_and_worker_forms_and_submits_orchestrator() {
     let mut state = BusState::default();
     let master = state.ensure_master_room();
     let room = state.create_room("work").unwrap();
@@ -1506,14 +1506,28 @@ fn agy_appears_in_worker_form_and_is_omitted_from_master_orchestrator_form() {
     ui.action(render::Action::Field(1));
     form_rows(&mut ui, 100, 30);
     assert!(
-        !ui.view
+        ui.view
             .hits
             .iter()
             .any(|hit| hit.action == render::Action::Provider(Provider::Agy)),
-        "MASTER orchestrator form must not offer AGY"
+        "MASTER orchestrator form must offer AGY"
+    );
+    ui.action(render::Action::Provider(Provider::Agy));
+    if let Some(forms::Form::Agent { name, cwd, .. }) = &mut ui.form {
+        *name = editor::Editor::new("agy-orch".into());
+        *cwd = editor::Editor::new("/repo".into());
+    }
+    key(&mut ui, KeyCode::Enter, KeyModifiers::CONTROL);
+    assert!(ui.error.is_none(), "{:?}", ui.error);
+    assert!(
+        ui.pending.iter().any(|p| matches!(
+            &p.command,
+            BusCommand::AddOrchestrator(input, spec)
+                if input.provider == Provider::Agy && spec.room == room
+        )),
+        "MASTER form must submit AGY as an orchestrator bound to the work room"
     );
 
-    ui.action(render::Action::Cancel);
     ui.open_room(room);
     ui.action(render::Action::NewAgent);
     ui.action(render::Action::Field(1));

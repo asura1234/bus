@@ -1,4 +1,4 @@
-//! Google Antigravity CLI (`agy`) worker provider harness.
+//! Google Antigravity CLI (`agy`) provider harness.
 
 pub(crate) mod completion;
 pub(crate) mod hooks;

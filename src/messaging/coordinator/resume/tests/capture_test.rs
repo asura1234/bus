@@ -158,6 +158,110 @@ fn yolo_resumed_codex_master_uses_current_run_without_persisting() {
     }
 }
 
+#[test]
+fn agy_master_orchestrator_cold_resume_preserves_conversation_and_settings() {
+    use crate::agents::{
+        providers::{agy, spool, ProviderKind},
+        resume::catalog::{self, AgentSessionRef, PersistedAgentSession},
+    };
+    use crate::messaging::{
+        coordinator::resume::{self, NativeResumeContext, NativeResumeFacts},
+        identity,
+        model::{AgentRuntimeIdentity, BusState, Provider},
+        storage::state_store::JsonStore,
+    };
+
+    let root = crate::utils::test_temp::unique_temp_path("agy-master-resume");
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let binary = std::env::current_exe().unwrap();
+    let conversation = "160d1f8b-9023-44b8-9bc7-24333effb185";
+    let mut state = BusState::new();
+    let work_room = state.create_room("saved-work").unwrap();
+    let master = state.ensure_master_room();
+    let agent = state
+        .create_agent(
+            master,
+            "agy-master",
+            Provider::Agy,
+            project.clone(),
+            None,
+        )
+        .unwrap();
+    state.bind_orchestrator(agent, work_room).unwrap();
+    state
+        .set_agent_runtime_identity(
+            agent,
+            AgentRuntimeIdentity {
+                launch_id: Some("saved-agy-master-launch".into()),
+                terminal_id: Some("saved-terminal".into()),
+                pane_id: Some("saved-pane".into()),
+                session_id: Some(conversation.into()),
+            },
+        )
+        .unwrap();
+    JsonStore::new(root.join("state.json")).save(&state).unwrap();
+    let capture = root.join("callbacks/saved-agy-master-launch");
+    spool::initialize(
+        &capture,
+        &spool::Manifest {
+            routing_key: spool::RoutingKey(agent.0),
+            provider: ProviderKind::Agy,
+            launch_id: "saved-agy-master-launch".into(),
+        },
+    )
+    .unwrap();
+    agy::project_hooks::install(&project, &binary).unwrap();
+    let settings = agy::statusline::install(&capture, &project, &binary, &[], false).unwrap();
+    std::fs::write(capture.join("launch-options.json"), r#"["--effort","high"]"#).unwrap();
+    crate::messaging::orchestration::write_prompt(&capture, "Coordinate saved-work.").unwrap();
+
+    let session = PersistedAgentSession {
+        source: "herdr:agy".into(),
+        agent: "agy".into(),
+        session_ref: AgentSessionRef::id(conversation).unwrap(),
+    };
+    let plan = catalog::plan(&session.source, &session.agent, &session.session_ref).unwrap();
+    assert_eq!(plan.argv, vec!["agy", "--conversation", conversation]);
+    let facts = NativeResumeFacts {
+        agent_name: Some(identity::managed_name(master, agent)),
+        managed_agent: Some("agy".into()),
+        session: Some(session),
+    };
+    let context = NativeResumeContext {
+        root: Some(root.clone()),
+        session_name: Some("bus".into()),
+        config_root: root.join("herdr-config"),
+        project,
+        binary,
+    };
+    let extras = resume::load(&context, &facts, &plan).unwrap();
+    assert_eq!(
+        extras.args,
+        vec![
+            "--effort",
+            "high",
+            "--settings",
+            &settings.to_string_lossy(),
+        ]
+    );
+    assert!(extras
+        .env
+        .iter()
+        .any(|(k, v)| k == "BUS_LAUNCH_ID" && v == "saved-agy-master-launch"));
+    assert_eq!(
+        JsonStore::new(root.join("state.json"))
+            .load()
+            .unwrap()
+            .unwrap()
+            .agent(agent)
+            .unwrap()
+            .orchestrates,
+        Some(work_room)
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 // Catch bypass injection missing from either preparation or resume, duplicate
 // aliases, and generated flags accidentally becoming durable user options.
 #[test]

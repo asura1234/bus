@@ -1,4 +1,4 @@
-//! Cold-resume validation and capture argument reconstruction for AGY workers.
+//! Cold-resume validation and capture argument reconstruction for AGY agents.
 use super::{project_hooks, statusline};
 use crate::agents::providers::hook_json::HookContext;
 use std::path::{Path, PathBuf};

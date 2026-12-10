@@ -86,6 +86,7 @@ pub(super) fn provider_choices(orchestrator: bool) -> Vec<Provider> {
             Provider::Cursor,
             Provider::Grok,
             Provider::Kimi,
+            Provider::Agy,
         ]
     } else {
         &[

@@ -30,6 +30,15 @@ impl Transport for LaunchPromptTransport {
                     discarded_aborted_payload: false,
                 })
             }
+            Method::AgentPromptIfUnbound(params)
+            | Method::AgentPromptIfUnboundAtGeneration(params) => {
+                self.0.lock().unwrap().push(params.text);
+                Ok(ResponseResult::AgentPrompted {
+                    agent: native_info("pane", "provider", "session"),
+                    timestamps: Default::default(),
+                    discarded_aborted_payload: false,
+                })
+            }
             other => panic!("unexpected launch-prompt call: {other:?}"),
         }
     }
@@ -165,6 +174,82 @@ fn cursor_and_grok_launch_prompts_type_once_without_room_history_or_resume_repla
             .unwrap();
         recovered.submit_ready().unwrap();
         assert_eq!(prompts.lock().unwrap().len(), 1);
+        drop(recovered);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn agy_orchestrator_launch_prompt_delivers_once_on_fresh_and_adopted_sessions() {
+    for adopted in [false, true] {
+        let (mut worker, _, work_room, dir, _) = fixture(Provider::Agy, vec![]);
+        let master = worker.state.ensure_master_room();
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        worker.transport = Box::new(LaunchPromptTransport(Arc::clone(&prompts)));
+        let orch = worker
+            .state
+            .create_agent(master, "agy-orch", Provider::Agy, dir.clone(), None)
+            .unwrap();
+        worker.state.bind_orchestrator(orch, work_room).unwrap();
+        worker
+            .state
+            .set_agent_runtime_identity(
+                orch,
+                AgentRuntimeIdentity {
+                    launch_id: Some("orch-launch".into()),
+                    terminal_id: Some("orch-term".into()),
+                    pane_id: Some("orch-pane".into()),
+                    session_id: adopted.then(|| "160d1f8b-9023-44b8-9bc7-24333effb185".into()),
+                },
+            )
+            .unwrap();
+        worker.state.confirm_hook_setup(orch).unwrap();
+        worker
+            .state
+            .observe_status(orch, RuntimeStatus::Idle, 2)
+            .unwrap();
+        worker.save(worker.state.clone()).unwrap();
+
+        let spool = dir.join("callbacks/orch-launch");
+        std::fs::create_dir_all(&spool).unwrap();
+        if adopted {
+            std::fs::write(
+                spool.join("adopted-session"),
+                "160d1f8b-9023-44b8-9bc7-24333effb185",
+            )
+            .unwrap();
+        }
+        let instructions = format!("Orchestrate test (id {}) as agy-orch.", work_room.0);
+        orchestrator::write_prompt(&spool, &instructions).unwrap();
+
+        worker.submit_ready().unwrap();
+        assert_eq!(prompts.lock().unwrap().len(), 1, "adopted={adopted}");
+        let typed = prompts.lock().unwrap()[0].clone();
+        assert!(typed.contains(&instructions), "{typed}");
+        assert!(typed.contains("Bus: this is your system prompt"), "{typed}");
+        assert_eq!(worker.state.requests().count(), 0);
+        assert!(spool.join("launch-prompt-attempted").exists());
+        drop(worker);
+
+        let mut recovered = Worker::open(
+            dir.clone(),
+            Box::new(LaunchPromptTransport(Arc::clone(&prompts))),
+        )
+        .unwrap();
+        recovered
+            .state
+            .observe_status(orch, RuntimeStatus::Idle, 4)
+            .unwrap();
+        recovered.submit_ready().unwrap();
+        assert_eq!(
+            prompts.lock().unwrap().len(),
+            1,
+            "cold resume must not replay launch prompt (adopted={adopted})"
+        );
+        assert_eq!(
+            recovered.state.agent(orch).unwrap().orchestrates,
+            Some(work_room)
+        );
         drop(recovered);
         std::fs::remove_dir_all(dir).unwrap();
     }
