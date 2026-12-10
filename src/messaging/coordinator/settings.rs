@@ -53,13 +53,13 @@ impl Worker {
             .unwrap_or_default();
         let mut state = self.state.clone();
         let now = self.now_ms();
-        let compactions = if saved.max_compactions_per_agent_enabled {
-            state
-                .notify_compaction_limits(saved.max_compactions_per_agent, now)
-                .map_err(|error| error.to_string())?
-        } else {
-            false
-        };
+        let compactions = state
+            .notify_compaction_limits(
+                saved.max_compactions_per_agent,
+                saved.max_compactions_per_agent_enabled,
+                now,
+            )
+            .map_err(|error| error.to_string())?;
         let mut alerted = self.idle_alerted_rooms.clone();
         let idle = state
             .notify_idle_agents(
@@ -147,10 +147,10 @@ impl Worker {
         Ok(())
     }
 
-    fn apply_compaction_limit(&mut self, limit: u32) -> Result<(), String> {
+    fn apply_compaction_limit(&mut self, limit: u32, enabled: bool) -> Result<(), String> {
         let mut state = self.state.clone();
         if state
-            .notify_compaction_limits(limit, crate::messaging::storage::io::now_ms())
+            .notify_compaction_limits(limit, enabled, crate::messaging::storage::io::now_ms())
             .map_err(|error| error.to_string())?
         {
             self.save(state)?;
@@ -169,9 +169,7 @@ impl Worker {
             .as_deref()
             .ok_or("Bus settings location unavailable")?;
         let saved = settings::update(path, |settings| settings.max_compactions_per_agent = limit)?;
-        if saved.max_compactions_per_agent_enabled {
-            self.apply_compaction_limit(limit)?;
-        }
+        self.apply_compaction_limit(limit, saved.max_compactions_per_agent_enabled)?;
         let _ = events.send(BusEvent::SettingsChanged(saved));
         Ok(())
     }
@@ -188,9 +186,10 @@ impl Worker {
         let saved = settings::update(path, |settings| {
             settings.max_compactions_per_agent_enabled = enabled;
         })?;
-        if saved.max_compactions_per_agent_enabled {
-            self.apply_compaction_limit(saved.max_compactions_per_agent)?;
-        }
+        self.apply_compaction_limit(
+            saved.max_compactions_per_agent,
+            saved.max_compactions_per_agent_enabled,
+        )?;
         let _ = events.send(BusEvent::SettingsChanged(saved));
         Ok(())
     }

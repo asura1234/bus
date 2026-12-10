@@ -473,7 +473,7 @@ fn deleting_a_worker_retires_its_queued_compaction_notice() {
     let (mut state, _, subject, lead) = idle_notice_state();
     let expected = report(&state);
     state.record_compaction(subject, NOTICE_AT - 1).unwrap();
-    assert!(state.notify_compaction_limits(1, NOTICE_AT).unwrap());
+    assert!(state.notify_compaction_limits(1, true, NOTICE_AT).unwrap());
     let id = state.queued_requests(lead)[0];
     state.delete_agent(subject, NOTICE_AT + 1).unwrap();
     assert!(state.queued_requests(lead).is_empty());
