@@ -404,6 +404,7 @@ fn external_creation_ack_preserves_a_newer_form_and_rename() {
     ui.rename = Some(forms::Rename {
         target: forms::RenameTarget::Room(room),
         editor: editor::Editor::new("newer-room-name".into()),
+        error: None,
     });
     ui.receive_event(BusEvent::RoomCreated {
         room: created,
@@ -1895,7 +1896,12 @@ fn inline_agent_rename_rejects_duplicate_or_pending_agent_name() {
         pending_input.name,
     );
 
-    for invalid_name in ["taken-elsewhere", "launching-peer", "you", "   "] {
+    for (invalid_name, expected_fragment) in [
+        ("taken-elsewhere", "already exists"),
+        ("launching-peer", "pending launch"),
+        ("you", "reserved"),
+        ("   ", "cannot be empty"),
+    ] {
         ui.start_rename(forms::RenameTarget::Agent(agent));
         ui.rename.as_mut().unwrap().editor = editor::Editor::new(invalid_name.into());
         ui.pending.clear();
@@ -1909,6 +1915,19 @@ fn inline_agent_rename_rejects_duplicate_or_pending_agent_name() {
                 .iter()
                 .any(|pending| matches!(pending.command, BusCommand::RenameAgent(..))),
             "invalid agent rename {invalid_name:?} must not queue RenameAgent"
+        );
+        let screen = room_screen(&mut ui, 100, 30);
+        assert!(
+            screen.contains(expected_fragment),
+            "rejected rename {invalid_name:?} must display {expected_fragment:?} inline: {screen}"
+        );
+        // Editing the rename text must clear the stale validation error.
+        key(&mut ui, KeyCode::Char('x'), KeyModifiers::NONE);
+        assert!(ui.rename.as_ref().unwrap().error.is_none());
+        let cleared = room_screen(&mut ui, 100, 30);
+        assert!(
+            !cleared.contains(expected_fragment),
+            "editing after rejection must clear the inline rename error: {cleared}"
         );
     }
 

@@ -1,7 +1,7 @@
 //! Sidebar status, labels, animation colors and frame assembly.
 use super::super::{agent_creation::CreationState, deletion::DeleteTarget};
 use super::super::{
-    forms::{Form, RenameTarget},
+    forms::{Form, Rename, RenameTarget},
     BusUi,
 };
 use super::geometry::layout;
@@ -228,6 +228,7 @@ pub(in crate::client::rooms) fn orchestrated_room_label(
 struct SidebarAgent<'a> {
     agent: &'a RoomAgent,
     in_master: bool,
+    rename_error: Vec<String>,
     paths: Vec<String>,
     height: usize,
 }
@@ -340,7 +341,8 @@ impl BusUi {
         let sidebar = view.sidebar;
         let sw = sidebar.width.saturating_sub(3);
         let rooms: Vec<_> = self.snapshot.state.rooms().collect();
-        let agents = Self::sidebar_measure_agents(&self.snapshot.state, self.room, sw);
+        let agents =
+            Self::sidebar_measure_agents(&self.snapshot.state, self.room, self.rename.as_ref(), sw);
         let work_rooms = rooms
             .iter()
             .filter(|room| room.kind == RoomKind::Work)
@@ -384,17 +386,22 @@ impl BusUi {
         self.sidebar_footer(view, rows);
     }
 
-    fn sidebar_measure_agents(
-        state: &BusState,
+    fn sidebar_measure_agents<'a>(
+        state: &'a BusState,
         room: Option<RoomId>,
+        rename: Option<&Rename>,
         sw: u16,
-    ) -> Vec<SidebarAgent<'_>> {
+    ) -> Vec<SidebarAgent<'a>> {
         // Measure logical sidebar rows once; only visible rows become labels
         // and hit targets. Expanded paths supply both height and display lines.
         state
             .agents()
             .filter(|a| Some(a.room_id) == room)
             .map(|agent| {
+                let rename_error = rename
+                    .filter(|r| r.target == RenameTarget::Agent(agent.id))
+                    .and_then(|r| r.error.as_deref())
+                    .map_or_else(Vec::new, |error| wrap(error, sw));
                 let in_master = state
                     .master_room()
                     .is_some_and(|master| master.id == agent.room_id);
@@ -402,8 +409,9 @@ impl BusUi {
                     return SidebarAgent {
                         agent,
                         in_master,
+                        height: MASTER_AGENT_ROWS + rename_error.len(),
+                        rename_error,
                         paths: Vec::new(),
-                        height: MASTER_AGENT_ROWS,
                     };
                 }
                 let paths = if agent.details_disclosed {
@@ -412,11 +420,13 @@ impl BusUi {
                     Vec::new()
                 };
                 let height = 3
+                    + rename_error.len()
                     + usize::from(agent.details_disclosed && agent.branch.is_some())
                     + paths.len();
                 SidebarAgent {
                     agent,
                     in_master: false,
+                    rename_error,
                     paths,
                     height,
                 }
@@ -563,6 +573,7 @@ impl BusUi {
         for SidebarAgent {
             agent,
             in_master,
+            rename_error,
             paths,
             height,
         } in agents
@@ -576,6 +587,10 @@ impl BusUi {
             }
             self.sidebar_agent_heading(view, viewport, agent, y);
             y += 1;
+            for line in rename_error {
+                view.row(viewport.at(1, y, sw), line, None, false, false);
+                y += 1;
+            }
             view.row(
                 viewport.at(1, y, sw.saturating_sub(2)),
                 provider(agent.provider),

@@ -76,6 +76,7 @@ impl BusUi {
             self.rename = Some(Rename {
                 target,
                 editor: Editor::new(name),
+                error: None,
             });
         }
     }
