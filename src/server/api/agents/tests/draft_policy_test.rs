@@ -297,3 +297,10 @@ fn invisible_whitespace_is_preserved_but_a_footer_cursor_is_not_a_draft() {
         assert!(!invisible_content(kind, &empty, Some((30, row + 2))));
     }
 }
+
+#[test]
+fn codex_0_166_shortcuts_cursor_is_outside_a_compact_composer() {
+    let screen = "›\n  ← for agents · ? for shortcuts\n";
+    assert!(!invisible_content(AgentKind::Codex, screen, Some((5, 1))));
+    assert!(invisible_content(AgentKind::Codex, screen, Some((5, 0))));
+}

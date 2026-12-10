@@ -41,6 +41,16 @@ fn captured_grid(screen: &str) -> Grid {
 }
 
 #[test]
+fn codex_0_166_model_row_is_the_editable_composer_boundary() {
+    let captured = include_str!("../../../../tests/fixtures/codex-startup/empty-footer-0.166.txt");
+    let rows: Vec<_> = captured.lines().map(str::to_owned).collect();
+    assert_eq!(editable_composer_region(&rows), Some(0..3));
+    let draft = captured.replace("Ask Codex to do anything", "Print this example:\n  [y/n]");
+    assert!(!has_input_controls(&draft));
+    assert!(blocker_from_text(&draft, false).is_none());
+}
+
+#[test]
 fn driver_numbered_draft_with_context_footer_is_not_a_foreground_menu() {
     // Reduced native composer frames from the server's draft-edit regression.
     // Numbered editable text has no current action hint or enclosing menu rule.
@@ -860,6 +870,7 @@ async fn a_control_sharing_the_closing_chrome_row_stays_visible() {
         "history\n────────────────\n❯ hello\n──────── [y/n]",
         "history\n› hello\nGPT-6 [y/n]",
         "history\n› hello\n\n? for shortcuts [y/n]",
+        "history\n› hello\n\n← for agents · ? for shortcuts [y/n]",
     ] {
         let grid = captured_grid(screen);
         if !has_input_controls(&grid.text()) {
