@@ -849,3 +849,361 @@ async fn claude_working_steer_still_refuses_with_turn_busy_and_leaves_composer_e
         "Working steer must write nothing"
     );
 }
+
+#[tokio::test]
+async fn claude_interrupt_replay_survives_pane_mouse_scroll_and_clicks() {
+    let _env = IsolatedDraftEnv::new();
+    let kind = AgentKind::Claude;
+    let first = "[Bus message 71611 from you (room 0)]\nstatus on doc update?";
+    let second = "[Bus message 71616 from you (room 0)]\nstatus on doc update?";
+    let (mut app, mut lead_method, mut writes) = provider_fixture(kind, true, "");
+    let mut follow_method = lead_method.clone();
+    let pane = app.state.workspaces[0].tabs[0].root_pane;
+    // Enable SGR mouse reporting as Claude Code does when its pane is viewed.
+    app.lookup_runtime_sender(0, pane)
+        .unwrap()
+        .test_process_pty_bytes(b"\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+
+    let Method::AgentPromptIfIdle(lead_params) = &mut lead_method else {
+        unreachable!();
+    };
+    lead_params.text = first.into();
+    let lead_response = start(&mut app, lead_method);
+    assert_eq!(
+        next_write(&mut writes).await,
+        Bytes::from(format!("\x1b[200~{first}\x1b[201~"))
+    );
+    redraw(&app, kind, &first.replace('\n', "\r\n"));
+    assert_eq!(next_write(&mut writes).await.as_ref(), b"\r");
+    redraw(&app, kind, "");
+    assert!(lead_response
+        .recv_timeout(WAIT)
+        .unwrap()
+        .contains("agent_prompted"));
+
+    // Developer switches to the pane and scrolls/clicks with the mouse before
+    // sending the interrupting follow-up. Mouse reports must not erase Bus's
+    // unedited Claude prompt ownership.
+    let runtime = app.lookup_runtime_sender(0, pane).unwrap();
+    crate::server::clients::input::apply_client_pane_input_events(
+        runtime,
+        &[
+            crate::protocol::wire::ClientPaneInputEvent::Mouse {
+                kind: crate::protocol::wire::ClientMouseKind::ScrollUp,
+                position: crate::protocol::wire::ClientMousePosition::Cell { column: 4, row: 4 },
+                geometry: None,
+                modifiers: 0,
+                lines: 3,
+            },
+            crate::protocol::wire::ClientPaneInputEvent::Mouse {
+                kind: crate::protocol::wire::ClientMouseKind::Down(
+                    crate::protocol::wire::ClientMouseButton::Left,
+                ),
+                position: crate::protocol::wire::ClientMousePosition::Cell { column: 4, row: 4 },
+                geometry: None,
+                modifiers: 0,
+                lines: 1,
+            },
+            crate::protocol::wire::ClientPaneInputEvent::Mouse {
+                kind: crate::protocol::wire::ClientMouseKind::Up(
+                    crate::protocol::wire::ClientMouseButton::Left,
+                ),
+                position: crate::protocol::wire::ClientMousePosition::Cell { column: 4, row: 4 },
+                geometry: None,
+                modifiers: 0,
+                lines: 1,
+            },
+        ],
+    )
+    .unwrap();
+    for _ in 0..3 {
+        let mouse = next_write(&mut writes).await;
+        assert!(mouse.starts_with(b"\x1b[<"), "expected SGR mouse: {mouse:?}");
+    }
+
+    let agent = app.agent_info(0, pane).unwrap();
+    let stop = Method::AgentSendKeys(crate::protocol::api::schema::AgentSendKeysParams {
+        target: agent.pane_id,
+        keys: vec!["esc".into()],
+        expected_terminal_id: Some(agent.terminal_id),
+        expected_activity: None,
+        native_interrupt: None,
+    });
+    let stop_response = app.handle_api_request(Request {
+        id: "stop".into(),
+        method: stop,
+    });
+    assert!(stop_response.contains("\"type\":\"ok\""), "{stop_response}");
+    assert_eq!(next_write(&mut writes).await.as_ref(), b"\x1b");
+
+    // Claude stops the turn and returns message 71611 verbatim into the composer.
+    redraw(&app, kind, &first.replace('\n', "\r\n"));
+
+    let Method::AgentPromptIfIdle(follow_params) = &mut follow_method else {
+        unreachable!();
+    };
+    follow_params.text = second.into();
+    follow_params.discard_aborted_payload =
+        Some(crate::protocol::api::schema::AbortedPayloadAction::Replay {
+            replay: first.into(),
+        });
+    let follow_response = start(&mut app, follow_method);
+
+    // Must clear the returned prompt (Ctrl+A / Ctrl+K / Ctrl+U), never Ctrl+S stash!
+    assert_eq!(
+        next_write(&mut writes).await.as_ref(),
+        b"\x01",
+        "returned Bus prompt must be cleared for replay, never native-stashed after mouse viewing"
+    );
+    redraw(&app, kind, &first.replace('\n', "\r\n"));
+    assert_eq!(next_write(&mut writes).await.as_ref(), b"\x0b");
+    redraw(&app, kind, "");
+
+    let expected_combined = format!("{first}\n\n{second}");
+    assert_eq!(
+        next_write(&mut writes).await,
+        Bytes::from(format!("\x1b[200~{expected_combined}\x1b[201~"))
+    );
+    redraw(&app, kind, &expected_combined.replace('\n', "\r\n"));
+    assert_eq!(next_write(&mut writes).await.as_ref(), b"\r");
+    redraw(&app, kind, "");
+
+    let reply: serde_json::Value =
+        serde_json::from_str(&follow_response.recv_timeout(WAIT).unwrap()).unwrap();
+    assert_eq!(reply["result"]["type"], "agent_prompted", "{reply}");
+    assert_eq!(reply["result"]["discarded_aborted_payload"], true, "{reply}");
+    assert!(writes.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn claude_interrupt_chain_survives_interleaved_mouse_scroll_and_replays_all_four_messages() {
+    let _env = IsolatedDraftEnv::new();
+    let kind = AgentKind::Claude;
+    let messages = [
+        "[Bus message 71611 from you (room 0)]\nstatus on doc update?",
+        "[Bus message 71616 from you (room 0)]\nstatus on doc update?",
+        "[Bus message 71622 from you (room 0)]\ndelete obsolete index",
+        "[Bus message 71628 from you (room 0)]\nkeep content inline",
+    ];
+    let (mut app, template, mut writes) = provider_fixture(kind, true, "");
+    let pane = app.state.workspaces[0].tabs[0].root_pane;
+    app.lookup_runtime_sender(0, pane)
+        .unwrap()
+        .test_process_pty_bytes(b"\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+
+    let agent = app.agent_info(0, pane).unwrap();
+    let stop = Method::AgentSendKeys(crate::protocol::api::schema::AgentSendKeysParams {
+        target: agent.pane_id,
+        keys: vec!["esc".into()],
+        expected_terminal_id: Some(agent.terminal_id),
+        expected_activity: None,
+        native_interrupt: None,
+    });
+
+    let mut submitted = String::new();
+    for (index, text) in messages.into_iter().enumerate() {
+        let mut method = template.clone();
+        let Method::AgentPromptIfIdle(params) = &mut method else {
+            unreachable!();
+        };
+        params.text = text.into();
+        let replaying = index > 0;
+        let returned = if replaying {
+            // Interleave mouse scroll + click before every interrupt.
+            let runtime = app.lookup_runtime_sender(0, pane).unwrap();
+            crate::server::clients::input::apply_client_pane_input_events(
+                runtime,
+                &[
+                    crate::protocol::wire::ClientPaneInputEvent::Mouse {
+                        kind: crate::protocol::wire::ClientMouseKind::ScrollUp,
+                        position: crate::protocol::wire::ClientMousePosition::Cell {
+                            column: 5,
+                            row: 5,
+                        },
+                        geometry: None,
+                        modifiers: 0,
+                        lines: 3,
+                    },
+                    crate::protocol::wire::ClientPaneInputEvent::Mouse {
+                        kind: crate::protocol::wire::ClientMouseKind::Down(
+                            crate::protocol::wire::ClientMouseButton::Left,
+                        ),
+                        position: crate::protocol::wire::ClientMousePosition::Cell {
+                            column: 5,
+                            row: 5,
+                        },
+                        geometry: None,
+                        modifiers: 0,
+                        lines: 1,
+                    },
+                ],
+            )
+            .unwrap();
+            for _ in 0..2 {
+                assert!(next_write(&mut writes).await.starts_with(b"\x1b[<"));
+            }
+
+            let response = app.handle_api_request(Request {
+                id: format!("stop-{index}"),
+                method: stop.clone(),
+            });
+            assert!(response.contains("\"type\":\"ok\""), "{response}");
+            assert_eq!(next_write(&mut writes).await.as_ref(), b"\x1b");
+            let returned_screen = if index == 1 {
+                submitted.replace('\n', "\r\n")
+            } else {
+                format!(
+                    "<pasted_content id=\"38be\">\r\n{}\r\n</pasted_content id=\"38be\">",
+                    submitted.replace('\n', "\r\n")
+                )
+            };
+            redraw(&app, kind, &returned_screen);
+            params.discard_aborted_payload =
+                Some(crate::protocol::api::schema::AbortedPayloadAction::Replay {
+                    replay: submitted.clone(),
+                });
+            submitted = format!("{submitted}\n\n{text}");
+            Some(returned_screen)
+        } else {
+            submitted = text.into();
+            None
+        };
+
+        let response = start(&mut app, method);
+        if let Some(returned_screen) = returned {
+            assert_eq!(
+                next_write(&mut writes).await.as_ref(),
+                b"\x01",
+                "step {index}: must clear returned prompt instead of Ctrl+S stashing"
+            );
+            redraw(&app, kind, &returned_screen);
+            assert_eq!(next_write(&mut writes).await.as_ref(), b"\x0b");
+            redraw(&app, kind, "");
+        }
+        assert_eq!(
+            next_write(&mut writes).await,
+            Bytes::from(format!("\x1b[200~{submitted}\x1b[201~"))
+        );
+        redraw(&app, kind, &submitted.replace('\n', "\r\n"));
+        assert_eq!(next_write(&mut writes).await.as_ref(), b"\r");
+        redraw(&app, kind, "");
+
+        let reply: serde_json::Value =
+            serde_json::from_str(&response.recv_timeout(WAIT).unwrap()).unwrap();
+        assert_eq!(reply["result"]["type"], "agent_prompted", "{reply}");
+        assert_eq!(
+            reply["result"]["discarded_aborted_payload"]
+                .as_bool()
+                .unwrap_or_default(),
+            replaying,
+            "{reply}"
+        );
+        assert!(writes.try_recv().is_err());
+    }
+    assert!(submitted.contains("71611") && submitted.contains("71628"));
+}
+
+#[tokio::test]
+async fn claude_interrupt_still_stashes_after_real_developer_typing_following_mouse_scroll() {
+    let _env = IsolatedDraftEnv::new();
+    let kind = AgentKind::Claude;
+    let first = "[Bus message 71611 from you (room 0)]\nstatus on doc update?";
+    let second = "[Bus message 71616 from you (room 0)]\nstatus on doc update?";
+    let (mut app, mut lead_method, mut writes) = provider_fixture(kind, true, "");
+    let mut follow_method = lead_method.clone();
+    let pane = app.state.workspaces[0].tabs[0].root_pane;
+    app.lookup_runtime_sender(0, pane)
+        .unwrap()
+        .test_process_pty_bytes(b"\x1b[?1000h\x1b[?1006h");
+
+    let Method::AgentPromptIfIdle(lead_params) = &mut lead_method else {
+        unreachable!();
+    };
+    lead_params.text = first.into();
+    let lead_response = start(&mut app, lead_method);
+    next_write(&mut writes).await;
+    redraw(&app, kind, &first.replace('\n', "\r\n"));
+    assert_eq!(next_write(&mut writes).await.as_ref(), b"\r");
+    redraw(&app, kind, "");
+    assert!(lead_response
+        .recv_timeout(WAIT)
+        .unwrap()
+        .contains("agent_prompted"));
+
+    // Scroll with mouse, then genuinely type a developer key into the pane.
+    let runtime = app.lookup_runtime_sender(0, pane).unwrap();
+    crate::server::clients::input::apply_client_pane_input_events(
+        runtime,
+        &[crate::protocol::wire::ClientPaneInputEvent::Mouse {
+            kind: crate::protocol::wire::ClientMouseKind::ScrollUp,
+            position: crate::protocol::wire::ClientMousePosition::Cell { column: 4, row: 4 },
+            geometry: None,
+            modifiers: 0,
+            lines: 3,
+        }],
+    )
+    .unwrap();
+    assert!(next_write(&mut writes).await.starts_with(b"\x1b[<"));
+    runtime
+        .try_send_developer_bytes(Bytes::from_static(b"draft "))
+        .unwrap();
+    assert_eq!(next_write(&mut writes).await.as_ref(), b"draft ");
+
+    let agent = app.agent_info(0, pane).unwrap();
+    let stop_response = app.handle_api_request(Request {
+        id: "stop".into(),
+        method: Method::AgentSendKeys(crate::protocol::api::schema::AgentSendKeysParams {
+            target: agent.pane_id,
+            keys: vec!["esc".into()],
+            expected_terminal_id: Some(agent.terminal_id),
+            expected_activity: None,
+            native_interrupt: None,
+        }),
+    });
+    assert!(stop_response.contains("\"type\":\"ok\""), "{stop_response}");
+    assert_eq!(next_write(&mut writes).await.as_ref(), b"\x1b");
+
+    // Composer holds developer-typed content; Bus must still stash it with Ctrl+S.
+    let draft = format!("draft {first}");
+    redraw(&app, kind, &draft.replace('\n', "\r\n"));
+    let Method::AgentPromptIfIdle(follow_params) = &mut follow_method else {
+        unreachable!();
+    };
+    follow_params.text = second.into();
+    follow_params.discard_aborted_payload =
+        Some(crate::protocol::api::schema::AbortedPayloadAction::Replay {
+            replay: first.into(),
+        });
+    let follow_response = start(&mut app, follow_method);
+    assert_eq!(
+        next_write(&mut writes).await.as_ref(),
+        b"\x13",
+        "genuine developer typing must still protect the composer via Ctrl+S stash"
+    );
+    app.lookup_runtime_sender(0, pane)
+        .unwrap()
+        .test_process_pty_bytes(
+            "\x1b[2J\x1b[H› stashed\r\n────────────────────────\r\n❯ \r\n────────────────────────\r\n"
+                .as_bytes(),
+        );
+    assert_eq!(
+        next_write(&mut writes).await,
+        Bytes::from(format!("\x1b[200~{second}\x1b[201~"))
+    );
+    app.lookup_runtime_sender(0, pane)
+        .unwrap()
+        .test_process_pty_bytes(
+            format!(
+                "\x1b[2J\x1b[H› stashed\r\n────────────────────────\r\n❯ {}\r\n────────────────────────\r\n",
+                second.replace('\n', "\r\n")
+            )
+            .as_bytes(),
+        );
+    assert_eq!(next_write(&mut writes).await.as_ref(), b"\r");
+    redraw(&app, kind, &draft.replace('\n', "\r\n"));
+    let reply: serde_json::Value =
+        serde_json::from_str(&follow_response.recv_timeout(WAIT).unwrap()).unwrap();
+    assert_eq!(reply["result"]["type"], "agent_prompted", "{reply}");
+    assert!(reply["result"].get("discarded_aborted_payload").is_none());
+}
+

@@ -299,6 +299,16 @@ impl TerminalRuntime {
         self.io.try_send_bytes(bytes)
     }
 
+    /// Forward non-typing terminal control traffic (such as mouse wheel,
+    /// clicks, or motion reports) without invalidating Bus's composer
+    /// ownership or Claude's unedited-stop replay state.
+    pub(crate) fn try_send_non_typing_bytes(
+        &self,
+        bytes: Bytes,
+    ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        self.io.try_send_bytes(bytes)
+    }
+
     pub fn queue_user_input_submission(
         &self,
         text: Bytes,
