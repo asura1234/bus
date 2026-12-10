@@ -40,7 +40,8 @@ impl BusState {
             *id != request
                 && self.requests.get(id).is_some_and(|member| {
                     !member.steered
-                        && !(member.trusted_start_bound
+                        && !(!member.restart_continuation
+                            && member.trusted_start_bound
                             && (member.interrupt_replay_before == Some(request)
                                 || member.interrupt_carried_by == Some(request)))
                 })
