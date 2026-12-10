@@ -253,12 +253,12 @@ impl BusUi {
         };
         // Omit the empty attachment row only when reserving it would leave
         // the draft editor with zero visible rows on a very short terminal.
-        let file_row = u16::from(has_files || composer_bottom >= bar_height + base_chrome + 1);
+        let file_row = u16::from(has_files || composer_bottom > bar_height + base_chrome);
         let chrome_rows = 3 + file_row + banner_height;
         // Collapse the 3-row boxed recipient bar to a single inline row when
         // keeping it boxed (for example with an attachment and reply banner
         // at 8 rows) would otherwise leave zero editable draft rows.
-        if bar_height > 1 && composer_bottom < bar_height + chrome_rows + 1 {
+        if bar_height > 1 && composer_bottom <= bar_height + chrome_rows {
             bar_height = 1;
         }
         view.recipient_max_scroll = if bar_height == 1 {
