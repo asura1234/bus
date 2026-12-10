@@ -1,7 +1,7 @@
 id = "agy"
-version = "2026.11.18.2"
+version = "2026.12.11.1"
 min_engine_version = 2
-updated_at = "2026-11-18T00:00:00Z"
+updated_at = "2026-12-11T00:00:00Z"
 aliases = ["antigravity", "antigravity-cli"]
 
 [[rules]]
@@ -57,7 +57,7 @@ state = "working"
 priority = 960
 region = "bottom_non_empty_lines(5)"
 visible_working = true
-line_regex = ['(?i)·\s*[1-9][0-9]*\s+task']
+line_regex = ['(?i)·\s*[1-9][0-9]*\s+(?:task|subagent)']
 
 [[rules]]
 id = "live_prompt_box"

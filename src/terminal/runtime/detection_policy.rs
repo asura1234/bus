@@ -661,6 +661,79 @@ mod tests {
     }
 
     #[test]
+    fn agy_subagent_tray_stays_working_even_under_active_obligation() {
+        for screen in [
+            include_str!("../../../tests/fixtures/agy-activity/working-with-subagent-1.txt"),
+            include_str!("../../../tests/fixtures/agy-activity/working-with-subagent-3.txt"),
+            include_str!(
+                "../../../tests/fixtures/agy-activity/working-with-subagent-5-overflow.txt"
+            ),
+        ] {
+            let status_only = screen.replacen("? for shortcuts", "               ", 1);
+            let cancel_footer = screen.replacen("? for shortcuts", "esc to cancel  ", 1);
+            let padded_composer = screen.replacen("\n>\n", "\n\n>\n", 1);
+            let scrolled_up = screen.replace("  ↓ 1 more\n", "  ↑ 1 more\n");
+            for variant in [
+                screen,
+                status_only.as_str(),
+                cancel_footer.as_str(),
+                padded_composer.as_str(),
+                scrolled_up.as_str(),
+            ] {
+                let manifest = crate::agents::detect_agent_with_osc(
+                    Some(AgentKind::Antigravity),
+                    variant,
+                    "",
+                    "",
+                );
+                assert_eq!(manifest.state, AgentState::Working, "{variant}");
+                assert!(manifest.visible_working, "{variant}");
+
+                let controlled = apply_driver_controls(variant, manifest, false);
+                assert_eq!(controlled.state, AgentState::Working, "{variant}");
+                assert!(controlled.visible_working, "{variant}");
+                assert!(!controlled.visible_blocker, "{variant}");
+                assert!(
+                    crate::terminal::driver::blocker_from_text(variant, true).is_none(),
+                    "{variant}"
+                );
+
+                // Even with an active obligation and no recent PTY activity,
+                // the subagent tray must stay Working rather than becoming Blocked.
+                let obligated = apply_obligation_detection(controlled, true, false, false);
+                assert_eq!(obligated.state, AgentState::Working, "{variant}");
+                assert!(obligated.visible_working, "{variant}");
+            }
+        }
+    }
+
+    #[test]
+    fn agy_zero_subagents_footer_does_not_force_working() {
+        let screen = include_str!("../../../tests/fixtures/agy-activity/working-with-subagent-1.txt")
+            .replace("1 subagent(s)", "0 subagent(s)");
+        let manifest =
+            crate::agents::detect_agent_with_osc(Some(AgentKind::Antigravity), &screen, "", "");
+        assert_ne!(manifest.state, AgentState::Working, "{screen}");
+        assert!(!manifest.visible_working, "{screen}");
+    }
+
+    #[test]
+    fn agy_permission_and_trust_stay_blocked_with_subagent_scrollback() {
+        let subagent_scrollback =
+            include_str!("../../../tests/fixtures/agy-activity/working-with-subagent-3.txt");
+        for dialog in [
+            include_str!("../../../tests/fixtures/agy-activity/command-permission.txt"),
+            include_str!("../../../tests/fixtures/agy-activity/folder-trust.txt"),
+        ] {
+            let screen = format!("{subagent_scrollback}\n{dialog}");
+            let result = published(AgentKind::Antigravity, &screen, "");
+            assert_eq!(result.state, AgentState::Blocked, "{screen}");
+            assert!(result.visible_blocker, "{screen}");
+            assert!(!result.visible_working, "{screen}");
+        }
+    }
+
+    #[test]
     fn agy_spinner_and_task_footer_each_keep_the_turn_working() {
         let screen =
             include_str!("../../../tests/fixtures/agy-activity/working-with-background-task.txt");

@@ -181,6 +181,28 @@ fn agy_task_row(row: &str) -> bool {
         })
 }
 
+fn agy_subagent_row(row: &str) -> bool {
+    row.strip_prefix("● Agent(")
+        .and_then(|rest| rest.split_once(')'))
+        .is_some_and(|(name, _)| !name.trim().is_empty())
+}
+
+fn agy_tray_overflow_row(row: &str) -> bool {
+    row.strip_prefix("↓ ")
+        .or_else(|| row.strip_prefix("↑ "))
+        .and_then(|rest| rest.strip_suffix(" more"))
+        .and_then(|count| count.parse::<usize>().ok())
+        .is_some_and(|count| count > 0)
+}
+
+fn agy_tray_entry_row(row: &str) -> bool {
+    agy_task_row(row) || agy_subagent_row(row)
+}
+
+fn agy_tray_row(row: &str) -> bool {
+    agy_tray_entry_row(row) || agy_tray_overflow_row(row)
+}
+
 fn agy_footer_index(
     rows: &[String],
     composer_start: usize,
@@ -193,12 +215,20 @@ fn agy_footer_index(
         .map(|(index, row)| (index, plain(row)))
         .filter(|(_, row)| !row.is_empty());
     let (index, row) = below.next()?;
-    if !plain(&rows[composer_start]).starts_with('>') || !agy_task_row(row) {
+    if !plain(&rows[composer_start]).starts_with('>') || !agy_tray_row(row) {
         return Some(index);
     }
-    // The background task tray has its own closing rule above the status bar.
-    let (_, rule) = below.find(|(_, row)| !agy_task_row(row))?;
-    if !rule.chars().all(|ch| ch == '─') {
+    let mut has_entry = agy_tray_entry_row(row);
+    // The background task / subagent tray has its own closing rule above the status bar.
+    let (_, rule) = below.find(|(_, row)| {
+        if agy_tray_entry_row(row) {
+            has_entry = true;
+            false
+        } else {
+            !agy_tray_overflow_row(row)
+        }
+    })?;
+    if !has_entry || !rule.chars().all(|ch| ch == '─') {
         return None;
     }
     below.next().map(|(index, _)| index)

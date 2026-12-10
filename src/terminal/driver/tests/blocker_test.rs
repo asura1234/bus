@@ -896,3 +896,57 @@ async fn agy_working_composer_status_bar_esc_to_cancel_with_model_summary_is_not
         "AGY working composer status bar became a dialog blocker:\n{screen}"
     );
 }
+
+#[tokio::test]
+async fn agy_subagent_tray_preserves_composer_bounds_and_suppresses_cancel_status_bar() {
+    for screen in [
+        include_str!("../../../../tests/fixtures/agy-activity/working-with-subagent-1.txt"),
+        include_str!("../../../../tests/fixtures/agy-activity/working-with-subagent-3.txt"),
+        include_str!(
+            "../../../../tests/fixtures/agy-activity/working-with-subagent-5-overflow.txt"
+        ),
+    ] {
+        // With `esc to cancel` footer and padded composer above the subagent tray,
+        // the status bar must not register as a blocker, and literal control text
+        // typed inside the composer must stay excluded from control scans.
+        let with_cancel = screen.replacen("? for shortcuts", "esc to cancel  ", 1);
+        let padded_cancel = with_cancel.replacen("\n>\n", "\n\n> Please print [y/n]\n", 1);
+        let scrolled_up = padded_cancel
+            .replace("  ↓ 1 more\n", "")
+            .replacen("  ● Agent(", "  ↑ 1 more\n  ● Agent(", 1);
+        let combined = padded_cancel.replacen(
+            "  ● Agent(",
+            "  ● [19:10:21] /tmp/work/with-slot.sh build running\n  ● Agent(",
+            1,
+        );
+        for variant in [
+            screen,
+            with_cancel.as_str(),
+            padded_cancel.as_str(),
+            scrolled_up.as_str(),
+            combined.as_str(),
+        ] {
+            let grid = captured_grid(variant);
+            assert!(
+                !has_input_controls(&grid.text()),
+                "AGY subagent tray frame became an input control:\n{variant}"
+            );
+            assert!(
+                blocker(&grid, true).is_none(),
+                "AGY subagent tray frame became a dialog blocker:\n{variant}"
+            );
+        }
+
+        // Real input controls on the status row below the subagent tray MUST still block.
+        let with_control = format!("{} · [y/n]\n", with_cancel.trim_end());
+        let grid = captured_grid(&with_control);
+        assert!(
+            has_input_controls(&grid.text()),
+            "Input control below AGY subagent tray was missed:\n{with_control}"
+        );
+        assert!(
+            blocker(&grid, true).is_some(),
+            "Blocker below AGY subagent tray was missed:\n{with_control}"
+        );
+    }
+}
