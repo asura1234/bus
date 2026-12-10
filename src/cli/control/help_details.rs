@@ -229,7 +229,7 @@ retrieve the retained outcome. --confirm is required (default false)."#;
 
 const AGENT_ADD: &str = r#"Launch a worker in a work room, or an orchestrator in MASTER. Current names are
 case-sensitive, trimmed and unique session-wide; a fully deleted name is reusable.
-Providers: claude, claude-ds, claude-argon, claude-gpt, codex, cursor, grok, kimi, agy (agy is worker-only). --pwd is the project directory; --args is one
+Providers: claude, claude-ds, claude-argon, claude-gpt, codex, cursor, grok, kimi, agy. --pwd is the project directory; --args is one
 provider-argument string. Bus disables startup updates on launches/resumes;
 explicit Claude updater environment settings take precedence.
 Result: {agent_id:NUMBER,stage:"launching"}; launch success is not task completion.
@@ -243,9 +243,9 @@ require recreating the agent.
 
 MASTER requires --orchestrates ROOM (one orchestrator per work room, binding for
 life); --orchestrates and custom system prompts are MASTER-only. Claude Code,
-Claude DS, Claude Argon, Claude GPT, Codex, Cursor, Grok and Kimi can orchestrate. Codex cannot
-wake on background command completion; use foreground bounded waits or ordinary
-worker messages.
+Claude DS, Claude Argon, Claude GPT, Codex, Cursor, Grok, Kimi and AGY can
+orchestrate. Codex cannot wake on background command completion; use foreground
+bounded waits or ordinary worker messages.
 Default prompt is built in (orchestration/prompt.md); --system-prompt TEXT or
 --system-prompt-file PATH replaces it (mutually exclusive). Bus fills {{ROOM_NAME}},
 {{ROOM_ID}}, {{AGENT_NAME}}, {{DOCS}} (the session's <BUS_DATA_DIR>/docs/) and
@@ -260,7 +260,7 @@ session files live in an owner-only per-agent home. New PWD trust prompts requir
 an explicit answer; Bus does not pre-trust folders.
 
 Adopt an existing session with --args '--resume UUID' (Claude/Cursor),
---args 'resume UUID' (Codex workers) or --args '--conversation UUID' (AGY workers).
+--args 'resume UUID' (Codex) or --args '--conversation UUID' (AGY).
 Quit it elsewhere first, use its original PWD, and supply exactly one UUID,
 never a picker/--continue/--last/--fork-session. A session bound to another Bus
 agent is refused. Find IDs with provider /status or cursor-agent ls. Hooks bind
