@@ -5,7 +5,7 @@ pub(super) use super::drafts::{
 use super::editor::Editor;
 use super::notices::{command_agent, command_room};
 use super::{
-    agent_creation::AgentCreation,
+    agent_creation::{AgentCreation, DismissedAgentCreation},
     forms::{Form, Rename, Suggestions},
     render::View,
 };
@@ -92,9 +92,9 @@ pub(in crate::client) struct BusUi {
     pub(super) form: Option<Form>,
     pub(super) agent_form_error: Option<String>,
     pub(super) agent_creations: BTreeMap<u64, AgentCreation>,
-    /// Dismissed in-flight launch command IDs mapped to the server agent queued
-    /// for automatic deletion once the late response identifies it.
-    pub(super) dismissed_agent_creations: BTreeMap<u64, Option<AgentId>>,
+    /// Dismissed in-flight launch command IDs awaiting late correlation and
+    /// automatic deletion, retired once their server work settles.
+    pub(super) dismissed_agent_creations: BTreeMap<u64, DismissedAgentCreation>,
     pub(super) form_generation: u64,
     pub(super) deletion: Option<super::deletion::DeleteDialog>,
     pub(super) rename: Option<Rename>,
@@ -445,7 +445,7 @@ impl BusUi {
                 }
             }
             BusEvent::AgentAdded { agent, command_id } => {
-                if !self.handle_dismissed_agent_creation(command_id, agent)
+                if !self.receive_agent_added(command_id, agent)
                     && self.completion_owns_current_form(command_id)
                 {
                     self.open_terminal(agent);

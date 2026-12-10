@@ -535,10 +535,12 @@ impl BusUi {
                 }
             }
             Form::Consent {
+                command_id,
                 mut input,
                 orchestrator,
                 ..
             } => {
+                self.agent_creations.remove(&command_id);
                 input.consent_project_hooks = true;
                 let (room, name) = (input.room, input.name.clone());
                 let command = match orchestrator {

@@ -667,8 +667,27 @@ fn dismissing_enqueued_launching_agent_auto_deletes_on_late_agent_added_and_pres
         room,
         input.name.clone(),
     );
-    let second_cmd = ui.creation_origins.back().unwrap().id;
-    assert_ne!(first_cmd, second_cmd);
+    assert_eq!(
+        ui.provisional_agents().count(),
+        1,
+        "deferred same-name replacement must appear immediately as Launching"
+    );
+    assert!(
+        !ui.pending
+            .iter()
+            .any(|pending| pending.id != first_cmd
+                && matches!(pending.command, BusCommand::AddAgent(_))),
+        "same-name replacement must wait until the dismissed launch finishes cleanup"
+    );
+    assert!(
+        ui.validate_agent_form_name("reused-name").is_err(),
+        "a third submission while the deferred replacement is pending must be rejected inline"
+    );
+
+    // Clear incidental SelectRoom commands from open_room so the dispatch queue
+    // contains only the creation and cleanup commands.
+    ui.pending
+        .retain(|pending| !matches!(pending.command, BusCommand::SelectRoom(_)));
 
     let mut snapshot = (*ui.snapshot).clone();
     let old_agent = snapshot
@@ -681,7 +700,7 @@ fn dismissing_enqueued_launching_agent_auto_deletes_on_late_agent_added_and_pres
             None,
         )
         .unwrap();
-    ui.receive_snapshot(Arc::new(snapshot));
+    snapshot.last_command_id = first_cmd;
 
     ui.receive_event(BusEvent::AgentAdded {
         agent: old_agent,
@@ -691,20 +710,54 @@ fn dismissing_enqueued_launching_agent_auto_deletes_on_late_agent_added_and_pres
         ui.terminal.is_none(),
         "dismissed launch must not open terminal"
     );
-    assert_eq!(
-        ui.pending
-            .iter()
-            .filter(
-                |pending| matches!(pending.command, BusCommand::DeleteAgent(id) if id == old_agent)
-            )
-            .count(),
-        1,
-        "must queue DeleteAgent for the dismissed command's exact AgentId"
+    ui.receive_event(BusEvent::CommandFinished {
+        command_id: first_cmd,
+        result: Ok(()),
+    });
+    ui.receive_snapshot(Arc::new(snapshot));
+    let (handle, commands) = BusHandle::test_channel(Arc::clone(&ui.snapshot));
+    ui.handle = Some(handle);
+    ui.tick();
+
+    let (delete_cmd, dispatched) = commands
+        .try_recv()
+        .expect("DeleteAgent for dismissed launch must dispatch first");
+    assert!(
+        matches!(dispatched, BusCommand::DeleteAgent(id) if id == old_agent),
+        "expected DeleteAgent({old_agent:?}), got {dispatched:?}"
+    );
+    assert!(
+        commands.try_recv().is_err(),
+        "replacement AddAgent must not dispatch while DeleteAgent is still in flight"
     );
 
-    let mut snapshot = (*ui.snapshot).clone();
-    snapshot.state.delete_agent(old_agent, 0).unwrap();
-    let new_agent = snapshot
+    let mut deleted_snapshot = (*ui.snapshot).clone();
+    deleted_snapshot.state.delete_agent(old_agent, 0).unwrap();
+    deleted_snapshot.last_command_id = delete_cmd;
+    ui.receive_event(BusEvent::CommandFinished {
+        command_id: delete_cmd,
+        result: Ok(()),
+    });
+    ui.receive_snapshot(Arc::new(deleted_snapshot));
+    let (handle, commands) = BusHandle::test_channel(Arc::clone(&ui.snapshot));
+    ui.handle = Some(handle);
+    ui.tick();
+
+    assert!(
+        ui.dismissed_agent_creations.is_empty(),
+        "completed dismissal must retire after DeleteAgent settles"
+    );
+    let (second_cmd, dispatched) = commands
+        .try_recv()
+        .expect("deferred replacement AddAgent must flush once DeleteAgent settles");
+    assert_ne!(first_cmd, second_cmd);
+    assert!(
+        matches!(dispatched, BusCommand::AddAgent(ref add) if add.name == "reused-name"),
+        "expected replacement AddAgent, got {dispatched:?}"
+    );
+
+    let mut final_snapshot = (*ui.snapshot).clone();
+    let new_agent = final_snapshot
         .state
         .create_agent(
             room,
@@ -714,17 +767,25 @@ fn dismissing_enqueued_launching_agent_auto_deletes_on_late_agent_added_and_pres
             None,
         )
         .unwrap();
-    ui.receive_snapshot(Arc::new(snapshot));
+    final_snapshot.last_command_id = second_cmd;
     ui.receive_event(BusEvent::AgentAdded {
         agent: new_agent,
         command_id: second_cmd,
     });
+    ui.receive_event(BusEvent::CommandFinished {
+        command_id: second_cmd,
+        result: Ok(()),
+    });
+    ui.receive_snapshot(Arc::new(final_snapshot));
+    ui.settle();
     assert!(
         !ui.pending.iter().any(
             |pending| matches!(pending.command, BusCommand::DeleteAgent(id) if id == new_agent)
         ),
         "replacement agent with the same name must never be deleted"
     );
+    assert_eq!(ui.provisional_agents().count(), 0);
+    assert!(ui.snapshot.state.agent(new_agent).is_some());
 }
 
 #[test]
@@ -787,6 +848,13 @@ fn dismissing_enqueued_launching_agent_suppresses_late_setup_required_and_pre_ro
         );
     }
     assert_eq!(ui.provisional_agents().count(), 0);
+    // Dismissing selects the room only when closing a form; keep SelectRoom commands settled too.
+    for pending in &mut ui.pending {
+        if matches!(pending.command, BusCommand::SelectRoom(_)) {
+            pending.enqueued = true;
+            pending.result = Some(Ok(()));
+        }
+    }
 
     ui.receive_event(BusEvent::SetupRequired {
         command_id: first_cmd,
@@ -796,6 +864,10 @@ fn dismissing_enqueued_launching_agent_suppresses_late_setup_required_and_pre_ro
             path: "/project/.codex/hooks.json".into(),
             message: "review hooks".into(),
         },
+    });
+    ui.receive_event(BusEvent::CommandFinished {
+        command_id: first_cmd,
+        result: Ok(()),
     });
     assert!(
         ui.form.is_none(),
@@ -808,10 +880,20 @@ fn dismissing_enqueued_launching_agent_suppresses_late_setup_required_and_pre_ro
         result: Err("Agent PWD does not exist".into()),
     });
     let mut snapshot = (*ui.snapshot).clone();
-    snapshot.last_command_id = second_cmd;
+    snapshot.last_command_id = ui.pending.back().map_or(second_cmd, |pending| pending.id);
     ui.receive_snapshot(Arc::new(snapshot));
     ui.settle();
 
+    assert!(
+        !ui.pending
+            .iter()
+            .any(|pending| pending.id == first_cmd || pending.id == second_cmd),
+        "both dismissed commands must actually settle before asserting suppression"
+    );
+    assert!(
+        ui.dismissed_agent_creations.is_empty(),
+        "settled pre-roster and SetupRequired dismissals must retire from dismissed_agent_creations"
+    );
     let screen = room_screen(&mut ui, 120, 40);
     assert_eq!(ui.provisional_agents().count(), 0);
     assert!(!screen.contains("late-fail"), "{screen}");
@@ -871,7 +953,6 @@ fn dismissing_enqueued_launching_agent_auto_deletes_on_late_post_roster_launch_f
         room,
         input.name.clone(),
     );
-    let second_cmd = ui.creation_origins.back().unwrap().id;
 
     let mut snapshot = (*ui.snapshot).clone();
     let failed_agent = snapshot
@@ -919,23 +1000,58 @@ fn dismissing_enqueued_launching_agent_auto_deletes_on_late_post_roster_launch_f
     ui.receive_snapshot(Arc::new(snapshot));
     ui.settle();
 
-    assert_eq!(
-        ui.pending
-            .iter()
-            .filter(|pending| matches!(pending.command, BusCommand::DeleteAgent(id) if id == failed_agent))
-            .count(),
-        1,
-        "post-roster failure of a dismissed launch must queue DeleteAgent for that exact AgentId"
-    );
+    let delete_cmd = ui
+        .pending
+        .iter()
+        .find_map(|pending| {
+            matches!(pending.command, BusCommand::DeleteAgent(id) if id == failed_agent)
+                .then_some(pending.id)
+        })
+        .expect("post-roster failure of a dismissed launch must queue DeleteAgent for that exact AgentId");
     let screen = room_screen(&mut ui, 120, 40);
     assert!(
         !screen.contains("Could not add post-roster-fail"),
         "dismissed launch must not surface a stale creation error banner: {screen}"
     );
+    assert!(
+        !ui.pending
+            .iter()
+            .any(|pending| matches!(pending.command, BusCommand::AddAgent(_))),
+        "same-name replacement must stay deferred while DeleteAgent is still pending"
+    );
 
-    let mut snapshot = (*ui.snapshot).clone();
-    snapshot.state.delete_agent(failed_agent, 0).unwrap();
-    let new_agent = snapshot
+    for pending in &mut ui.pending {
+        if matches!(pending.command, BusCommand::SelectRoom(_)) {
+            pending.result = Some(Ok(()));
+        }
+    }
+    let mut deleted_snapshot = (*ui.snapshot).clone();
+    deleted_snapshot
+        .state
+        .delete_agent(failed_agent, 0)
+        .unwrap();
+    deleted_snapshot.last_command_id = delete_cmd;
+    ui.receive_event(BusEvent::CommandFinished {
+        command_id: delete_cmd,
+        result: Ok(()),
+    });
+    ui.receive_snapshot(Arc::new(deleted_snapshot));
+    ui.settle();
+
+    assert!(
+        ui.dismissed_agent_creations.is_empty(),
+        "dismissal must retire once DeleteAgent settles"
+    );
+    let second_cmd = ui
+        .pending
+        .iter()
+        .find_map(|pending| {
+            matches!(pending.command, BusCommand::AddAgent(_)).then_some(pending.id)
+        })
+        .expect("deferred replacement must flush once DeleteAgent settles");
+
+    let mut final_snapshot = (*ui.snapshot).clone();
+    let new_agent = final_snapshot
         .state
         .create_agent(
             room,
@@ -945,11 +1061,17 @@ fn dismissing_enqueued_launching_agent_auto_deletes_on_late_post_roster_launch_f
             None,
         )
         .unwrap();
-    ui.receive_snapshot(Arc::new(snapshot));
+    final_snapshot.last_command_id = second_cmd;
+    ui.receive_snapshot(Arc::new(final_snapshot));
     ui.receive_event(BusEvent::AgentAdded {
         agent: new_agent,
         command_id: second_cmd,
     });
+    ui.receive_event(BusEvent::CommandFinished {
+        command_id: second_cmd,
+        result: Ok(()),
+    });
+    ui.settle();
     assert!(!ui
         .pending
         .iter()
@@ -958,6 +1080,8 @@ fn dismissing_enqueued_launching_agent_auto_deletes_on_late_post_roster_launch_f
 
 #[test]
 fn dismissing_provisional_agent_clears_matching_open_consent_form_and_preserves_unrelated_form() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+
     let (mut ui, room, _) = fixture();
     let input = crate::messaging::coordinator::agents::AddAgent {
         room,
@@ -986,10 +1110,22 @@ fn dismissing_provisional_agent_clears_matching_open_consent_form_and_preserves_
         ui.form,
         Some(forms::Form::Consent { command_id, .. }) if command_id == first_cmd
     ));
+    let screen = room_screen(&mut ui, 120, 40);
+    assert!(
+        screen.contains("consent-ow") && screen.contains("Review hooks ×"),
+        "open consent prompt must keep the provisional sidebar row and its × visible: {screen}"
+    );
+    let owner_hit = ui
+        .view
+        .hits
+        .iter()
+        .find(|hit| hit.action == render::Action::DismissProvisionalAgent(first_cmd))
+        .expect("open consent creation must expose a clickable sidebar ×")
+        .rect;
 
     let other = crate::messaging::coordinator::agents::AddAgent {
         name: "other-provisional".into(),
-        ..input
+        ..input.clone()
     };
     ui.submit_agent_creation(
         BusCommand::AddAgent(other.clone()),
@@ -997,32 +1133,181 @@ fn dismissing_provisional_agent_clears_matching_open_consent_form_and_preserves_
         other.name.clone(),
     );
     let other_cmd = ui.creation_origins.back().unwrap().id;
-    ui.open_form(forms::Form::Consent {
-        command_id: first_cmd,
-        input: crate::messaging::coordinator::agents::AddAgent {
-            room,
-            name: "consent-owner".into(),
-            provider: Provider::Codex,
-            cwd: "/project".into(),
-            extra_args: String::new(),
-            consent_project_hooks: false,
-        },
-        orchestrator: None,
-        notice: crate::agents::providers::launch::SetupNotice {
-            path: "/project/.codex/hooks.json".into(),
-            message: "review hooks".into(),
-        },
-    });
-
-    ui.dismiss_provisional_agent(other_cmd);
+    // Re-open consent for first_cmd so both sidebar × targets are rendered together.
+    ui.action(render::Action::ReviewAgentSetup(first_cmd));
+    assert!(matches!(
+        ui.form,
+        Some(forms::Form::Consent { command_id, .. }) if command_id == first_cmd
+    ));
+    ui.compute_view(120, 40);
+    let other_hit = ui
+        .view
+        .hits
+        .iter()
+        .find(|hit| hit.action == render::Action::DismissProvisionalAgent(other_cmd))
+        .expect("unrelated provisional row must expose a clickable sidebar ×")
+        .rect;
+    mouse(
+        &mut ui,
+        MouseEventKind::Down(MouseButton::Left),
+        other_hit.x,
+        other_hit.y,
+    );
     assert!(
         matches!(ui.form, Some(forms::Form::Consent { command_id, .. }) if command_id == first_cmd),
         "dismissing an unrelated provisional agent must preserve the open consent form"
     );
 
-    ui.dismiss_provisional_agent(first_cmd);
+    ui.compute_view(120, 40);
+    let owner_hit = ui
+        .view
+        .hits
+        .iter()
+        .find(|hit| hit.action == render::Action::DismissProvisionalAgent(first_cmd))
+        .map(|hit| hit.rect)
+        .unwrap_or(owner_hit);
+    mouse(
+        &mut ui,
+        MouseEventKind::Down(MouseButton::Left),
+        owner_hit.x,
+        owner_hit.y,
+    );
     assert!(
         ui.form.is_none(),
-        "dismissing the creation owning the open consent form must clear it"
+        "clicking sidebar × for the creation owning the open consent form must clear it"
+    );
+    assert_eq!(ui.provisional_agents().count(), 0);
+
+    // Accepting or cancelling an open consent form must also remove its provisional row.
+    for accept in [false, true] {
+        ui.submit_agent_creation(
+            BusCommand::AddAgent(input.clone()),
+            room,
+            input.name.clone(),
+        );
+        let cmd = ui.creation_origins.back().unwrap().id;
+        ui.receive_event(BusEvent::SetupRequired {
+            command_id: cmd,
+            input: input.clone(),
+            orchestrator: None,
+            notice: crate::agents::providers::launch::SetupNotice {
+                path: "/project/.codex/hooks.json".into(),
+                message: "review hooks".into(),
+            },
+        });
+        if accept {
+            ui.action(render::Action::Add);
+            assert!(ui.form.is_none());
+            assert_eq!(
+                ui.provisional_agents().count(),
+                1,
+                "accepting consent replaces NeedsConsent with one Launching row"
+            );
+            assert!(!ui.agent_creations.contains_key(&cmd));
+            ui.agent_creations.clear();
+        } else {
+            ui.action(render::Action::Cancel);
+            assert!(ui.form.is_none());
+            assert_eq!(
+                ui.provisional_agents().count(),
+                0,
+                "cancelling consent must clear its sidebar Review hooks row"
+            );
+        }
+    }
+}
+
+#[test]
+fn dismissing_launch_after_agent_added_before_roster_snapshot_deletes_acknowledged_agent() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+
+    let (mut ui, room, _) = fixture();
+    let input = crate::messaging::coordinator::agents::AddAgent {
+        room,
+        name: "ack-first".into(),
+        provider: Provider::Cursor,
+        cwd: "/project".into(),
+        extra_args: String::new(),
+        consent_project_hooks: false,
+    };
+    ui.submit_agent_creation(
+        BusCommand::AddAgent(input.clone()),
+        room,
+        input.name.clone(),
+    );
+    let command_id = ui.creation_origins.back().unwrap().id;
+    ui.pending
+        .iter_mut()
+        .find(|pending| pending.id == command_id)
+        .unwrap()
+        .enqueued = true;
+
+    let mut roster = (*ui.snapshot).clone();
+    let agent = roster
+        .state
+        .create_agent(room, &input.name, input.provider, "/project".into(), None)
+        .unwrap();
+    ui.receive_event(BusEvent::AgentAdded { agent, command_id });
+    assert!(room_screen(&mut ui, 120, 40).contains(&input.name));
+    let hit = ui
+        .view
+        .hits
+        .iter()
+        .find(|hit| hit.action == render::Action::DismissProvisionalAgent(command_id))
+        .expect("visible launching row must provide a dismissal target")
+        .rect;
+    mouse(
+        &mut ui,
+        MouseEventKind::Down(MouseButton::Left),
+        hit.x,
+        hit.y,
+    );
+    assert!(ui.deletion.is_none());
+    assert!(ui.terminal.is_none());
+    assert!(ui.provisional_agents().all(|(id, _)| *id != command_id));
+
+    ui.receive_event(BusEvent::CommandFinished {
+        command_id,
+        result: Ok(()),
+    });
+    roster.last_command_id = command_id;
+    ui.receive_snapshot(Arc::new(roster));
+    ui.settle();
+    let delete_id = ui
+        .pending
+        .iter()
+        .find_map(|pending| {
+            matches!(pending.command, BusCommand::DeleteAgent(id) if id == agent)
+                .then_some(pending.id)
+        })
+        .expect("dismissing the visible launching row must clean up the exact acknowledged agent");
+    assert_eq!(
+        ui.pending
+            .iter()
+            .filter(|pending| matches!(pending.command, BusCommand::DeleteAgent(id) if id == agent))
+            .count(),
+        1
+    );
+
+    for pending in &mut ui.pending {
+        if matches!(
+            pending.command,
+            BusCommand::SelectRoom(_) | BusCommand::LeaveRoom
+        ) {
+            pending.result = Some(Ok(()));
+        }
+    }
+    let mut after_delete = (*ui.snapshot).clone();
+    after_delete.state.delete_agent(agent, 0).unwrap();
+    after_delete.last_command_id = delete_id;
+    ui.receive_event(BusEvent::CommandFinished {
+        command_id: delete_id,
+        result: Ok(()),
+    });
+    ui.receive_snapshot(Arc::new(after_delete));
+    ui.settle();
+    assert!(
+        ui.dismissed_agent_creations.is_empty(),
+        "acknowledged-first dismissal must retire once DeleteAgent settles"
     );
 }

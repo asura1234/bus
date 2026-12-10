@@ -687,6 +687,9 @@ impl BusUi {
                     self.set_form(Form::Settings);
                     return;
                 }
+                if let Some(Form::Consent { command_id, .. }) = self.form {
+                    self.agent_creations.remove(&command_id);
+                }
                 if let Some(room) = self.room {
                     self.open_room(room);
                 } else {

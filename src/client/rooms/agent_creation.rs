@@ -15,6 +15,20 @@ pub(super) struct AgentCreation {
     pub(super) state: CreationState,
     pub(super) roster_agent: Option<AgentId>,
     form_generation: u64,
+    deferred: Option<DeferredCreation>,
+}
+
+struct DeferredCreation {
+    command: BusCommand,
+    origin_form_generation: Option<u64>,
+}
+
+pub(super) struct DismissedAgentCreation {
+    pub(super) room: RoomId,
+    pub(super) name: String,
+    pub(super) agent: Option<AgentId>,
+    pub(super) delete_command_id: Option<u64>,
+    pub(super) add_settled: bool,
 }
 
 pub(super) enum CreationState {
@@ -28,7 +42,9 @@ impl BusUi {
     pub(super) fn provisional_agents(&self) -> impl Iterator<Item = (&u64, &AgentCreation)> {
         self.agent_creations.iter().filter(|(_, creation)| {
             Some(creation.room) == self.room
-                && creation.roster_agent.is_none()
+                && creation
+                    .roster_agent
+                    .is_none_or(|id| self.snapshot.state.agent(id).is_none())
                 && !self
                     .snapshot
                     .state
@@ -58,7 +74,7 @@ impl BusUi {
                 || self
                     .dismissed_agent_creations
                     .values()
-                    .any(|dismissed| *dismissed == Some(agent.id))
+                    .any(|dismissed| dismissed.agent == Some(agent.id))
             {
                 return None;
             }
@@ -78,10 +94,16 @@ impl BusUi {
         name: &str,
         except: Option<AgentId>,
     ) -> Result<String, String> {
+        let trimmed = name.trim();
+        let effective_except = except.or_else(|| {
+            self.dismissed_agent_creations
+                .values()
+                .find_map(|dismissed| (dismissed.name == trimmed).then_some(dismissed.agent)?)
+        });
         let name = self
             .snapshot
             .state
-            .available_agent_name(name, except)
+            .available_agent_name(name, effective_except)
             .map_err(|error| error.to_string())?;
         let unchanged = except
             .and_then(|id| self.snapshot.state.agent(id))
@@ -98,13 +120,32 @@ impl BusUi {
         Ok(name)
     }
 
+    fn has_dismissed_creation_named(&self, name: &str) -> bool {
+        self.dismissed_agent_creations
+            .values()
+            .any(|dismissed| dismissed.name == name)
+    }
+
     pub(super) fn submit_agent_creation(
         &mut self,
         command: BusCommand,
         room: RoomId,
         name: String,
     ) {
-        let id = self.queue(command, Effect::None);
+        let (id, deferred) = if self.has_dismissed_creation_named(&name) {
+            let origin_form_generation = self.form.is_some().then_some(self.form_generation);
+            let id = self.next_id;
+            self.next_id += 1;
+            (
+                id,
+                Some(DeferredCreation {
+                    command,
+                    origin_form_generation,
+                }),
+            )
+        } else {
+            (self.queue(command, Effect::None), None)
+        };
         self.open_room(room);
         self.agent_creations.retain(|_, creation| {
             creation.room != room
@@ -119,6 +160,7 @@ impl BusUi {
                 state: CreationState::Launching,
                 roster_agent: None,
                 form_generation: self.form_generation,
+                deferred,
             },
         );
     }
@@ -150,20 +192,14 @@ impl BusUi {
     }
 
     pub(super) fn review_agent_setup(&mut self, command_id: u64) {
-        let Some(CreationState::NeedsConsent(_)) = self
+        let Some(CreationState::NeedsConsent(form)) = self
             .agent_creations
             .get(&command_id)
             .map(|creation| &creation.state)
         else {
             return;
         };
-        if let Some(AgentCreation {
-            state: CreationState::NeedsConsent(form),
-            ..
-        }) = self.agent_creations.remove(&command_id)
-        {
-            self.open_form(*form);
-        }
+        self.open_form((**form).clone());
     }
 
     pub(super) fn dismiss_provisional_agent(&mut self, command_id: u64) {
@@ -186,7 +222,7 @@ impl BusUi {
         let Some(creation) = removed else {
             return;
         };
-        if !matches!(creation.state, CreationState::Launching) {
+        if !matches!(creation.state, CreationState::Launching) || creation.deferred.is_some() {
             return;
         }
         // Drop unsent add commands before dispatch so they never reach the server.
@@ -200,12 +236,37 @@ impl BusUi {
                 return;
             }
         }
+        let add_settled = !self.pending.iter().any(|pending| pending.id == command_id);
         if let Some(agent) = creation.roster_agent {
-            self.dismissed_agent_creations
-                .insert(command_id, Some(agent));
-            self.queue(BusCommand::DeleteAgent(agent), Effect::None);
-        } else {
-            self.dismissed_agent_creations.insert(command_id, None);
+            self.pending.retain(|pending| {
+                pending.enqueued
+                    || !matches!(pending.command, BusCommand::FocusTerminal(id) if id == agent)
+            });
+            let delete_id = self.queue(BusCommand::DeleteAgent(agent), Effect::None);
+            self.dismissed_agent_creations.insert(
+                command_id,
+                DismissedAgentCreation {
+                    room: creation.room,
+                    name: creation.name,
+                    agent: Some(agent),
+                    delete_command_id: Some(delete_id),
+                    add_settled,
+                },
+            );
+            if self.terminal == Some(agent) {
+                self.open_room(creation.room);
+            }
+        } else if !add_settled {
+            self.dismissed_agent_creations.insert(
+                command_id,
+                DismissedAgentCreation {
+                    room: creation.room,
+                    name: creation.name,
+                    agent: None,
+                    delete_command_id: None,
+                    add_settled: false,
+                },
+            );
         }
     }
 
@@ -214,14 +275,31 @@ impl BusUi {
         command_id: u64,
         agent: AgentId,
     ) -> bool {
-        let Some(deleted) = self.dismissed_agent_creations.get_mut(&command_id) else {
+        let Some(needs_delete) = self
+            .dismissed_agent_creations
+            .get(&command_id)
+            .map(|dismissed| dismissed.agent.is_none())
+        else {
             return false;
         };
-        if deleted.is_none() {
-            *deleted = Some(agent);
-            self.queue(BusCommand::DeleteAgent(agent), Effect::None);
+        if needs_delete {
+            let delete_id = self.queue(BusCommand::DeleteAgent(agent), Effect::None);
+            if let Some(dismissed) = self.dismissed_agent_creations.get_mut(&command_id) {
+                dismissed.agent = Some(agent);
+                dismissed.delete_command_id = Some(delete_id);
+            }
         }
         true
+    }
+
+    pub(super) fn receive_agent_added(&mut self, command_id: u64, agent: AgentId) -> bool {
+        if self.handle_dismissed_agent_creation(command_id, agent) {
+            return true;
+        }
+        if let Some(creation) = self.agent_creations.get_mut(&command_id) {
+            creation.roster_agent = Some(agent);
+        }
+        false
     }
 
     pub(super) fn receive_agent_launch_failed(&mut self, command_id: u64, agent: AgentId) {
@@ -233,7 +311,55 @@ impl BusUi {
         }
     }
 
+    pub(super) fn settle_dismissed_agent_creation(&mut self, settled_id: u64) {
+        if let Some(dismissed) = self.dismissed_agent_creations.get_mut(&settled_id) {
+            dismissed.add_settled = true;
+        }
+        let pending = &self.pending;
+        self.dismissed_agent_creations.retain(|&cmd_id, dismissed| {
+            if dismissed.delete_command_id == Some(settled_id) {
+                dismissed.delete_command_id = None;
+                let add_done =
+                    dismissed.add_settled || !pending.iter().any(|pending| pending.id == cmd_id);
+                return !add_done;
+            }
+            !(cmd_id == settled_id && dismissed.delete_command_id.is_none())
+        });
+        self.flush_deferred_agent_creations();
+    }
+
+    pub(super) fn flush_deferred_agent_creations(&mut self) {
+        let ready: Vec<u64> = self
+            .agent_creations
+            .iter()
+            .filter_map(|(&id, creation)| {
+                (creation.deferred.is_some() && !self.has_dismissed_creation_named(&creation.name))
+                    .then_some(id)
+            })
+            .collect();
+        for old_id in ready {
+            let Some(mut creation) = self.agent_creations.remove(&old_id) else {
+                continue;
+            };
+            let Some(deferred) = creation.deferred.take() else {
+                self.agent_creations.insert(old_id, creation);
+                continue;
+            };
+            let new_id = self.queue(deferred.command, Effect::None);
+            if let Some(origin) = self
+                .creation_origins
+                .iter_mut()
+                .rev()
+                .find(|origin| origin.id == new_id)
+            {
+                origin.form_generation = deferred.origin_form_generation;
+            }
+            self.agent_creations.insert(new_id, creation);
+        }
+    }
+
     pub(super) fn settle_agent_creation(&mut self, command_id: u64, result: &Result<(), String>) {
+        self.settle_dismissed_agent_creation(command_id);
         let Some(creation) = self.agent_creations.get_mut(&command_id) else {
             return;
         };
