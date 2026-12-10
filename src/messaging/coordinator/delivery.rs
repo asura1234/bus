@@ -146,12 +146,8 @@ impl Worker {
                     .launch_id
                     .as_ref()
                     .is_some_and(|launch| {
-                        !self
-                            .data_dir
-                            .join("callbacks")
-                            .join(launch)
-                            .join("launch-prompt-attempted")
-                            .exists()
+                        let spool = self.data_dir.join("callbacks").join(launch);
+                        !launch_prompt_attempted(&spool, &agent)
                     })
             {
                 continue;
@@ -415,7 +411,7 @@ impl Worker {
             return Ok(false);
         }
         let attempted = spool.join("launch-prompt-attempted");
-        if attempted.exists() {
+        if launch_prompt_attempted(&spool, agent) {
             return Ok(false);
         }
         let instructions =
@@ -429,7 +425,7 @@ impl Worker {
                 && request.bus_generated
                 && request.prompt.text.ends_with(&instructions)
         }) {
-            std::fs::write(&attempted, io::now_ms().to_string()).map_err(|e| e.to_string())?;
+            write_launch_prompt_attempted(&attempted, terminal)?;
             return Ok(false);
         }
         let text = super::agents::first_message_text(
@@ -437,7 +433,7 @@ impl Worker {
             agent.orchestrates.is_some(),
             &instructions,
         );
-        std::fs::write(&attempted, io::now_ms().to_string()).map_err(|e| e.to_string())?;
+        write_launch_prompt_attempted(&attempted, terminal)?;
         let result = self.transport.request(submission_method(
             agent,
             text,
@@ -765,4 +761,37 @@ impl Worker {
             }
         }
     }
+}
+
+/// Whether `launch-prompt-attempted` already covers this agent's current
+/// conversation or terminal. A fresh AGY launch defers `SessionStart` until the
+/// first prompt, so if Bus restarts before any UUID is saved, native restore
+/// starts a brand-new AGY process on a new terminal without a `--conversation`
+/// selector; the retired terminal's marker must not suppress the saved role on
+/// that replacement process. Bound conversations and same-terminal reopens keep
+/// duplicate suppression intact.
+fn launch_prompt_attempted(spool: &std::path::Path, agent: &RoomAgent) -> bool {
+    let path = spool.join("launch-prompt-attempted");
+    let Ok(contents) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    if agent.provider != Provider::Agy || agent.runtime_identity.session_id.is_some() {
+        return true;
+    }
+    let Some(current_terminal) = agent.runtime_identity.terminal_id.as_deref() else {
+        return true;
+    };
+    let recorded_terminal = contents
+        .lines()
+        .nth(1)
+        .map(str::trim)
+        .filter(|terminal| !terminal.is_empty());
+    match recorded_terminal {
+        Some(recorded) => recorded == current_terminal,
+        None => true,
+    }
+}
+
+fn write_launch_prompt_attempted(path: &std::path::Path, terminal: &str) -> Result<(), String> {
+    std::fs::write(path, format!("{}\n{terminal}\n", io::now_ms())).map_err(|e| e.to_string())
 }
