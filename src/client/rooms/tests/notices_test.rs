@@ -137,11 +137,12 @@ fn scrolling_draws_no_storage_pause_marker() {
 #[test]
 fn failed_agent_add_logs_its_worker_projected_cause_once() {
     let (mut ui, room, _) = fixture();
+    let valid_pwd = std::env::temp_dir().to_string_lossy().into_owned();
     ui.action(render::Action::NewAgent);
     ui.action(render::Action::Provider(Provider::Codex));
     if let Some(forms::Form::Agent { name, cwd, .. }) = &mut ui.form {
         *name = editor::Editor::new("worker".into());
-        *cwd = editor::Editor::new("/definitely/missing-log-projection".into());
+        *cwd = editor::Editor::new(valid_pwd);
     }
     ui.action(render::Action::Add);
     let command_id = ui

@@ -70,14 +70,29 @@ impl BusUi {
     }
 
     pub(super) fn validate_agent_form_name(&self, name: &str) -> Result<String, String> {
+        self.validate_agent_name(name, None)
+    }
+
+    pub(super) fn validate_agent_name(
+        &self,
+        name: &str,
+        except: Option<AgentId>,
+    ) -> Result<String, String> {
         let name = self
             .snapshot
             .state
-            .available_agent_name(name, None)
+            .available_agent_name(name, except)
             .map_err(|error| error.to_string())?;
-        if self.agent_creations.values().any(|creation| {
-            creation.name == name && !matches!(creation.state, CreationState::Failed(_))
-        }) {
+        let unchanged = except
+            .and_then(|id| self.snapshot.state.agent(id))
+            .is_some_and(|agent| agent.name == name);
+        if !unchanged
+            && self.agent_creations.values().any(|creation| {
+                creation.name == name
+                    && except.is_none_or(|id| creation.roster_agent != Some(id))
+                    && !matches!(creation.state, CreationState::Failed(_))
+            })
+        {
             return Err(format!("Agent name {name:?} already has a pending launch."));
         }
         Ok(name)

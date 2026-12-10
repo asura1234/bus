@@ -319,7 +319,11 @@ impl BusUi {
                 *field == index,
             );
             y += height;
-            if y + 1 < main.bottom() {
+            let error_rows = self
+                .agent_form_error
+                .as_deref()
+                .map_or(0, |error| wrap(error, width).len().min(3) as u16);
+            if y + 1 + error_rows < main.bottom() {
                 y += 1;
             }
         }

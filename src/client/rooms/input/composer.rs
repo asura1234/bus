@@ -187,6 +187,22 @@ impl BusUi {
         match code {
             KeyCode::Esc => self.rename = None,
             KeyCode::Enter => {
+                if let Some(rename) = &self.rename {
+                    if let RenameTarget::Agent(id) = rename.target {
+                        if let Err(error) = self.validate_agent_name(&rename.editor.text, Some(id))
+                        {
+                            tracing::warn!(
+                                event = "bus.form.validation_failed",
+                                room_id = ?self.room.map(|room| room.0),
+                                agent_id = id.0,
+                                agent = %rename.editor.text,
+                                field = "name",
+                                %error,
+                            );
+                            return;
+                        }
+                    }
+                }
                 if let Some(rename) = self.rename.take() {
                     let cmd = match rename.target {
                         RenameTarget::Room(id) => BusCommand::RenameRoom(id, rename.editor.text),

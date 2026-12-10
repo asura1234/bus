@@ -461,10 +461,21 @@ impl BusUi {
             Ok(name) => name,
             Err(error) => {
                 log_rejection("name", &error);
+                if let Some(Form::Agent { field, .. }) = &mut self.form {
+                    *field = 0;
+                }
                 self.agent_form_error = Some(error);
                 return;
             }
         };
+        if let Err(error) = crate::agents::providers::launch::canonical_directory(&cwd.text) {
+            log_rejection("pwd", &error);
+            if let Some(Form::Agent { field, .. }) = &mut self.form {
+                *field = 2;
+            }
+            self.agent_form_error = Some(error);
+            return;
+        }
         let Some(room) = self.room else {
             return;
         };
