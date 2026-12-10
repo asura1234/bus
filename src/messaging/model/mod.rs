@@ -115,3 +115,7 @@ mod launch_attempts_test;
 #[cfg(test)]
 #[path = "tests/clear_dashboard_test.rs"]
 mod clear_dashboard_test;
+
+#[cfg(test)]
+#[path = "tests/scale_complexity_test.rs"]
+pub(crate) mod scale_complexity_test;
