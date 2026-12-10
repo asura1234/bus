@@ -47,7 +47,12 @@ impl BusState {
             // A coalesced member was in the lead's same submitted payload.
             // Native steering needs its own Started proof.
             let committed = previous.trusted_start_bound || started && !previous.steered;
+            let prior_latency = committed.then(|| previous.latency.clone());
             let row = self.reset_request_for_replay(id, now_ms);
+            if let Some(mut latency) = prior_latency {
+                latency.reply_captured_at_ms = None;
+                row.latency = latency;
+            }
             row.phase = super::RequestPhase::Active;
             row.group = Some(replacement);
             row.trusted_start_bound = committed;

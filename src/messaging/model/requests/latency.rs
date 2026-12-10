@@ -38,10 +38,27 @@ impl BusState {
         let mut targets = vec![request];
         targets.extend(self.group_members(request).into_iter().filter(|id| {
             *id != request
+                && self.requests.get(id).is_some_and(|member| {
+                    !member.steered
+                        && !(member.trusted_start_bound
+                            && (member.interrupt_replay_before == Some(request)
+                                || member.interrupt_carried_by == Some(request)))
+                })
+        }));
+        Ok(targets)
+    }
+
+    fn reply_targets(&self, request: RequestId) -> Result<Vec<RequestId>, ModelError> {
+        self.requests
+            .get(&request)
+            .ok_or(ModelError::UnknownRequest(request))?;
+        let mut targets = vec![request];
+        targets.extend(self.group_members(request).into_iter().filter(|id| {
+            *id != request
                 && self
                     .requests
                     .get(id)
-                    .is_some_and(|request| !request.steered)
+                    .is_some_and(|member| !member.steered)
         }));
         Ok(targets)
     }
@@ -164,7 +181,7 @@ impl BusState {
     }
 
     pub(crate) fn record_reply_captured(&mut self, request: RequestId, at_ms: u64) {
-        if let Ok(targets) = self.delivery_targets(request) {
+        if let Ok(targets) = self.reply_targets(request) {
             for id in targets {
                 if let Some(request) = self.requests.get_mut(&id) {
                     request.latency.reply_captured_at_ms.get_or_insert(at_ms);

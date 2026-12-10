@@ -852,3 +852,97 @@ fn claude_interrupt_stops_a_new_autonomous_turn_before_retrying_delivery() {
         }
     }
 }
+
+#[test]
+fn claude_interrupt_carry_preserves_original_delivery_latency_when_not_replayed() {
+    let mut f = Fixture::new(Provider::ClaudeDs);
+    let room = f.room.0.to_string();
+    let sent = send_msg(
+        &mut f,
+        json!({"room": room, "to": ["builder"], "text": "first prompt"}),
+    );
+    let first = sent_request(&sent);
+    f.deliver();
+    let first_typed = f.typed().last().unwrap().0.clone();
+    f.now = 10_200;
+    f.started("turn-1", &first_typed);
+    f.consume();
+    f.status(RuntimeStatus::Working);
+
+    // Pin distinct earlier native confirmation and advance wall clock before
+    // the interrupting replacement delivers so any overwrite stands out.
+    {
+        let mut state = f.worker.state.clone();
+        state
+            .record_native_timestamps(
+                first,
+                crate::messaging::model::NativeSubmissionTimestamps {
+                    native_confirmed_at_ms: Some(10_150),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        f.worker.save(state).unwrap();
+    }
+    let first_before = f.request(first).latency.clone();
+    assert!(first_before.dispatch.started_at_ms.is_some());
+    assert!(first_before.native_requested_at_ms.is_some());
+    assert_eq!(first_before.native.native_confirmed_at_ms, Some(10_150));
+    assert!(first_before.provider_started_at_ms.is_some());
+    std::thread::sleep(std::time::Duration::from_millis(10));
+
+    // Minutes later, developer sends an interrupting follow-up. The first
+    // prompt was already started in Claude's transcript (discarded_aborted_payload=false),
+    // so it is carried into `second`'s reply group without being re-dispatched.
+    let sent = send_msg(
+        &mut f,
+        json!({"room": room, "to": ["builder"], "text": "second prompt"}),
+    );
+    let second = sent_request(&sent);
+    f.deliver();
+    let second_typed = f.typed().last().unwrap().0.clone();
+    f.started("turn-2", &second_typed);
+    f.consume();
+
+    let first_after = &f.request(first).latency;
+    assert_eq!(
+        first_after.dispatch.started_at_ms,
+        first_before.dispatch.started_at_ms,
+        "carried request must keep its original dispatch.started_at_ms"
+    );
+    assert_eq!(
+        first_after.native_requested_at_ms,
+        first_before.native_requested_at_ms,
+        "carried request must keep its original native_requested_at_ms"
+    );
+    assert_eq!(
+        first_after.native.native_confirmed_at_ms,
+        first_before.native.native_confirmed_at_ms,
+        "carried request must keep its original native_confirmed_at_ms"
+    );
+    assert_eq!(
+        first_after.provider_started_at_ms,
+        first_before.provider_started_at_ms,
+        "carried request must keep its original provider_started_at_ms"
+    );
+    assert_ne!(
+        f.request(second).latency.dispatch.started_at_ms,
+        first_before.dispatch.started_at_ms,
+        "replacement records its own fresh dispatch timestamp"
+    );
+    assert_ne!(
+        f.request(second).latency.provider_started_at_ms,
+        first_before.provider_started_at_ms,
+        "replacement records its own provider_started_at_ms"
+    );
+
+    f.stopped("turn-2", "both answered");
+    f.consume();
+    assert!(f.request(first).latency.reply_captured_at_ms.is_some());
+    assert_eq!(
+        f.request(first).latency.reply_captured_at_ms,
+        f.request(second).latency.reply_captured_at_ms,
+        "both carried and replacement requests share reply_captured_at_ms"
+    );
+}
+
