@@ -45,7 +45,10 @@ fn alerts(worker: &Worker, room: RoomId) -> Vec<crate::messaging::model::Prompt>
 
 fn sample(worker: &mut Worker, bytes: u64) {
     let mut state = worker.state.clone();
-    if state.notify_disk_space(bytes, 20, 5, io::now_ms()).unwrap() {
+    if state
+        .notify_disk_space(bytes, Some(20), Some(5), io::now_ms())
+        .unwrap()
+    {
         worker.save(state).unwrap();
     }
 }
@@ -201,6 +204,68 @@ fn disk_alerts_skip_deleting_rooms_and_fall_back_from_a_deleting_orchestrator() 
     let posted = alerts(&worker, room);
     assert_eq!(posted.len(), 1);
     assert!(posted.iter().all(|p| p.recipient_ids.is_empty()));
+    cleanup(worker, dir);
+}
+
+#[test]
+fn disabled_disk_alerts_suppress_their_respective_notices_independently() {
+    // Disable warning only via BusCommand: dropping below warning posts nothing; dropping below critical posts critical.
+    let (mut worker, room, _, _, dir) = setup();
+    let (events, receiver) = mpsc::channel();
+    worker
+        .command(BusCommand::SetDiskWarningGbEnabled(false), &events)
+        .unwrap();
+    assert!(receiver.try_iter().any(|event| {
+        matches!(event, BusEvent::SettingsChanged(s) if !s.disk_warning_gb_enabled && s.disk_critical_gb_enabled)
+    }));
+    let mut state = worker.state.clone();
+    assert!(!state
+        .notify_disk_space(19 * GB, None, Some(5), io::now_ms())
+        .unwrap());
+    assert!(state
+        .notify_disk_space(4 * GB, None, Some(5), io::now_ms())
+        .unwrap());
+    worker.save(state).unwrap();
+    let posted = alerts(&worker, room);
+    assert_eq!(posted.len(), 1);
+    assert!(posted[0].text.starts_with("URGENT:"));
+    cleanup(worker, dir);
+
+    // Disable critical only: dropping directly below critical still posts warning (since warning is enabled).
+    let (mut worker, room, _, _, dir) = setup();
+    let (events, receiver) = mpsc::channel();
+    worker
+        .command(BusCommand::SetDiskCriticalGbEnabled(false), &events)
+        .unwrap();
+    assert!(receiver.try_iter().any(|event| {
+        matches!(event, BusEvent::SettingsChanged(s) if s.disk_warning_gb_enabled && !s.disk_critical_gb_enabled)
+    }));
+    let mut state = worker.state.clone();
+    assert!(state
+        .notify_disk_space(4 * GB, Some(20), None, io::now_ms())
+        .unwrap());
+    worker.save(state).unwrap();
+    let posted = alerts(&worker, room);
+    assert_eq!(posted.len(), 1);
+    assert!(posted[0].text.starts_with("Disk low:"));
+    cleanup(worker, dir);
+
+    // Disable both: neither fires, even at 1 GB free.
+    let (mut worker, room, _, _, dir) = setup();
+    let mut state = worker.state.clone();
+    assert!(!state
+        .notify_disk_space(GB, None, None, io::now_ms())
+        .unwrap());
+    worker.save(state).unwrap();
+    assert!(alerts(&worker, room).is_empty());
+
+    // Re-enabling warning while still below 20 GB fires the warning notice.
+    let mut state = worker.state.clone();
+    assert!(state
+        .notify_disk_space(19 * GB, Some(20), None, io::now_ms())
+        .unwrap());
+    worker.save(state).unwrap();
+    assert_eq!(alerts(&worker, room).len(), 1);
     cleanup(worker, dir);
 }
 

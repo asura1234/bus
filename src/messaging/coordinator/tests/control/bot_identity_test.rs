@@ -142,7 +142,7 @@ fn bot_identity_cannot_receive_or_enter_the_agent_lifecycle() {
     let mut alerted = BTreeSet::new();
     assert!(!worker
         .state
-        .notify_idle_agents(0, 1, 5 * 60_000, &mut alerted)
+        .notify_idle_agents(Some(0), Some(1), 5 * 60_000, &mut alerted)
         .unwrap());
     assert!(alerted.is_empty());
 

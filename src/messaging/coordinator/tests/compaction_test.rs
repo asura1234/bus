@@ -328,6 +328,32 @@ fn settings_command_saves_publishes_and_rearms_before_the_next_compaction() {
 }
 
 #[test]
+fn disabled_compaction_limit_suppresses_notices_until_reenabled() {
+    let (mut worker, agent, room, _, dir) = setup(true);
+    let (events, receiver) = mpsc::channel();
+    worker
+        .command(BusCommand::SetMaxCompactionsPerAgentEnabled(false), &events)
+        .unwrap();
+    assert!(matches!(
+        receiver.recv().unwrap(),
+        BusEvent::SettingsChanged(saved) if !saved.max_compactions_per_agent_enabled
+    ));
+    compact(&mut worker, agent, 5);
+    assert!(notices(&worker, room).is_empty());
+
+    // Re-enabling immediately notifies for a worker already at or above the limit.
+    worker
+        .command(BusCommand::SetMaxCompactionsPerAgentEnabled(true), &events)
+        .unwrap();
+    assert!(matches!(
+        receiver.recv().unwrap(),
+        BusEvent::SettingsChanged(saved) if saved.max_compactions_per_agent_enabled
+    ));
+    assert_eq!(notices(&worker, room).len(), 1);
+    cleanup(worker, dir);
+}
+
+#[test]
 fn rearmed_notice_stays_rearmed_across_a_restart() {
     let (mut worker, agent, room, _, dir) = setup(true);
     compact(&mut worker, agent, 5);

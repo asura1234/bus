@@ -63,16 +63,26 @@ pub(crate) struct BusSettings {
     /// Notify the room when a worker reaches this many compactions.
     #[serde(deserialize_with = "deserialize_compaction_limit")]
     pub(crate) max_compactions_per_agent: u32,
+    /// Whether the compaction-limit notice is enabled.
+    pub(crate) max_compactions_per_agent_enabled: bool,
     /// Notify its orchestrator when more than this many workers have sat idle for 60 seconds.
     #[serde(deserialize_with = "deserialize_idle_agents_alert")]
     pub(crate) idle_agents_alert: u32,
+    /// Whether the idle-agents count alert is enabled.
+    pub(crate) idle_agents_alert_enabled: bool,
     /// Notify its orchestrator when one work-room agent sits idle longer than this.
     #[serde(deserialize_with = "deserialize_idle_alert_minutes")]
     pub(crate) idle_alert_minutes: u32,
+    /// Whether the per-agent idle-duration alert is enabled.
+    pub(crate) idle_alert_minutes_enabled: bool,
     #[serde(deserialize_with = "deserialize_disk_free_gb")]
     pub(crate) disk_warning_gb: u32,
+    /// Whether the low-disk warning alert is enabled.
+    pub(crate) disk_warning_gb_enabled: bool,
     #[serde(deserialize_with = "deserialize_disk_free_gb")]
     pub(crate) disk_critical_gb: u32,
+    /// Whether the critical-disk alert is enabled.
+    pub(crate) disk_critical_gb_enabled: bool,
     /// The room sidebar's width in cells; the layout clamps it again on a
     /// narrow terminal.
     #[serde(deserialize_with = "deserialize_sidebar_width")]
@@ -95,10 +105,15 @@ impl Default for BusSettings {
             },
             room_sound: SoundPref::default(),
             max_compactions_per_agent: 5,
+            max_compactions_per_agent_enabled: true,
             idle_agents_alert: 5,
+            idle_agents_alert_enabled: true,
             idle_alert_minutes: 5,
+            idle_alert_minutes_enabled: true,
             disk_warning_gb: 20,
+            disk_warning_gb_enabled: true,
             disk_critical_gb: 5,
+            disk_critical_gb_enabled: true,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
         }
     }
@@ -490,6 +505,53 @@ mod tests {
         let fresh = update(&path, |settings| settings.color_blind_mode = true).unwrap();
         assert_eq!(fresh.room_sound, SoundPref::default());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn alert_enabled_checkboxes_default_true_and_round_trip() {
+        let root = crate::utils::test_temp::unique_temp_path("bus-alert-checkbox-settings");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("settings.json");
+
+        // Missing file and legacy file without the 5 enabled keys both default to true.
+        for content in [
+            None,
+            Some(r#"{"max_compactions_per_agent":7,"disk_warning_gb":30}"#),
+        ] {
+            if let Some(json) = content {
+                std::fs::write(&path, json).unwrap();
+            }
+            let loaded = load(&path).unwrap();
+            assert!(loaded.max_compactions_per_agent_enabled);
+            assert!(loaded.idle_agents_alert_enabled);
+            assert!(loaded.idle_alert_minutes_enabled);
+            assert!(loaded.disk_warning_gb_enabled);
+            assert!(loaded.disk_critical_gb_enabled);
+        }
+
+        let toggled = update(&path, |settings| {
+            settings.max_compactions_per_agent_enabled = false;
+            settings.idle_agents_alert_enabled = false;
+            settings.idle_alert_minutes_enabled = false;
+            settings.disk_warning_gb_enabled = false;
+            settings.disk_critical_gb_enabled = false;
+        })
+        .unwrap();
+        assert!(!toggled.max_compactions_per_agent_enabled);
+        assert!(!toggled.idle_agents_alert_enabled);
+        assert!(!toggled.idle_alert_minutes_enabled);
+        assert!(!toggled.disk_warning_gb_enabled);
+        assert!(!toggled.disk_critical_gb_enabled);
+        assert_eq!(load(&path).unwrap(), toggled);
+
+        let value = serde_json::to_value(&toggled).unwrap();
+        assert_eq!(value["max_compactions_per_agent_enabled"], false);
+        assert_eq!(value["idle_agents_alert_enabled"], false);
+        assert_eq!(value["idle_alert_minutes_enabled"], false);
+        assert_eq!(value["disk_warning_gb_enabled"], false);
+        assert_eq!(value["disk_critical_gb_enabled"], false);
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

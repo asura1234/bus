@@ -176,7 +176,7 @@ fn idle_notice_state() -> (BusState, RoomId, AgentId, AgentId) {
 
 fn post_idle_notice(state: &mut BusState, lead: AgentId) -> RequestId {
     assert!(state
-        .notify_idle_agents(10, 1, NOTICE_AT, &mut Default::default())
+        .notify_idle_agents(Some(10), Some(1), NOTICE_AT, &mut Default::default())
         .unwrap());
     state.queued_requests(lead)[0]
 }
@@ -454,7 +454,7 @@ fn a_roster_notice_keeps_its_queue_entry_while_one_subject_is_live() {
         .unwrap();
     let expected = report(&state);
     assert!(state
-        .notify_idle_agents(1, 10, NOTICE_AT, &mut Default::default())
+        .notify_idle_agents(Some(1), Some(10), NOTICE_AT, &mut Default::default())
         .unwrap());
     let roster = state.queued_requests(lead)[0];
     state.delete_agent(first, NOTICE_AT + 1).unwrap();
@@ -595,7 +595,7 @@ fn retiring_an_idle_notice_member_preserves_its_unknown_write_audit() {
         .unwrap();
     let ordinary = state.queued_requests(lead)[0];
     assert!(state
-        .notify_idle_agents(10, 1, NOTICE_AT, &mut Default::default())
+        .notify_idle_agents(Some(10), Some(1), NOTICE_AT, &mut Default::default())
         .unwrap());
     let notice = state.queued_requests(lead)[1];
     assert!(state.coalesce_queue(ordinary).is_some());

@@ -53,14 +53,22 @@ impl Worker {
             .unwrap_or_default();
         let mut state = self.state.clone();
         let now = self.now_ms();
-        let compactions = state
-            .notify_compaction_limits(saved.max_compactions_per_agent, now)
-            .map_err(|error| error.to_string())?;
+        let compactions = if saved.max_compactions_per_agent_enabled {
+            state
+                .notify_compaction_limits(saved.max_compactions_per_agent, now)
+                .map_err(|error| error.to_string())?
+        } else {
+            false
+        };
         let mut alerted = self.idle_alerted_rooms.clone();
         let idle = state
             .notify_idle_agents(
-                saved.idle_agents_alert,
-                saved.idle_alert_minutes,
+                saved
+                    .idle_agents_alert_enabled
+                    .then_some(saved.idle_agents_alert),
+                saved
+                    .idle_alert_minutes_enabled
+                    .then_some(saved.idle_alert_minutes),
                 now,
                 &mut alerted,
             )
@@ -89,6 +97,23 @@ impl Worker {
         Ok(())
     }
 
+    pub(super) fn set_idle_agents_alert_enabled(
+        &mut self,
+        enabled: bool,
+        events: &mpsc::Sender<BusEvent>,
+    ) -> Result<(), String> {
+        let path = self
+            .settings_path
+            .as_deref()
+            .ok_or("Bus settings location unavailable")?;
+        let saved = settings::update(path, |settings| {
+            settings.idle_agents_alert_enabled = enabled;
+        })?;
+        self.refresh_setting_notices()?;
+        let _ = events.send(BusEvent::SettingsChanged(saved));
+        Ok(())
+    }
+
     pub(super) fn set_idle_alert_minutes(
         &mut self,
         minutes: u32,
@@ -100,6 +125,23 @@ impl Worker {
             .as_deref()
             .ok_or("Bus settings location unavailable")?;
         let saved = settings::update(path, |settings| settings.idle_alert_minutes = minutes)?;
+        self.refresh_setting_notices()?;
+        let _ = events.send(BusEvent::SettingsChanged(saved));
+        Ok(())
+    }
+
+    pub(super) fn set_idle_alert_minutes_enabled(
+        &mut self,
+        enabled: bool,
+        events: &mpsc::Sender<BusEvent>,
+    ) -> Result<(), String> {
+        let path = self
+            .settings_path
+            .as_deref()
+            .ok_or("Bus settings location unavailable")?;
+        let saved = settings::update(path, |settings| {
+            settings.idle_alert_minutes_enabled = enabled;
+        })?;
         self.refresh_setting_notices()?;
         let _ = events.send(BusEvent::SettingsChanged(saved));
         Ok(())
@@ -127,7 +169,28 @@ impl Worker {
             .as_deref()
             .ok_or("Bus settings location unavailable")?;
         let saved = settings::update(path, |settings| settings.max_compactions_per_agent = limit)?;
-        self.apply_compaction_limit(limit)?;
+        if saved.max_compactions_per_agent_enabled {
+            self.apply_compaction_limit(limit)?;
+        }
+        let _ = events.send(BusEvent::SettingsChanged(saved));
+        Ok(())
+    }
+
+    pub(super) fn set_max_compactions_per_agent_enabled(
+        &mut self,
+        enabled: bool,
+        events: &mpsc::Sender<BusEvent>,
+    ) -> Result<(), String> {
+        let path = self
+            .settings_path
+            .as_deref()
+            .ok_or("Bus settings location unavailable")?;
+        let saved = settings::update(path, |settings| {
+            settings.max_compactions_per_agent_enabled = enabled;
+        })?;
+        if saved.max_compactions_per_agent_enabled {
+            self.apply_compaction_limit(saved.max_compactions_per_agent)?;
+        }
         let _ = events.send(BusEvent::SettingsChanged(saved));
         Ok(())
     }
