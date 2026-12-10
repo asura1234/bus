@@ -133,6 +133,78 @@ fn launch_metrics_terminal_rejection_is_durable_and_retains_the_native_cause() {
         );
     }
 }
+
+#[test]
+fn post_roster_launch_failure_emits_agent_launch_failed_and_pre_roster_failure_does_not() {
+    let _providers = provider_binaries();
+    let (mut worker, previous, room, dir, _) = fixture(Provider::Codex, vec![]);
+    let mut state = worker.state.clone();
+    state.delete_agent(previous, 0).unwrap();
+    worker.save(state).unwrap();
+    worker.transport = Box::new(RejectTerminal {
+        state_path: dir.join("state.json"),
+        code: Some("unsupported_shell"),
+    });
+
+    let (tx, rx) = mpsc::channel();
+    worker.active_command_id = 42;
+    let result = worker.add_agent(
+        AddAgent {
+            room,
+            name: "post-roster-event".into(),
+            provider: Provider::Codex,
+            cwd: dir.to_string_lossy().into(),
+            extra_args: String::new(),
+            consent_project_hooks: true,
+        },
+        None,
+        &tx,
+    );
+    assert!(result.is_err());
+    let persisted = worker
+        .state
+        .agents()
+        .find(|agent| agent.name == "post-roster-event")
+        .expect("roster entry persisted before TabCreate")
+        .id;
+    let events: Vec<_> = rx.try_iter().collect();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            BusEvent::AgentLaunchFailed {
+                agent,
+                command_id: 42
+            } if *agent == persisted
+        )),
+        "expected AgentLaunchFailed for persisted agent {persisted:?}: {events:?}"
+    );
+
+    let (tx, rx) = mpsc::channel();
+    worker.active_command_id = 43;
+    let pre_roster = worker.add_agent(
+        AddAgent {
+            room,
+            name: "pre-roster-event".into(),
+            provider: Provider::Codex,
+            cwd: dir.join("does-not-exist").to_string_lossy().into(),
+            extra_args: String::new(),
+            consent_project_hooks: true,
+        },
+        None,
+        &tx,
+    );
+    assert!(pre_roster.is_err());
+    let events: Vec<_> = rx.try_iter().collect();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, BusEvent::AgentLaunchFailed { .. })),
+        "pre-roster failure must not emit AgentLaunchFailed: {events:?}"
+    );
+
+    drop(worker);
+    std::fs::remove_dir_all(dir).unwrap();
+}
 #[test]
 fn launch_metrics_failed_initial_save_prevents_preparation_and_native_input() {
     let _providers = provider_binaries();

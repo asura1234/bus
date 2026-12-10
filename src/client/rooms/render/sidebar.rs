@@ -248,6 +248,30 @@ impl SidebarViewport {
     }
 }
 
+struct AgentHeadingRects {
+    name: Rect,
+    status: Rect,
+    delete: Rect,
+}
+
+fn sidebar_agent_heading_rects(
+    viewport: SidebarViewport,
+    y: usize,
+    status_len: u16,
+) -> AgentHeadingRects {
+    let sw = viewport.sidebar.width.saturating_sub(3);
+    let status_end = viewport.sidebar.width.saturating_sub(4);
+    let name_width = sw.saturating_sub(status_len + 3);
+    let status_start = status_end.saturating_sub(status_len).max(1);
+    let status_width = status_end.saturating_sub(status_start);
+    let delete_width = u16::from(sw > 0);
+    AgentHeadingRects {
+        name: viewport.at(1, y, name_width),
+        status: viewport.at(status_start, y, status_width),
+        delete: viewport.at(viewport.sidebar.width.saturating_sub(3), y, delete_width),
+    }
+}
+
 /// Black on bright red, so a permission-bypass run is never missed.
 const YOLO_BADGE: &str = "YOLO";
 const YOLO_BADGE_RED: Color = Color::Rgb(255, 0, 0);
@@ -604,7 +628,6 @@ impl BusUi {
         viewport: SidebarViewport,
         mut y: usize,
     ) -> usize {
-        let sw = viewport.sidebar.width.saturating_sub(3);
         for (id, creation) in self.provisional_agents() {
             let (status, action) = match &creation.state {
                 CreationState::Launching => ("Launching", None),
@@ -613,19 +636,13 @@ impl BusUi {
                 }
                 CreationState::Failed(_) => ("Unavailable", None),
             };
-            let status_width = status.len() as u16;
-            let name_width = sw.saturating_sub(status_width + 1);
+            let rects = sidebar_agent_heading_rects(viewport, y, status.len() as u16);
+            view.row(rects.name, &creation.name, action.clone(), false, false);
+            view.row(rects.status, status, action, false, true);
             view.row(
-                viewport.at(1, y, name_width),
-                &creation.name,
-                action.clone(),
-                false,
-                false,
-            );
-            view.row(
-                viewport.at(1 + sw.saturating_sub(status_width), y, status_width.min(sw)),
-                status,
-                action,
+                rects.delete,
+                "×",
+                Some(Action::DismissProvisionalAgent(*id)),
                 false,
                 true,
             );
@@ -641,46 +658,41 @@ impl BusUi {
         agent: &RoomAgent,
         y: usize,
     ) {
-        let sw = viewport.sidebar.width.saturating_sub(3);
         let right = agent_status(&self.snapshot.state, agent);
-        let name_width = sw.saturating_sub(right.len() as u16 + 3);
-        let rect = viewport.at(1, y, name_width);
+        let rects = sidebar_agent_heading_rects(viewport, y, right.len() as u16);
         if let Some(rename) = self
             .rename
             .as_ref()
             .filter(|r| r.target == RenameTarget::Agent(agent.id))
         {
-            view.editor(rect, &rename.editor, Some(Action::Agent(agent.id)), true);
+            view.editor(
+                rects.name,
+                &rename.editor,
+                Some(Action::Agent(agent.id)),
+                true,
+            );
         } else {
             view.row(
-                rect,
+                rects.name,
                 &agent.name,
                 Some(Action::Agent(agent.id)),
                 self.terminal == Some(agent.id),
                 false,
             );
-            view.color_last_row(rect, identity_color(agent, &self.settings));
+            view.color_last_row(rects.name, identity_color(agent, &self.settings));
         }
-        let status_rect = viewport.at(
-            viewport
-                .sidebar
-                .width
-                .saturating_sub(right.len() as u16 + 4),
-            y,
-            right.len() as u16,
-        );
         view.row(
-            status_rect,
+            rects.status,
             right,
             Some(Action::Agent(agent.id)),
             false,
             true,
         );
         if let Some(colors) = animated_status_colors(right, self.status_animation_phase) {
-            view.color_last_row_characters(status_rect, colors);
+            view.color_last_row_characters(rects.status, colors);
         }
         view.row(
-            viewport.at(viewport.sidebar.width.saturating_sub(3), y, 1),
+            rects.delete,
             "×",
             Some(Action::Delete(DeleteTarget::Agent(agent.id))),
             false,

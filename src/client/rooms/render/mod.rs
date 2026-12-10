@@ -44,6 +44,7 @@ pub(super) enum Action {
     NewRoom,
     NewAgent,
     ReviewAgentSetup(u64),
+    DismissProvisionalAgent(u64),
     ScrollFiles(bool),
     Composer,
     Reply(

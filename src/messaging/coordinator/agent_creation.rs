@@ -129,7 +129,7 @@ impl Worker {
             hooks.launch_id,
             prepared.adopted_session.clone(),
         )?;
-        self.start_created_agent(
+        let started = self.start_created_agent(
             &input,
             id,
             identity,
@@ -138,7 +138,14 @@ impl Worker {
             kimi_home,
             prepared,
             events,
-        )
+        );
+        if started.is_err() {
+            let _ = events.send(BusEvent::AgentLaunchFailed {
+                agent: id,
+                command_id: self.active_command_id,
+            });
+        }
+        started
     }
 
     fn start_created_agent(

@@ -55,6 +55,10 @@ impl BusUi {
                     .agent_creations
                     .values()
                     .any(|creation| creation.roster_agent == Some(agent.id))
+                || self
+                    .dismissed_agent_creations
+                    .values()
+                    .any(|dismissed| *dismissed == Some(agent.id))
             {
                 return None;
             }
@@ -115,6 +119,7 @@ impl BusUi {
             return;
         };
         creation.state = CreationState::NeedsConsent(Box::new(Form::Consent {
+            command_id,
             input,
             orchestrator,
             notice,
@@ -146,6 +151,73 @@ impl BusUi {
         }
     }
 
+    pub(super) fn dismiss_provisional_agent(&mut self, command_id: u64) {
+        let removed = self.agent_creations.remove(&command_id);
+        self.creation_origins
+            .retain(|origin| origin.id != command_id);
+        if matches!(
+            self.form,
+            Some(Form::Consent {
+                command_id: open_id,
+                ..
+            }) if open_id == command_id
+        ) {
+            if let Some(room) = self.room {
+                self.open_room(room);
+            } else {
+                self.clear_form();
+            }
+        }
+        let Some(creation) = removed else {
+            return;
+        };
+        if !matches!(creation.state, CreationState::Launching) {
+            return;
+        }
+        // Drop unsent add commands before dispatch so they never reach the server.
+        if let Some(index) = self
+            .pending
+            .iter()
+            .position(|pending| pending.id == command_id)
+        {
+            if !self.pending[index].enqueued {
+                self.pending.remove(index);
+                return;
+            }
+        }
+        if let Some(agent) = creation.roster_agent {
+            self.dismissed_agent_creations
+                .insert(command_id, Some(agent));
+            self.queue(BusCommand::DeleteAgent(agent), Effect::None);
+        } else {
+            self.dismissed_agent_creations.insert(command_id, None);
+        }
+    }
+
+    pub(super) fn handle_dismissed_agent_creation(
+        &mut self,
+        command_id: u64,
+        agent: AgentId,
+    ) -> bool {
+        let Some(deleted) = self.dismissed_agent_creations.get_mut(&command_id) else {
+            return false;
+        };
+        if deleted.is_none() {
+            *deleted = Some(agent);
+            self.queue(BusCommand::DeleteAgent(agent), Effect::None);
+        }
+        true
+    }
+
+    pub(super) fn receive_agent_launch_failed(&mut self, command_id: u64, agent: AgentId) {
+        if self.handle_dismissed_agent_creation(command_id, agent) {
+            return;
+        }
+        if let Some(creation) = self.agent_creations.get_mut(&command_id) {
+            creation.roster_agent = Some(agent);
+        }
+    }
+
     pub(super) fn settle_agent_creation(&mut self, command_id: u64, result: &Result<(), String>) {
         let Some(creation) = self.agent_creations.get_mut(&command_id) else {
             return;
@@ -159,11 +231,13 @@ impl BusUi {
                 // A native refusal can arrive after Bus saved the roster entry.
                 // Bind its notice to that exact agent so rename or deletion
                 // cannot turn it back into a provisional row.
-                creation.roster_agent = self.snapshot.state.agents().find_map(|agent| {
-                    (agent.room_id == creation.room
-                        && agent.name == creation.name
-                        && agent.actionable_error.as_deref() == Some(error.as_str()))
-                    .then_some(agent.id)
+                creation.roster_agent = creation.roster_agent.or_else(|| {
+                    self.snapshot.state.agents().find_map(|agent| {
+                        (agent.room_id == creation.room
+                            && agent.name == creation.name
+                            && agent.actionable_error.as_deref() == Some(error.as_str()))
+                        .then_some(agent.id)
+                    })
                 });
                 creation.state = CreationState::Failed(error.clone());
             }

@@ -37,6 +37,7 @@ pub(super) enum Form {
     },
     Files(Editor),
     Consent {
+        command_id: u64,
         input: AddAgent,
         orchestrator: Option<OrchestratorSpec>,
         notice: SetupNotice,

@@ -1250,3 +1250,220 @@ fn opening_a_room_keeps_its_name_and_count_together() {
         }
     }
 }
+
+#[test]
+fn provisional_agent_rows_align_status_and_delete_button_with_roster_agents() {
+    let (mut ui, room, agent) = fixture();
+    let mut snapshot = (*ui.snapshot).clone();
+    let master = snapshot.state.ensure_master_room();
+    snapshot.state.confirm_hook_setup(agent).unwrap();
+    snapshot
+        .state
+        .observe_status(agent, RuntimeStatus::Unavailable, 1)
+        .unwrap();
+    ui.receive_snapshot(Arc::new(snapshot));
+
+    for target_room in [room, master] {
+        ui.open_room(target_room);
+        ui.agent_creations.clear();
+        let make_input = |name: &str| crate::messaging::coordinator::agents::AddAgent {
+            room: target_room,
+            name: name.into(),
+            provider: Provider::Codex,
+            cwd: "/missing".into(),
+            extra_args: String::new(),
+            consent_project_hooks: false,
+        };
+        let launching = make_input("prov-launch");
+        ui.submit_agent_creation(
+            BusCommand::AddAgent(launching.clone()),
+            target_room,
+            launching.name,
+        );
+        let consent = make_input("prov-consent");
+        ui.submit_agent_creation(
+            BusCommand::AddAgent(consent.clone()),
+            target_room,
+            consent.name.clone(),
+        );
+        let consent_id = ui.creation_origins.back().unwrap().id;
+        ui.form_generation = ui.form_generation.wrapping_add(1);
+        ui.receive_event(BusEvent::SetupRequired {
+            command_id: consent_id,
+            input: consent,
+            orchestrator: None,
+            notice: crate::agents::providers::launch::SetupNotice {
+                path: "/project/.codex/hooks.json".into(),
+                message: "review hooks".into(),
+            },
+        });
+        let failed = make_input("prov-failed");
+        ui.submit_agent_creation(
+            BusCommand::AddAgent(failed.clone()),
+            target_room,
+            failed.name,
+        );
+        let failed_id = ui.creation_origins.back().unwrap().id;
+        ui.settle_agent_creation(failed_id, &Err("Agent PWD does not exist".into()));
+
+        ui.compute_view(120, 40);
+        let mut buffer = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 120, 40));
+        ui.render(&mut buffer);
+        let delete_col = ui.view.sidebar.width - 3;
+        let rows: Vec<String> = (0..ui.view.sidebar_body.bottom())
+            .map(|y| {
+                (0..ui.view.sidebar.width - 1)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+
+        for (name, status) in [
+            ("prov-launch", "Launching"),
+            ("prov-conse", "Review hooks"),
+            ("prov-failed", "Unavailable"),
+        ] {
+            let (y, line) = rows
+                .iter()
+                .enumerate()
+                .find(|(_, row)| row.contains(name))
+                .unwrap_or_else(|| panic!("missing {name} in room {target_room:?}: {rows:#?}"));
+            let y = y as u16;
+            assert_eq!(
+                buffer[(delete_col, y)].symbol(),
+                "×",
+                "{name} must draw × at col {delete_col}: {line:?}"
+            );
+            assert_eq!(
+                buffer[(delete_col - 1, y)].symbol(),
+                " ",
+                "{name} must keep a space before ×: {line:?}"
+            );
+            let status_start = delete_col - 1 - status.len() as u16;
+            let drawn_status: String = (status_start..delete_col - 1)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect();
+            assert_eq!(
+                drawn_status, status,
+                "{name} status must align immediately left of ` ×`: {line:?}"
+            );
+            assert!(
+                ui.view.hit_at(delete_col, y).is_some(),
+                "{name} × at ({delete_col}, {y}) must be clickable"
+            );
+        }
+        if target_room == room {
+            let (roster_y, _) = rows
+                .iter()
+                .enumerate()
+                .find(|(_, row)| row.contains("author"))
+                .expect("roster agent row");
+            assert_eq!(buffer[(delete_col, roster_y as u16)].symbol(), "×");
+        }
+    }
+}
+
+#[test]
+fn provisional_and_roster_agent_rows_never_overlap_delete_button_at_narrow_sidebar_widths() {
+    let (mut ui, room, agent) = fixture();
+    let mut snapshot = (*ui.snapshot).clone();
+    snapshot.state.confirm_hook_setup(agent).unwrap();
+    snapshot
+        .state
+        .observe_status(agent, RuntimeStatus::Unavailable, 1)
+        .unwrap();
+    ui.receive_snapshot(Arc::new(snapshot));
+
+    let consent = crate::messaging::coordinator::agents::AddAgent {
+        room,
+        name: "very-long-provisional-agent-name".into(),
+        provider: Provider::Codex,
+        cwd: "/project".into(),
+        extra_args: String::new(),
+        consent_project_hooks: false,
+    };
+    ui.submit_agent_creation(
+        BusCommand::AddAgent(consent.clone()),
+        room,
+        consent.name.clone(),
+    );
+    let consent_id = ui.creation_origins.back().unwrap().id;
+    ui.form_generation = ui.form_generation.wrapping_add(1);
+    ui.receive_event(BusEvent::SetupRequired {
+        command_id: consent_id,
+        input: consent,
+        orchestrator: None,
+        notice: crate::agents::providers::launch::SetupNotice {
+            path: "/project/.codex/hooks.json".into(),
+            message: "review hooks".into(),
+        },
+    });
+
+    for cols in [45u16, 36, 12, 9] {
+        ui.compute_view(cols, 40);
+        let mut buffer = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, cols, 40));
+        ui.render(&mut buffer);
+        let sw = ui.view.sidebar.width.saturating_sub(3);
+        let delete_col = ui.view.sidebar.width.saturating_sub(3);
+        let mut provisional_delete_hits = 0;
+        let mut roster_delete_hits = 0;
+        for hit in &ui.view.hits {
+            if hit.rect.x == delete_col && hit.rect.width == 1 {
+                if matches!(hit.action, render::Action::Delete(deletion::DeleteTarget::Agent(id)) if id == agent)
+                {
+                    roster_delete_hits += 1;
+                    assert_eq!(buffer[(0, hit.rect.y)].symbol(), " ");
+                    assert_eq!(buffer[(delete_col, hit.rect.y)].symbol(), "×");
+                }
+                if buffer[(delete_col, hit.rect.y)].symbol() == "×"
+                    && !matches!(hit.action, render::Action::Delete(_))
+                {
+                    provisional_delete_hits += 1;
+                    assert_eq!(buffer[(0, hit.rect.y)].symbol(), " ");
+                }
+            }
+        }
+        if sw > 0 {
+            assert_eq!(roster_delete_hits, 1, "cols={cols} sw={sw}");
+            assert_eq!(provisional_delete_hits, 1, "cols={cols} sw={sw}");
+        } else {
+            assert_eq!(roster_delete_hits, 0, "cols={cols} sw={sw}");
+            assert_eq!(provisional_delete_hits, 0, "cols={cols} sw={sw}");
+        }
+    }
+}
+
+#[cfg(feature = "dev-tools")]
+#[test]
+fn dev_tools_publishes_delete_agent_hit_name_for_provisional_rows() {
+    let (mut ui, room, _) = fixture();
+    let input = crate::messaging::coordinator::agents::AddAgent {
+        room,
+        name: "prov-hit-test".into(),
+        provider: Provider::Codex,
+        cwd: "/missing".into(),
+        extra_args: String::new(),
+        consent_project_hooks: false,
+    };
+    ui.submit_agent_creation(
+        BusCommand::AddAgent(input.clone()),
+        room,
+        input.name.clone(),
+    );
+    let command_id = ui.creation_origins.back().unwrap().id;
+    ui.settle_agent_creation(command_id, &Err("Agent PWD does not exist".into()));
+
+    ui.compute_view(120, 40);
+    let delete_hit = ui
+        .view
+        .hits
+        .iter()
+        .find(|hit| hit.action == render::Action::DismissProvisionalAgent(command_id))
+        .expect("provisional delete hit");
+    assert_eq!(delete_hit.rect.x, ui.view.sidebar.width - 3);
+    assert_eq!(delete_hit.rect.width, 1);
+    assert_eq!(
+        ui.hit_name(&delete_hit.action),
+        "delete-agent:prov-hit-test"
+    );
+}

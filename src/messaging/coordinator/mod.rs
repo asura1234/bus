@@ -189,6 +189,12 @@ pub(crate) enum BusEvent {
         agent: AgentId,
         command_id: u64,
     },
+    /// Emitted when an add command failed after saving its roster entry, so the
+    /// client can bind or clean up that exact agent by command ID.
+    AgentLaunchFailed {
+        agent: AgentId,
+        command_id: u64,
+    },
     RoomCreated {
         room: RoomId,
         command_id: u64,

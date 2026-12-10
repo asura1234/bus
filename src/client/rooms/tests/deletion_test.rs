@@ -419,3 +419,610 @@ fn recipient_menu_enter_does_not_select_all_after_the_highlighted_agent_disappea
         "only the explicitly highlighted All row may select every surviving agent"
     );
 }
+
+#[test]
+fn clicking_delete_on_failed_provisional_agent_dismisses_row_and_error_banner_immediately() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+
+    let (mut ui, room, _) = fixture();
+    let mut snapshot = (*ui.snapshot).clone();
+    let master = snapshot.state.ensure_master_room();
+    ui.receive_snapshot(Arc::new(snapshot));
+
+    for target_room in [room, master] {
+        ui.open_room(target_room);
+        let input = crate::messaging::coordinator::agents::AddAgent {
+            room: target_room,
+            name: "desktopAgentEdit Master".into(),
+            provider: Provider::Codex,
+            cwd: "~/work/libtv-d".into(),
+            extra_args: String::new(),
+            consent_project_hooks: false,
+        };
+        ui.submit_agent_creation(
+            BusCommand::AddAgent(input.clone()),
+            target_room,
+            input.name.clone(),
+        );
+        let command_id = ui.creation_origins.back().unwrap().id;
+        ui.pending.clear();
+        let error = "Agent PWD \"~/work/libtv-d\" cannot be read: No such file or directory";
+        ui.settle_agent_creation(command_id, &Err(error.into()));
+
+        let screen = room_screen(&mut ui, 120, 40);
+        assert!(screen.contains("desktopAgentEdit Master"), "{screen}");
+        assert!(
+            screen.contains("Could not add desktopAgentEdit Master"),
+            "{screen}"
+        );
+
+        let mut buffer = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 120, 40));
+        ui.render(&mut buffer);
+        let delete_col = ui.view.sidebar.width - 3;
+        let row = (0..ui.view.sidebar_body.bottom())
+            .find(|&y| {
+                let line: String = (0..ui.view.sidebar.width - 1)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect();
+                line.contains("desktopAgen")
+            })
+            .expect("failed provisional agent row");
+        assert_eq!(buffer[(delete_col, row)].symbol(), "×");
+
+        mouse(
+            &mut ui,
+            MouseEventKind::Down(MouseButton::Left),
+            delete_col,
+            row,
+        );
+
+        assert!(
+            ui.deletion.is_none(),
+            "provisional dismissal must not open a confirmation modal"
+        );
+        assert!(
+            ui.pending.is_empty(),
+            "must not queue DeleteAgent for client-only row"
+        );
+        assert_eq!(ui.provisional_agents().count(), 0);
+        let after = room_screen(&mut ui, 120, 40);
+        assert!(!after.contains("desktopAgen"), "{after}");
+        assert!(
+            !after.contains("Could not add desktopAgentEdit Master"),
+            "{after}"
+        );
+    }
+}
+
+#[test]
+fn clicking_delete_on_needs_consent_provisional_agent_dismisses_without_opening_consent_form() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+
+    let (mut ui, room, _) = fixture();
+    let input = crate::messaging::coordinator::agents::AddAgent {
+        room,
+        name: "hook-worker".into(),
+        provider: Provider::Codex,
+        cwd: "/project".into(),
+        extra_args: String::new(),
+        consent_project_hooks: false,
+    };
+    ui.submit_agent_creation(
+        BusCommand::AddAgent(input.clone()),
+        room,
+        input.name.clone(),
+    );
+    let command_id = ui.creation_origins.back().unwrap().id;
+    ui.pending.clear();
+    ui.form_generation = ui.form_generation.wrapping_add(1);
+    ui.receive_event(BusEvent::SetupRequired {
+        command_id,
+        input,
+        orchestrator: None,
+        notice: crate::agents::providers::launch::SetupNotice {
+            path: "/project/.codex/hooks.json".into(),
+            message: "review hooks".into(),
+        },
+    });
+    assert!(ui.form.is_none());
+
+    ui.compute_view(120, 40);
+    let mut buffer = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 120, 40));
+    ui.render(&mut buffer);
+    let delete_col = ui.view.sidebar.width - 3;
+    let row = (0..ui.view.sidebar_body.bottom())
+        .find(|&y| {
+            let line: String = (0..ui.view.sidebar.width - 1)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect();
+            line.contains("hook-worke")
+        })
+        .expect("needs-consent provisional agent row");
+    assert_eq!(buffer[(delete_col, row)].symbol(), "×");
+
+    mouse(
+        &mut ui,
+        MouseEventKind::Down(MouseButton::Left),
+        delete_col,
+        row,
+    );
+
+    assert!(ui.deletion.is_none());
+    assert!(
+        ui.form.is_none(),
+        "dismissing must not open the stale consent form"
+    );
+    assert_eq!(ui.provisional_agents().count(), 0);
+    assert!(ui.pending.is_empty());
+}
+
+#[test]
+fn clicking_delete_on_unsent_launching_provisional_agent_drops_pending_command() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+
+    let (mut ui, room, _) = fixture();
+    let input = crate::messaging::coordinator::agents::AddAgent {
+        room,
+        name: "pending-worker".into(),
+        provider: Provider::Codex,
+        cwd: "/project".into(),
+        extra_args: String::new(),
+        consent_project_hooks: false,
+    };
+    ui.submit_agent_creation(
+        BusCommand::AddAgent(input.clone()),
+        room,
+        input.name.clone(),
+    );
+    let command_id = ui.creation_origins.back().unwrap().id;
+    assert!(ui
+        .pending
+        .iter()
+        .any(|pending| pending.id == command_id && !pending.enqueued));
+
+    ui.compute_view(120, 40);
+    let mut buffer = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 120, 40));
+    ui.render(&mut buffer);
+    let delete_col = ui.view.sidebar.width - 3;
+    let row = (0..ui.view.sidebar_body.bottom())
+        .find(|&y| {
+            let line: String = (0..ui.view.sidebar.width - 1)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect();
+            line.contains("pending-worke")
+        })
+        .expect("launching provisional agent row");
+    assert_eq!(buffer[(delete_col, row)].symbol(), "×");
+
+    mouse(
+        &mut ui,
+        MouseEventKind::Down(MouseButton::Left),
+        delete_col,
+        row,
+    );
+
+    assert!(ui.deletion.is_none());
+    assert_eq!(ui.provisional_agents().count(), 0);
+    assert!(
+        !ui.pending.iter().any(|pending| pending.id == command_id),
+        "unsent add command must be dropped before dispatch"
+    );
+    assert!(
+        !ui.creation_origins
+            .iter()
+            .any(|origin| origin.id == command_id),
+        "creation origin must be retired"
+    );
+}
+
+#[test]
+fn dismissing_enqueued_launching_agent_auto_deletes_on_late_agent_added_and_preserves_readded_same_name(
+) {
+    use crossterm::event::{MouseButton, MouseEventKind};
+
+    let (mut ui, room, _) = fixture();
+    let input = crate::messaging::coordinator::agents::AddAgent {
+        room,
+        name: "reused-name".into(),
+        provider: Provider::Codex,
+        cwd: "/project".into(),
+        extra_args: String::new(),
+        consent_project_hooks: false,
+    };
+    ui.submit_agent_creation(
+        BusCommand::AddAgent(input.clone()),
+        room,
+        input.name.clone(),
+    );
+    let first_cmd = ui.creation_origins.back().unwrap().id;
+    ui.pending
+        .iter_mut()
+        .find(|pending| pending.id == first_cmd)
+        .unwrap()
+        .enqueued = true;
+
+    ui.compute_view(120, 40);
+    let mut buffer = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 120, 40));
+    ui.render(&mut buffer);
+    let delete_col = ui.view.sidebar.width - 3;
+    let row = (0..ui.view.sidebar_body.bottom())
+        .find(|&y| {
+            let line: String = (0..ui.view.sidebar.width - 1)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect();
+            line.contains("reused-name")
+        })
+        .expect("launching provisional row");
+    mouse(
+        &mut ui,
+        MouseEventKind::Down(MouseButton::Left),
+        delete_col,
+        row,
+    );
+    assert_eq!(ui.provisional_agents().count(), 0);
+
+    assert!(ui.validate_agent_form_name("reused-name").is_ok());
+    ui.submit_agent_creation(
+        BusCommand::AddAgent(input.clone()),
+        room,
+        input.name.clone(),
+    );
+    let second_cmd = ui.creation_origins.back().unwrap().id;
+    assert_ne!(first_cmd, second_cmd);
+
+    let mut snapshot = (*ui.snapshot).clone();
+    let old_agent = snapshot
+        .state
+        .create_agent(
+            room,
+            "reused-name",
+            Provider::Codex,
+            "/project".into(),
+            None,
+        )
+        .unwrap();
+    ui.receive_snapshot(Arc::new(snapshot));
+
+    ui.receive_event(BusEvent::AgentAdded {
+        agent: old_agent,
+        command_id: first_cmd,
+    });
+    assert!(
+        ui.terminal.is_none(),
+        "dismissed launch must not open terminal"
+    );
+    assert_eq!(
+        ui.pending
+            .iter()
+            .filter(
+                |pending| matches!(pending.command, BusCommand::DeleteAgent(id) if id == old_agent)
+            )
+            .count(),
+        1,
+        "must queue DeleteAgent for the dismissed command's exact AgentId"
+    );
+
+    let mut snapshot = (*ui.snapshot).clone();
+    snapshot.state.delete_agent(old_agent, 0).unwrap();
+    let new_agent = snapshot
+        .state
+        .create_agent(
+            room,
+            "reused-name",
+            Provider::Codex,
+            "/project".into(),
+            None,
+        )
+        .unwrap();
+    ui.receive_snapshot(Arc::new(snapshot));
+    ui.receive_event(BusEvent::AgentAdded {
+        agent: new_agent,
+        command_id: second_cmd,
+    });
+    assert!(
+        !ui.pending.iter().any(
+            |pending| matches!(pending.command, BusCommand::DeleteAgent(id) if id == new_agent)
+        ),
+        "replacement agent with the same name must never be deleted"
+    );
+}
+
+#[test]
+fn dismissing_enqueued_launching_agent_suppresses_late_setup_required_and_pre_roster_failure() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+
+    let (mut ui, room, _) = fixture();
+    let first = crate::messaging::coordinator::agents::AddAgent {
+        room,
+        name: "late-consent".into(),
+        provider: Provider::Codex,
+        cwd: "/project".into(),
+        extra_args: String::new(),
+        consent_project_hooks: false,
+    };
+    let second = crate::messaging::coordinator::agents::AddAgent {
+        room,
+        name: "late-fail".into(),
+        provider: Provider::Codex,
+        cwd: "/missing".into(),
+        extra_args: String::new(),
+        consent_project_hooks: false,
+    };
+    ui.submit_agent_creation(
+        BusCommand::AddAgent(first.clone()),
+        room,
+        first.name.clone(),
+    );
+    let first_cmd = ui.creation_origins.back().unwrap().id;
+    ui.submit_agent_creation(
+        BusCommand::AddAgent(second.clone()),
+        room,
+        second.name.clone(),
+    );
+    let second_cmd = ui.creation_origins.back().unwrap().id;
+    for pending in &mut ui.pending {
+        if pending.id == first_cmd || pending.id == second_cmd {
+            pending.enqueued = true;
+        }
+    }
+
+    for name in ["late-consent", "late-fail"] {
+        ui.compute_view(120, 40);
+        let mut buffer = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 120, 40));
+        ui.render(&mut buffer);
+        let delete_col = ui.view.sidebar.width - 3;
+        let row = (0..ui.view.sidebar_body.bottom())
+            .find(|&y| {
+                let line: String = (0..ui.view.sidebar.width - 1)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect();
+                line.contains(name)
+            })
+            .unwrap_or_else(|| panic!("missing {name}"));
+        mouse(
+            &mut ui,
+            MouseEventKind::Down(MouseButton::Left),
+            delete_col,
+            row,
+        );
+    }
+    assert_eq!(ui.provisional_agents().count(), 0);
+
+    ui.receive_event(BusEvent::SetupRequired {
+        command_id: first_cmd,
+        input: first,
+        orchestrator: None,
+        notice: crate::agents::providers::launch::SetupNotice {
+            path: "/project/.codex/hooks.json".into(),
+            message: "review hooks".into(),
+        },
+    });
+    assert!(
+        ui.form.is_none(),
+        "late SetupRequired must not open consent form"
+    );
+    assert_eq!(ui.provisional_agents().count(), 0);
+
+    ui.receive_event(BusEvent::CommandFinished {
+        command_id: second_cmd,
+        result: Err("Agent PWD does not exist".into()),
+    });
+    let mut snapshot = (*ui.snapshot).clone();
+    snapshot.last_command_id = second_cmd;
+    ui.receive_snapshot(Arc::new(snapshot));
+    ui.settle();
+
+    let screen = room_screen(&mut ui, 120, 40);
+    assert_eq!(ui.provisional_agents().count(), 0);
+    assert!(!screen.contains("late-fail"), "{screen}");
+    assert!(!screen.contains("Could not add late-fail"), "{screen}");
+    assert!(!ui
+        .pending
+        .iter()
+        .any(|pending| matches!(pending.command, BusCommand::DeleteAgent(_))));
+}
+
+#[test]
+fn dismissing_enqueued_launching_agent_auto_deletes_on_late_post_roster_launch_failure() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+
+    let (mut ui, room, _) = fixture();
+    let input = crate::messaging::coordinator::agents::AddAgent {
+        room,
+        name: "post-roster-fail".into(),
+        provider: Provider::Codex,
+        cwd: "/project".into(),
+        extra_args: String::new(),
+        consent_project_hooks: false,
+    };
+    ui.submit_agent_creation(
+        BusCommand::AddAgent(input.clone()),
+        room,
+        input.name.clone(),
+    );
+    let first_cmd = ui.creation_origins.back().unwrap().id;
+    ui.pending
+        .iter_mut()
+        .find(|pending| pending.id == first_cmd)
+        .unwrap()
+        .enqueued = true;
+
+    ui.compute_view(120, 40);
+    let mut buffer = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 120, 40));
+    ui.render(&mut buffer);
+    let delete_col = ui.view.sidebar.width - 3;
+    let row = (0..ui.view.sidebar_body.bottom())
+        .find(|&y| {
+            let line: String = (0..ui.view.sidebar.width - 1)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect();
+            line.contains("post-roster")
+        })
+        .expect("launching provisional row");
+    mouse(
+        &mut ui,
+        MouseEventKind::Down(MouseButton::Left),
+        delete_col,
+        row,
+    );
+
+    ui.submit_agent_creation(
+        BusCommand::AddAgent(input.clone()),
+        room,
+        input.name.clone(),
+    );
+    let second_cmd = ui.creation_origins.back().unwrap().id;
+
+    let mut snapshot = (*ui.snapshot).clone();
+    let failed_agent = snapshot
+        .state
+        .create_agent(
+            room,
+            "post-roster-fail",
+            Provider::Codex,
+            "/project".into(),
+            None,
+        )
+        .unwrap();
+    let attempt = snapshot.state.begin_launch_attempt(
+        "post-roster-fail",
+        Provider::Codex,
+        room,
+        LaunchKind::Create,
+        1,
+    );
+    snapshot
+        .state
+        .attach_launch_attempt(attempt, failed_agent)
+        .unwrap();
+    assert!(snapshot.state.settle_launch_attempt(
+        attempt,
+        &AgentRuntimeIdentity::default(),
+        LaunchOutcome::Failed,
+        Some("terminal_rejected"),
+        2,
+    ));
+    snapshot
+        .state
+        .set_agent_error(failed_agent, Some("terminal rejected".into()))
+        .unwrap();
+    snapshot.last_command_id = first_cmd;
+
+    ui.receive_event(BusEvent::AgentLaunchFailed {
+        agent: failed_agent,
+        command_id: first_cmd,
+    });
+    ui.receive_event(BusEvent::CommandFinished {
+        command_id: first_cmd,
+        result: Err("terminal rejected".into()),
+    });
+    ui.receive_snapshot(Arc::new(snapshot));
+    ui.settle();
+
+    assert_eq!(
+        ui.pending
+            .iter()
+            .filter(|pending| matches!(pending.command, BusCommand::DeleteAgent(id) if id == failed_agent))
+            .count(),
+        1,
+        "post-roster failure of a dismissed launch must queue DeleteAgent for that exact AgentId"
+    );
+    let screen = room_screen(&mut ui, 120, 40);
+    assert!(
+        !screen.contains("Could not add post-roster-fail"),
+        "dismissed launch must not surface a stale creation error banner: {screen}"
+    );
+
+    let mut snapshot = (*ui.snapshot).clone();
+    snapshot.state.delete_agent(failed_agent, 0).unwrap();
+    let new_agent = snapshot
+        .state
+        .create_agent(
+            room,
+            "post-roster-fail",
+            Provider::Codex,
+            "/project".into(),
+            None,
+        )
+        .unwrap();
+    ui.receive_snapshot(Arc::new(snapshot));
+    ui.receive_event(BusEvent::AgentAdded {
+        agent: new_agent,
+        command_id: second_cmd,
+    });
+    assert!(!ui
+        .pending
+        .iter()
+        .any(|pending| matches!(pending.command, BusCommand::DeleteAgent(id) if id == new_agent)));
+}
+
+#[test]
+fn dismissing_provisional_agent_clears_matching_open_consent_form_and_preserves_unrelated_form() {
+    let (mut ui, room, _) = fixture();
+    let input = crate::messaging::coordinator::agents::AddAgent {
+        room,
+        name: "consent-owner".into(),
+        provider: Provider::Codex,
+        cwd: "/project".into(),
+        extra_args: String::new(),
+        consent_project_hooks: false,
+    };
+    ui.submit_agent_creation(
+        BusCommand::AddAgent(input.clone()),
+        room,
+        input.name.clone(),
+    );
+    let first_cmd = ui.creation_origins.back().unwrap().id;
+    ui.receive_event(BusEvent::SetupRequired {
+        command_id: first_cmd,
+        input: input.clone(),
+        orchestrator: None,
+        notice: crate::agents::providers::launch::SetupNotice {
+            path: "/project/.codex/hooks.json".into(),
+            message: "review hooks".into(),
+        },
+    });
+    assert!(matches!(
+        ui.form,
+        Some(forms::Form::Consent { command_id, .. }) if command_id == first_cmd
+    ));
+
+    let other = crate::messaging::coordinator::agents::AddAgent {
+        name: "other-provisional".into(),
+        ..input
+    };
+    ui.submit_agent_creation(
+        BusCommand::AddAgent(other.clone()),
+        room,
+        other.name.clone(),
+    );
+    let other_cmd = ui.creation_origins.back().unwrap().id;
+    ui.open_form(forms::Form::Consent {
+        command_id: first_cmd,
+        input: crate::messaging::coordinator::agents::AddAgent {
+            room,
+            name: "consent-owner".into(),
+            provider: Provider::Codex,
+            cwd: "/project".into(),
+            extra_args: String::new(),
+            consent_project_hooks: false,
+        },
+        orchestrator: None,
+        notice: crate::agents::providers::launch::SetupNotice {
+            path: "/project/.codex/hooks.json".into(),
+            message: "review hooks".into(),
+        },
+    });
+
+    ui.dismiss_provisional_agent(other_cmd);
+    assert!(
+        matches!(ui.form, Some(forms::Form::Consent { command_id, .. }) if command_id == first_cmd),
+        "dismissing an unrelated provisional agent must preserve the open consent form"
+    );
+
+    ui.dismiss_provisional_agent(first_cmd);
+    assert!(
+        ui.form.is_none(),
+        "dismissing the creation owning the open consent form must clear it"
+    );
+}
