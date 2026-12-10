@@ -228,7 +228,9 @@ fn developer_alerts_and_feishu_are_independent_of_archived_history_size() {
     let mut route_state = large.clone();
     let waited = BTreeSet::new();
     let route_us = measure_us(|| {
-        let _ = route_state.route_worker_replies(4_000_000, &waited).unwrap();
+        let _ = route_state
+            .route_worker_replies(4_000_000, &waited)
+            .unwrap();
     });
 
     eprintln!(

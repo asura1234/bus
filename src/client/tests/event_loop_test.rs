@@ -278,4 +278,3 @@ fn select_prioritizes_stdin_over_overdue_timer_and_coalesces_typing_burst() {
         assert!(matches!(next, ClientLoopEvent::Timer));
     });
 }
-

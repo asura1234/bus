@@ -24,10 +24,7 @@ impl BusUi {
             .filter(|request| super::super::history::visible_request(request))
         {
             if prompts_seen.insert(request.prompt.id) {
-                stamped.push((
-                    request.prompt.submitted_at_ms,
-                    request.prompt.text.as_str(),
-                ));
+                stamped.push((request.prompt.submitted_at_ms, request.prompt.text.as_str()));
                 if prompts_seen.len() >= MAX_RECALL_PROMPTS {
                     break;
                 }

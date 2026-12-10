@@ -123,7 +123,10 @@ pub(super) fn recent_exchanges<'a>(
 ) -> (Exchanges<'a>, bool) {
     let _timer = super::phases::GROUPING.start();
     let mut requests = state.recent_room_requests(room.id, u64::MAX).peekable();
-    let mut notices = state.all_notices_including_archive(room.id).rev().peekable();
+    let mut notices = state
+        .all_notices_including_archive(room.id)
+        .rev()
+        .peekable();
     let mut exchanges = BTreeMap::new();
     for _ in 0..limit {
         let take_request = match (requests.peek(), notices.peek()) {

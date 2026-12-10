@@ -46,11 +46,23 @@ fn receive_snapshot_and_ringing_are_independent_of_archived_history_size() {
 
     let mut small_msg = small_base.clone();
     small_msg
-        .post_to_developer(master_s, agent_s, "update for you".into(), vec![], 5_000_000)
+        .post_to_developer(
+            master_s,
+            agent_s,
+            "update for you".into(),
+            vec![],
+            5_000_000,
+        )
         .unwrap();
     let mut large_msg = large_base.clone();
     large_msg
-        .post_to_developer(master_l, agent_l, "update for you".into(), vec![], 5_000_000)
+        .post_to_developer(
+            master_l,
+            agent_l,
+            "update for you".into(),
+            vec![],
+            5_000_000,
+        )
         .unwrap();
 
     let make_ui = |state: BusState| {

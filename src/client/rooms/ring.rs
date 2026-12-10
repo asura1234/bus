@@ -60,10 +60,10 @@ pub(super) fn ringing_room(previous: &BusState, next: &BusState) -> Option<RoomI
             next.rooms()
                 .filter_map(|room| room.latest_prompt.as_ref().map(|prompt| (room.id, prompt))),
         )
-        .chain(
-            next.rooms()
-                .flat_map(|room| next.live_notices(room.id).map(move |prompt| (room.id, prompt))),
-        )
+        .chain(next.rooms().flat_map(|room| {
+            next.live_notices(room.id)
+                .map(move |prompt| (room.id, prompt))
+        }))
         .find(|(room, prompt)| {
             prompt.author != Author::Developer
                 && rings(*room)

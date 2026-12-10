@@ -179,8 +179,16 @@ impl Worker {
     fn control_history_room(&self, selector: &str) -> Result<RoomId, String> {
         if let Ok(id) = selector.parse::<u64>().map(RoomId) {
             if self.state.history_room_name(id).is_some()
-                || self.state.recent_room_requests(id, u64::MAX).next().is_some()
-                || self.state.all_notices_including_archive(id).next().is_some()
+                || self
+                    .state
+                    .recent_room_requests(id, u64::MAX)
+                    .next()
+                    .is_some()
+                || self
+                    .state
+                    .all_notices_including_archive(id)
+                    .next()
+                    .is_some()
             {
                 return Ok(id);
             }
