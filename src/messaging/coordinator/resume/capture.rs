@@ -176,7 +176,7 @@ fn verified_owner<'a>(
     plan: &AgentResumePlan,
     state: &'a crate::messaging::model::BusState,
 ) -> Result<CapturedOwner<'a>, String> {
-    let (agent, corrected) = if facts.session.is_none() {
+    let (agent, mut corrected) = if facts.session.is_none() {
         if super::unstarted_plan(facts, Some(&plan.argv)).as_ref() != Some(plan) {
             return Err("Bus resume has no saved provider session".into());
         }
@@ -212,6 +212,13 @@ fn verified_owner<'a>(
     {
         return Err("Bus resume cannot discard a saved provider conversation".into());
     }
+    if facts.session.is_none()
+        && corrected.is_none()
+        && agent.provider == crate::messaging::model::Provider::Agy
+        && agent.runtime_identity.session_id.is_none()
+    {
+        corrected = ownership::pending_agy_session(state, agent, &hooks)?;
+    }
     Ok(CapturedOwner {
         agent,
         corrected,
@@ -231,7 +238,7 @@ fn prepare_capture(
         identity::provider_kind(agent.provider),
         &hooks.spool,
     )?;
-    if facts.session.is_some() {
+    if facts.session.is_some() || corrected.is_some() {
         args = crate::agents::providers::launch::resumable_options(
             identity::provider_kind(agent.provider),
             &args,

@@ -1248,12 +1248,26 @@ fn startup_timeout_sessionless_resume_rebinds_every_provider() {
 
 #[test]
 fn cold_resume_delivers_role_to_new_agy_conversation_after_bootstrap_attempt() {
+    check_agy_cold_restore(false);
+}
+
+#[test]
+fn restored_agy_does_not_bind_an_unconsumed_session_start_from_the_retired_terminal() {
+    check_agy_cold_restore(true);
+}
+
+fn check_agy_cold_restore(pending_prior_start: bool) {
     use crate::agents::providers::agy;
     use crate::messaging::coordinator::resume::{
         for_native_resume, unstarted_plan, NativeResumeContext, NativeResumeFacts,
     };
 
+    const PRIOR_SESSION: &str = "22222222-1234-4567-89ab-222222222222";
+    const REPLACEMENT_SHELL_PID: u32 = 42202;
+
     struct RecordingTerminal {
+        native: crate::terminal::TerminalState,
+        observe_session_reports: bool,
         info: schema::AgentInfo,
         inputs: Arc<Mutex<Vec<(String, String)>>>,
     }
@@ -1271,6 +1285,61 @@ fn cold_resume_delivers_role_to_new_agy_conversation_after_bootstrap_attempt() {
                 Method::AgentPromptIfUnboundAtGeneration(params) => {
                     assert_eq!(params.expected_terminal_id, self.info.terminal_id);
                     assert_eq!(Some(&params.expected_managed_name), self.info.name.as_ref());
+                    self.inputs
+                        .lock()
+                        .unwrap()
+                        .push((params.expected_terminal_id, params.text));
+                    Ok(ResponseResult::AgentPrompted {
+                        agent: self.info.clone(),
+                        timestamps: Default::default(),
+                        discarded_aborted_payload: false,
+                    })
+                }
+                Method::PaneReportAgentSession(params) if self.observe_session_reports => {
+                    assert_eq!(params.pane_id, self.info.pane_id);
+                    // The retired hook cannot name the replacement shell in its ancestry.
+                    assert!(!params.reporter.is_empty());
+                    assert!(params
+                        .reporter
+                        .iter()
+                        .all(|p| p.pid != REPLACEMENT_SHELL_PID));
+                    let session = crate::agents::resume::catalog::session_ref_from_report(
+                        &params.source,
+                        &params.agent,
+                        params.agent_session_id,
+                        params.agent_session_path,
+                    );
+                    self.native.set_agent_session_ref_for_session_start(
+                        params.source,
+                        params.agent,
+                        session,
+                        params.seq,
+                        params.session_start_source,
+                        &[],
+                    );
+                    self.info.agent_session =
+                        self.native.persisted_agent_session.as_ref().map(|s| {
+                            schema::AgentSessionInfo {
+                                source: s.source.clone(),
+                                agent: s.agent.clone(),
+                                kind: schema::AgentSessionRefKind::Id,
+                                value: s.session_ref.value.clone(),
+                            }
+                        });
+                    Ok(ResponseResult::Ok {})
+                }
+                Method::AgentPromptIfIdleAtGeneration(params) if self.observe_session_reports => {
+                    assert_eq!(params.expected_terminal_id, self.info.terminal_id);
+                    assert_eq!(params.expected_pane_id, self.info.pane_id);
+                    assert_eq!(params.expected_generation, Some(self.info.generation));
+                    assert_eq!(
+                        Some(params.expected_agent.as_str()),
+                        self.info.agent.as_deref()
+                    );
+                    assert_eq!(
+                        Some(params.expected_session_id.as_str()),
+                        self.info.agent_session.as_ref().map(|s| s.value.as_str()),
+                    );
                     self.inputs
                         .lock()
                         .unwrap()
@@ -1338,9 +1407,16 @@ fn cold_resume_delivers_role_to_new_agy_conversation_after_bootstrap_attempt() {
     crate::messaging::orchestration::write_prompt(&spool, role).unwrap();
     let inputs = Arc::new(Mutex::new(Vec::new()));
     let open = |info| {
+        let mut native = crate::terminal::TerminalState::new(
+            crate::utils::ids::TerminalId::alloc(),
+            root.join("project"),
+        );
+        native.detected_agent = Some(crate::agents::AgentKind::Antigravity);
         Worker::open(
             root.clone(),
             Box::new(RecordingTerminal {
+                native,
+                observe_session_reports: pending_prior_start,
                 info,
                 inputs: Arc::clone(&inputs),
             }),
@@ -1360,6 +1436,33 @@ fn cold_resume_delivers_role_to_new_agy_conversation_after_bootstrap_attempt() {
         .runtime_identity
         .session_id
         .is_none());
+    if pending_prior_start {
+        // This is the normal capture entry point used by AGY's SessionStart hook.
+        // The last coordinator tick and the saved terminal snapshot both predate the hook.
+        callbacks::append(
+            &spool,
+            launch,
+            Provider::Agy,
+            json!({"hookEventName": "SessionStart", "conversationId": PRIOR_SESSION}),
+            &[
+                crate::platform::ProcessInstance {
+                    pid: 42103,
+                    birth: 8,
+                },
+                crate::platform::ProcessInstance {
+                    pid: 42102,
+                    birth: 7,
+                },
+                crate::platform::ProcessInstance {
+                    pid: 42101,
+                    birth: 6,
+                },
+            ],
+            false,
+        )
+        .unwrap();
+        assert_eq!(callbacks::records(&spool).unwrap().len(), 1);
+    }
     drop(first);
 
     // The terminal snapshot has the managed launch, but no first SessionStart yet.
@@ -1391,6 +1494,16 @@ fn cold_resume_delivers_role_to_new_agy_conversation_after_bootstrap_attempt() {
         .args
         .windows(2)
         .any(|args| args[0] == "--settings" && args[1] == settings.to_string_lossy()));
+    if let Some(saved) = &extras.session {
+        assert!(pending_prior_start);
+        assert_eq!(saved.session_ref.value, PRIOR_SESSION);
+        let recovered =
+            crate::agents::resume::catalog::plan(&saved.source, &saved.agent, &saved.session_ref)
+                .unwrap();
+        assert_eq!(recovered.argv, ["agy", "--conversation", PRIOR_SESSION]);
+        std::fs::remove_dir_all(&root).unwrap();
+        return;
+    }
     assert!(extras.session.is_none());
     assert!(!extras.args.iter().any(|arg| arg == "--conversation"));
 
@@ -1412,10 +1525,18 @@ fn cold_resume_delivers_role_to_new_agy_conversation_after_bootstrap_attempt() {
         Some("new-terminal")
     );
     assert_eq!(restored.orchestrates, Some(work_room));
+    let bound = restored.runtime_identity.session_id.clone();
     let observed = inputs.lock().unwrap().clone();
     let phase = second.state.request(req).unwrap().phase;
     drop(second);
     std::fs::remove_dir_all(root).unwrap();
+    if pending_prior_start {
+        assert!(
+            bound.as_deref() != Some(PRIOR_SESSION),
+            "bare AGY restore selected no conversation; binding after retired hook: {bound:?}; first input on replacement: {:?}; room request: {phase:?}",
+            observed.get(1)
+        );
+    }
     assert!(
         observed.len() > 1,
         "the restored terminal received no input, request phase {phase:?}"

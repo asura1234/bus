@@ -281,6 +281,117 @@ fn agy_master_orchestrator_cold_resume_preserves_conversation_and_settings() {
     );
 }
 
+#[test]
+fn agy_pending_spool_recovery_rejects_ambiguous_or_foreign_sessions() {
+    use crate::agents::providers::{agy, spool, ProviderKind};
+    use crate::messaging::{
+        coordinator::resume::{self, NativeResumeContext, NativeResumeFacts},
+        identity,
+        model::{AgentRuntimeIdentity, BusState, Provider},
+        storage::state_store::JsonStore,
+    };
+
+    let root = crate::utils::test_temp::unique_temp_path("agy-pending-fail-closed");
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let binary = std::env::current_exe().unwrap();
+    let first_uuid = "11111111-1234-4567-89ab-111111111111";
+    let second_uuid = "22222222-1234-4567-89ab-222222222222";
+    let mut state = BusState::new();
+    let work_room = state.create_room("saved-work").unwrap();
+    let master = state.ensure_master_room();
+    let agent = state
+        .create_agent(master, "agy-master", Provider::Agy, project.clone(), None)
+        .unwrap();
+    state.bind_orchestrator(agent, work_room).unwrap();
+    state
+        .set_agent_runtime_identity(
+            agent,
+            AgentRuntimeIdentity {
+                launch_id: Some("pending-agy-launch".into()),
+                terminal_id: Some("saved-terminal".into()),
+                pane_id: Some("saved-pane".into()),
+                session_id: None,
+            },
+        )
+        .unwrap();
+    let peer = state
+        .create_agent(work_room, "peer", Provider::Agy, project.clone(), None)
+        .unwrap();
+    state
+        .set_agent_runtime_identity(
+            peer,
+            AgentRuntimeIdentity {
+                launch_id: Some("peer-launch".into()),
+                terminal_id: Some("peer-terminal".into()),
+                pane_id: Some("peer-pane".into()),
+                session_id: Some(first_uuid.into()),
+            },
+        )
+        .unwrap();
+    JsonStore::new(root.join("state.json"))
+        .save(&state)
+        .unwrap();
+
+    let capture = root.join("callbacks/pending-agy-launch");
+    spool::initialize(
+        &capture,
+        &spool::Manifest {
+            routing_key: spool::RoutingKey(agent.0),
+            provider: ProviderKind::Agy,
+            launch_id: "pending-agy-launch".into(),
+        },
+    )
+    .unwrap();
+    agy::project_hooks::install(&project, &binary).unwrap();
+    agy::statusline::install(&capture, &project, &binary, &[], false).unwrap();
+
+    let facts = NativeResumeFacts {
+        agent_name: Some(identity::managed_name(master, agent)),
+        managed_agent: Some("agy".into()),
+        session: None,
+    };
+    let plan = resume::unstarted_plan(&facts, None).unwrap();
+    let context = NativeResumeContext {
+        root: Some(root.clone()),
+        session_name: Some("bus".into()),
+        config_root: root.join("herdr-config"),
+        project,
+        binary,
+    };
+
+    // Case 1: pending SessionStart references a conversation already owned by another agent.
+    spool::append(
+        &capture,
+        "pending-agy-launch",
+        ProviderKind::Agy,
+        json!({"hookEventName": "SessionStart", "conversationId": first_uuid}),
+        &[],
+        false,
+    )
+    .unwrap();
+    let foreign = resume::load(&context, &facts, &plan).unwrap_err();
+    assert!(
+        foreign.contains("already belongs to another agent"),
+        "{foreign}"
+    );
+
+    // Case 2: multiple distinct conversations in the same spool fail closed.
+    spool::append(
+        &capture,
+        "pending-agy-launch",
+        ProviderKind::Agy,
+        json!({"hookEventName": "SessionStart", "conversationId": second_uuid}),
+        &[],
+        false,
+    )
+    .unwrap();
+    let multi = resume::load(&context, &facts, &plan).unwrap_err();
+    assert!(multi.contains("multiple conversations"), "{multi}");
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 // Catch bypass injection missing from either preparation or resume, duplicate
 // aliases, and generated flags accidentally becoming durable user options.
 #[test]
