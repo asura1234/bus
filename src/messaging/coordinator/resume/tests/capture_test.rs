@@ -171,7 +171,27 @@ fn agy_master_orchestrator_cold_resume_preserves_conversation_and_settings() {
         storage::state_store::JsonStore,
     };
 
-    let root = crate::utils::test_temp::unique_temp_path("agy-master-resume");
+    struct Cleanup {
+        root: PathBuf,
+        previous_yolo: Option<std::ffi::OsString>,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            match &self.previous_yolo {
+                Some(value) => std::env::set_var("BUS_YOLO", value),
+                None => std::env::remove_var("BUS_YOLO"),
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    let _guard = crate::utils::config::test_config_env_lock().lock().unwrap();
+    let cleanup = Cleanup {
+        root: crate::utils::test_temp::unique_temp_path("agy-master-resume"),
+        previous_yolo: std::env::var_os("BUS_YOLO"),
+    };
+    std::env::remove_var("BUS_YOLO");
+    let root = &cleanup.root;
     let project = root.join("project");
     std::fs::create_dir_all(&project).unwrap();
     let binary = std::env::current_exe().unwrap();
@@ -180,13 +200,7 @@ fn agy_master_orchestrator_cold_resume_preserves_conversation_and_settings() {
     let work_room = state.create_room("saved-work").unwrap();
     let master = state.ensure_master_room();
     let agent = state
-        .create_agent(
-            master,
-            "agy-master",
-            Provider::Agy,
-            project.clone(),
-            None,
-        )
+        .create_agent(master, "agy-master", Provider::Agy, project.clone(), None)
         .unwrap();
     state.bind_orchestrator(agent, work_room).unwrap();
     state
@@ -200,7 +214,9 @@ fn agy_master_orchestrator_cold_resume_preserves_conversation_and_settings() {
             },
         )
         .unwrap();
-    JsonStore::new(root.join("state.json")).save(&state).unwrap();
+    JsonStore::new(root.join("state.json"))
+        .save(&state)
+        .unwrap();
     let capture = root.join("callbacks/saved-agy-master-launch");
     spool::initialize(
         &capture,
@@ -213,7 +229,11 @@ fn agy_master_orchestrator_cold_resume_preserves_conversation_and_settings() {
     .unwrap();
     agy::project_hooks::install(&project, &binary).unwrap();
     let settings = agy::statusline::install(&capture, &project, &binary, &[], false).unwrap();
-    std::fs::write(capture.join("launch-options.json"), r#"["--effort","high"]"#).unwrap();
+    std::fs::write(
+        capture.join("launch-options.json"),
+        r#"["--effort","high"]"#,
+    )
+    .unwrap();
     crate::messaging::orchestration::write_prompt(&capture, "Coordinate saved-work.").unwrap();
 
     let session = PersistedAgentSession {
@@ -259,7 +279,6 @@ fn agy_master_orchestrator_cold_resume_preserves_conversation_and_settings() {
             .orchestrates,
         Some(work_room)
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 // Catch bypass injection missing from either preparation or resume, duplicate
