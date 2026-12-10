@@ -95,6 +95,9 @@ impl BusUi {
         except: Option<AgentId>,
     ) -> Result<String, String> {
         let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("Name is required.".into());
+        }
         let effective_except = except.or_else(|| {
             self.dismissed_agent_creations
                 .values()

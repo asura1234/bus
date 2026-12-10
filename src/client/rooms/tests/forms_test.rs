@@ -1897,10 +1897,10 @@ fn inline_agent_rename_rejects_duplicate_or_pending_agent_name() {
     );
 
     for (invalid_name, expected_fragment) in [
-        ("taken-elsewhere", "already exists"),
+        ("taken-elsewhere", "already used by agent"),
         ("launching-peer", "pending launch"),
         ("you", "reserved"),
-        ("   ", "cannot be empty"),
+        ("   ", "Name is required."),
     ] {
         ui.start_rename(forms::RenameTarget::Agent(agent));
         ui.rename.as_mut().unwrap().editor = editor::Editor::new(invalid_name.into());
