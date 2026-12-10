@@ -8,13 +8,14 @@ aliases = ["antigravity", "antigravity-cli"]
 id = "workspace_trust_or_permission_blocked"
 state = "blocked"
 priority = 1050
-region = "bottom_non_empty_lines(12)"
+region = "after_last_horizontal_rule"
 visible_blocker = true
 any = [
   { contains = ["do you trust the contents of this project?"] },
   { contains = ["grant requested permission?"] },
   { contains = ["↑/↓ navigate · enter confirm"] },
   { contains = ["↑/↓ navigate · enter select"] },
+  { contains = ["↑/↓ navigate · tab amend"] },
 ]
 not = [
   { contains = ["? for shortcuts"] },
@@ -55,7 +56,7 @@ line_regex = ['^\s*[\u2800-\u28FF]+\s+\p{Alphabetic}+\w*ing\b']
 id = "background_tasks_working"
 state = "working"
 priority = 960
-region = "bottom_non_empty_lines(5)"
+region = "after_last_horizontal_rule"
 visible_working = true
 line_regex = ['(?i)·\s*[1-9][0-9]*\s+(?:task|subagent)']
 

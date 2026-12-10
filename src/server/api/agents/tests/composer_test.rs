@@ -2399,3 +2399,99 @@ fn agy_subagent_tray_keeps_the_framed_composer_available() {
     assert_eq!(input(agy, &tray_only), None);
     assert_ne!(observe(agy, &tray_only, expected), InputObservation::Empty);
 }
+
+#[test]
+fn agy_subagent_boundary_idle_reply_and_draft_can_mention_subagents() {
+    use crate::agents::{detect_agent_with_osc, AgentState};
+
+    let agy = AgentKind::Antigravity;
+    let rule = "─".repeat(60);
+    let footer = "? for shortcuts             auto · Gemini 4 Neon · high";
+    let idle_state = |history: &str, draft: &str| {
+        let screen = format!("{history}\n{rule}\n> {draft}\n{rule}\n{footer}\n");
+        let detection = detect_agent_with_osc(Some(agy), &screen, "", "");
+        (detection.state, detection.visible_idle)
+    };
+    let idle = (AgentState::Idle, true);
+    assert_eq!(idle_state("Finished", ""), idle);
+    assert_eq!(
+        [
+            idle_state("Finished · 1 subagent(s)", ""),
+            idle_state("Finished", "What does · 1 subagent(s) mean?"),
+            idle_state("Finished", "What does · 2 task(s) mean?"),
+        ],
+        [idle, idle, idle],
+    );
+}
+
+#[test]
+fn agy_subagent_boundary_tray_previews_remain_display_text() {
+    let agy = AgentKind::Antigravity;
+    let fixture =
+        include_str!("../../../../../tests/fixtures/agy-activity/working-with-subagent-1.txt");
+    let preview = fixture.replace(
+        "Verifying test fixtures confirms rob...",
+        "Checking [y/n] answers...",
+    );
+    let task_preview = include_str!("fixtures/agy_working_with_task_tray.txt")
+        .replace("build running", "prompt [y/n] running");
+    let overflow = include_str!(
+        "../../../../../tests/fixtures/agy-activity/working-with-subagent-5-overflow.txt"
+    )
+    .replace("  ↓ 1 more\n", "")
+    .replacen("  ● Agent(", "  ↑ 1 more\n  ● Agent(", 1)
+    .replace("Android and Local Export Verifier", "Code Review");
+    let read = |screen: &str| {
+        (
+            crate::terminal::driver::has_blocking_input_controls(screen, true),
+            observe(agy, screen, "next"),
+            input(agy, screen),
+        )
+    };
+    let empty = || (false, InputObservation::Empty, Some(String::new()));
+    assert_eq!(read(fixture), empty());
+    assert_eq!(
+        [read(&preview), read(&task_preview), read(&overflow)],
+        [empty(), empty(), empty()]
+    );
+}
+
+#[test]
+fn agy_subagent_boundary_status_only_footer_preserves_padded_draft() {
+    let agy = AgentKind::Antigravity;
+    let fixture =
+        include_str!("../../../../../tests/fixtures/agy-activity/working-with-subagent-1.txt");
+    let draft = "Please print [y/n]";
+    let padded = fixture.replace("\n>\n", &format!("\n\n> {draft}\n"));
+    let status_only = padded.replace("? for shortcuts", "               ");
+    let read = |screen: &str| {
+        (
+            crate::terminal::driver::has_blocking_input_controls(screen, true),
+            observe(agy, screen, draft),
+            input(agy, screen),
+        )
+    };
+    let expected = (false, InputObservation::Pending, Some(draft.to_owned()));
+    assert_eq!(read(&padded), expected);
+    assert_eq!(read(&status_only), expected);
+}
+
+#[test]
+fn agy_subagent_boundary_status_only_tray_follows_a_finished_trust_dialog() {
+    use crate::agents::AgentState::{Blocked, Working};
+
+    let agy = AgentKind::Antigravity;
+    let trust = include_str!("../../../../../tests/fixtures/agy-activity/folder-trust.txt");
+    let tray =
+        include_str!("../../../../../tests/fixtures/agy-activity/working-with-subagent-1.txt");
+    let read = |screen: &str| {
+        let detection = crate::agents::detect_agent_with_osc(Some(agy), screen, "", "");
+        (detection.state, input(agy, screen))
+    };
+
+    assert_eq!(read(&format!("{tray}\n{trust}")), (Blocked, None));
+    let live_tray = format!("{trust}\n{tray}");
+    assert_eq!(read(&live_tray), (Working, Some(String::new())));
+    let status_only = live_tray.replace("? for shortcuts", "               ");
+    assert_eq!(read(&status_only), (Working, Some(String::new())));
+}

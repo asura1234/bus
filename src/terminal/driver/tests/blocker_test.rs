@@ -951,4 +951,31 @@ async fn agy_subagent_tray_preserves_composer_bounds_and_suppresses_cancel_statu
             "Blocker below AGY subagent tray was missed:\n{with_control}"
         );
     }
+
+    // Preview text inside a live subagent tray containing `[y/n]` must not
+    // register as a dialog blocker, while a real dialog below the tray still blocks.
+    let single =
+        include_str!("../../../../tests/fixtures/agy-activity/working-with-subagent-1.txt");
+    let preview_hint = single.replace(
+        "Verifying test fixtures confirms rob...",
+        "Checking [y/n] answers...",
+    );
+    let status_only_preview = preview_hint.replacen("? for shortcuts", "               ", 1);
+    for variant in [preview_hint.as_str(), status_only_preview.as_str()] {
+        let grid = captured_grid(variant);
+        assert!(
+            !has_input_controls(&grid.text()),
+            "Subagent tray preview text became an input control:\n{variant}"
+        );
+        assert!(
+            blocker(&grid, true).is_none(),
+            "Subagent tray preview text became a dialog blocker:\n{variant}"
+        );
+    }
+
+    let trust = include_str!("../../../../tests/fixtures/agy-activity/folder-trust.txt");
+    let dialog_below = format!("{preview_hint}\n{trust}");
+    let grid = captured_grid(&dialog_below);
+    assert!(has_input_controls(&grid.text()));
+    assert!(blocker(&grid, true).is_some());
 }

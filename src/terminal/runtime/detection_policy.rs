@@ -732,6 +732,18 @@ mod tests {
             assert!(result.visible_blocker, "{screen}");
             assert!(!result.visible_working, "{screen}");
         }
+
+        // An older trust prompt scrolled above a current status-only subagent
+        // tray must not override the live Working state.
+        let trust = include_str!("../../../tests/fixtures/agy-activity/folder-trust.txt");
+        let status_only_tray =
+            include_str!("../../../tests/fixtures/agy-activity/working-with-subagent-1.txt")
+                .replacen("? for shortcuts", "               ", 1);
+        let screen = format!("{trust}\n{status_only_tray}");
+        let result = published(AgentKind::Antigravity, &screen, "");
+        assert_eq!(result.state, AgentState::Working, "{screen}");
+        assert!(result.visible_working, "{screen}");
+        assert!(!result.visible_blocker, "{screen}");
     }
 
     #[test]

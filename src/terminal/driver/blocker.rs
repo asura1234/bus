@@ -153,10 +153,8 @@ pub(crate) fn editable_composer_region(rows: &[String]) -> Option<Range<usize>> 
         let agy_padded_top = start >= 2
             && plain(&rows[start - 1]).is_empty()
             && border(plain(&rows[start - 2]))
-            && agy_footer_index(rows, start, end + 1).is_some_and(|index| {
-                let lower = plain(&rows[index]).to_ascii_lowercase();
-                lower.starts_with("? for shortcuts") || lower.starts_with("esc to cancel")
-            });
+            && agy_footer_index(rows, start, end + 1)
+                .is_some_and(|index| is_agy_status_footer(plain(&rows[index])));
         let framed = start > 0
             && (border(plain(&rows[start - 1])) || agy_padded_top)
             && border(plain(&rows[end]));
@@ -203,11 +201,36 @@ fn agy_tray_row(row: &str) -> bool {
     agy_tray_entry_row(row) || agy_tray_overflow_row(row)
 }
 
-fn agy_footer_index(
+fn is_agy_status_footer(row: &str) -> bool {
+    let lower = row.to_ascii_lowercase();
+    if lower.starts_with("? for shortcuts") || lower.starts_with("esc to cancel") {
+        return true;
+    }
+    let Some((mode, details)) = lower.split_once(" · ") else {
+        return false;
+    };
+    matches!(mode, "auto" | "plan" | "accept-edits" | "yolo")
+        && details.split_once(" · ").is_some_and(|(model, status)| {
+            !model.is_empty()
+                && status.split(" · ").all(|segment| {
+                    let segment = segment.trim();
+                    matches!(
+                        segment,
+                        "minimal" | "low" | "medium" | "high" | "max" | "/tasks"
+                    ) || segment
+                        .strip_suffix(" task(s)")
+                        .or_else(|| segment.strip_suffix(" subagent(s)"))
+                        .and_then(|count| count.parse::<usize>().ok())
+                        .is_some_and(|count| count > 0)
+                })
+        })
+}
+
+fn agy_tray_and_footer(
     rows: &[String],
     composer_start: usize,
     after_composer: usize,
-) -> Option<usize> {
+) -> Option<(Option<Range<usize>>, usize)> {
     let mut below = rows
         .iter()
         .enumerate()
@@ -216,11 +239,11 @@ fn agy_footer_index(
         .filter(|(_, row)| !row.is_empty());
     let (index, row) = below.next()?;
     if !plain(&rows[composer_start]).starts_with('>') || !agy_tray_row(row) {
-        return Some(index);
+        return Some((None, index));
     }
     let mut has_entry = agy_tray_entry_row(row);
     // The background task / subagent tray has its own closing rule above the status bar.
-    let (_, rule) = below.find(|(_, row)| {
+    let (rule_idx, rule) = below.find(|(_, row)| {
         if agy_tray_entry_row(row) {
             has_entry = true;
             false
@@ -231,7 +254,16 @@ fn agy_footer_index(
     if !has_entry || !rule.chars().all(|ch| ch == '─') {
         return None;
     }
-    below.next().map(|(index, _)| index)
+    let (footer_idx, _) = below.next()?;
+    Some((Some(after_composer..rule_idx), footer_idx))
+}
+
+fn agy_footer_index(
+    rows: &[String],
+    composer_start: usize,
+    after_composer: usize,
+) -> Option<usize> {
+    agy_tray_and_footer(rows, composer_start, after_composer).map(|(_, footer_idx)| footer_idx)
 }
 
 fn outside_composer(mut rows: Vec<String>) -> Vec<String> {
@@ -256,10 +288,21 @@ fn outside_composer(mut rows: Vec<String>) -> Vec<String> {
             row.clear();
         }
         // AGY keeps its framed composer open while working. Its status bar
-        // can follow either the composer rule or the background task tray.
+        // can follow either the composer rule or the background task/subagent
+        // tray; blank recognized tray preview text while leaving the status
+        // bar and any dialog below it eligible for control scanning.
         if closing_border {
-            if let Some(footer_idx) = agy_footer_index(&rows, region.start, region.end) {
+            if let Some((tray_rows, footer_idx)) =
+                agy_tray_and_footer(&rows, region.start, region.end)
+            {
                 let lower = plain(&rows[footer_idx]).to_ascii_lowercase();
+                if let Some(tray) = tray_rows {
+                    if is_agy_status_footer(&lower) {
+                        for row in &mut rows[tray] {
+                            row.clear();
+                        }
+                    }
+                }
                 if let Some(rest) = lower.strip_prefix("esc to cancel") {
                     let status_only = rest.is_empty()
                         || (rest.starts_with("  ")
