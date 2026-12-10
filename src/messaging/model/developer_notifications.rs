@@ -55,7 +55,11 @@ pub(crate) fn developer_alerts(
         return Vec::new();
     }
     let known = live_messages(previous);
-    let mut added: Vec<_> = live_messages(next)
+    let mut next_messages = live_messages(next);
+    if !std::sync::Arc::ptr_eq(previous.history(), next.history()) {
+        append_newly_archived_messages(previous, next, &mut next_messages);
+    }
+    let mut added: Vec<_> = next_messages
         .into_iter()
         .filter(|(key, message)| {
             !known.contains_key(key) && !present_in_previous_archive(previous, key, message.room)
@@ -101,8 +105,11 @@ pub(crate) fn developer_alerts(
 }
 
 /// Fast O(live) check: skip building BTreeMaps when no new prompts/notices were
-/// allocated and no live request gained a reply or moved out of forwarded state.
+/// allocated, archive did not change, and no live request gained a reply.
 fn has_potential_alert_changes(previous: &BusState, next: &BusState) -> bool {
+    if !std::sync::Arc::ptr_eq(previous.history(), next.history()) {
+        return true;
+    }
     if next.next_id != previous.next_id {
         return true;
     }
@@ -133,6 +140,82 @@ fn has_potential_alert_changes(previous: &BusState, next: &BusState) -> bool {
         }
     }
     false
+}
+
+/// O(delta_archived) inclusion of notices and requests that were created and
+/// archived between `previous` and `next` before the observer saw them live.
+fn append_newly_archived_messages<'a>(
+    previous: &BusState,
+    next: &'a BusState,
+    result: &mut BTreeMap<Key, Message<'a>>,
+) {
+    let forwarded: BTreeSet<_> = next
+        .reply_routes
+        .values()
+        .filter_map(|route| route.notification())
+        .chain(
+            next.worker_events
+                .values()
+                .filter_map(|event| event.route.notification()),
+        )
+        .collect();
+    for (room, notice) in next
+        .history()
+        .newly_archived_notices_since(previous.history())
+    {
+        if next.room(room).is_some() {
+            insert_prompt(next, room, notice, result);
+        }
+    }
+    for request in next
+        .history()
+        .newly_archived_requests_since(previous.history())
+    {
+        insert_request_messages(next, request, &forwarded, result);
+    }
+}
+
+fn insert_request_messages<'a>(
+    state: &'a BusState,
+    request: &'a super::Request,
+    forwarded: &BTreeSet<RequestId>,
+    result: &mut BTreeMap<Key, Message<'a>>,
+) {
+    // These prompts quote an already observed reply or room fact, not a new agent send.
+    insert_prompt(state, request.room_id, &request.prompt, result);
+    if forwarded.contains(&request.id) {
+        if let Some(message) = result.get_mut(&Key::Prompt(request.prompt.id)) {
+            message.directed = false;
+            message.text = "";
+        }
+    }
+    if let Some(reply) = request.reply() {
+        let key = Key::Final(request.reply_key());
+        let developer_context = request.prompt.author == Author::Developer
+            || result
+                .get(&key)
+                .is_some_and(|message| message.developer_context);
+        result.insert(
+            key,
+            Message {
+                source: AlertSource {
+                    prompt_id: state
+                        .request(request.reply_key())
+                        .map_or(request.prompt.id, |source| source.prompt.id),
+                    request_id: Some(request.reply_key()),
+                },
+                room: request.room_id,
+                sender: state
+                    .agent(request.agent_id)
+                    .map_or("Bus", |a| a.name.as_str()),
+                sender_id: Some(request.agent_id),
+                text: crate::messaging::attention::text(&reply.text).unwrap_or(&reply.text),
+                directed: false,
+                developer_context,
+                at_ms: request.completed_at_ms.unwrap_or(reply.received_at_ms),
+            },
+        );
+    }
 }
 
 /// O(log N_archive) check ensuring an archived item already present in `previous`
@@ -167,41 +250,7 @@ fn live_messages(state: &BusState) -> BTreeMap<Key, Message<'_>> {
         )
         .collect();
     for request in state.live_requests() {
-        // These prompts quote an already observed reply or room fact, not a new agent send.
-        insert_prompt(state, request.room_id, &request.prompt, &mut result);
-        if forwarded.contains(&request.id) {
-            if let Some(message) = result.get_mut(&Key::Prompt(request.prompt.id)) {
-                message.directed = false;
-                message.text = "";
-            }
-        }
-        if let Some(reply) = request.reply() {
-            let key = Key::Final(request.reply_key());
-            let developer_context = request.prompt.author == Author::Developer
-                || result
-                    .get(&key)
-                    .is_some_and(|message| message.developer_context);
-            result.insert(
-                key,
-                Message {
-                    source: AlertSource {
-                        prompt_id: state
-                            .request(request.reply_key())
-                            .map_or(request.prompt.id, |source| source.prompt.id),
-                        request_id: Some(request.reply_key()),
-                    },
-                    room: request.room_id,
-                    sender: state
-                        .agent(request.agent_id)
-                        .map_or("Bus", |a| a.name.as_str()),
-                    sender_id: Some(request.agent_id),
-                    text: crate::messaging::attention::text(&reply.text).unwrap_or(&reply.text),
-                    directed: false,
-                    developer_context,
-                    at_ms: request.completed_at_ms.unwrap_or(reply.received_at_ms),
-                },
-            );
-        }
+        insert_request_messages(state, request, &forwarded, &mut result);
     }
     result
 }

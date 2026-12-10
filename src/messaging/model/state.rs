@@ -348,6 +348,70 @@ impl BusState {
         self.requests_for_message(id).next().is_some()
     }
 
+    /// Live and archived requests bound to an attested `(agent, launch, session, turn)`.
+    pub(crate) fn attested_turn_requests(
+        &self,
+        agent: AgentId,
+        launch: &str,
+        session: &Option<String>,
+        turn: &str,
+    ) -> Vec<&Request> {
+        let mut matches: Vec<&Request> = self
+            .live_requests()
+            .filter(|request| {
+                request.agent_id == agent
+                    && request.trusted_start_bound
+                    && request.expected_launch_id.as_deref() == Some(launch)
+                    && request.provider_session_id == *session
+                    && request.provider_turn_id.as_deref() == Some(turn)
+            })
+            .chain(
+                self.history
+                    .attested_turn_requests(agent, launch, session, turn),
+            )
+            .collect();
+        matches.sort_by_key(|request| request.id);
+        matches.dedup_by_key(|request| request.id);
+        matches
+    }
+
+    /// Distinct visible prompts for `room` (live + archived), newest first, skipping
+    /// hidden routing envelopes via the archived visible-prompt index.
+    pub(crate) fn recent_visible_room_prompts(
+        &self,
+        room: RoomId,
+        limit: Option<usize>,
+    ) -> Vec<&Prompt> {
+        let mut live_prompts: BTreeMap<PromptId, &Prompt> = BTreeMap::new();
+        for request in self.requests.recent_room(room, u64::MAX) {
+            if request.visible_in_history() {
+                live_prompts
+                    .entry(request.prompt.id)
+                    .or_insert(&request.prompt);
+            }
+        }
+        let mut live_iter = live_prompts.into_values().rev().peekable();
+        let mut archived_iter = self.history.recent_visible_room_prompts(room).peekable();
+        let mut out = Vec::new();
+        let mut last_id = None;
+        loop {
+            if limit.is_some_and(|cap| out.len() >= cap) {
+                break;
+            }
+            let next = match (live_iter.peek(), archived_iter.peek()) {
+                (Some(live), Some(archived)) if archived.id > live.id => archived_iter.next(),
+                (Some(_), _) => live_iter.next(),
+                (None, _) => archived_iter.next(),
+            };
+            let Some(prompt) = next else { break };
+            if last_id != Some(prompt.id) {
+                last_id = Some(prompt.id);
+                out.push(prompt);
+            }
+        }
+        out
+    }
+
     pub(crate) fn history(&self) -> &Arc<History> {
         &self.history
     }

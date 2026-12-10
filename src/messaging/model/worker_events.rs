@@ -94,8 +94,17 @@ impl BusState {
     /// Reconcile retained outcomes before archive or delivery. First upgrade
     /// deliberately backfills retained outcomes rather than guessing them seen.
     pub(crate) fn retain_worker_outcomes(&mut self, now_ms: u64) -> bool {
+        let include_archived_backfill = self.worker_events.is_empty();
+        let archived_backfill = include_archived_backfill
+            .then(|| {
+                self.history
+                    .abandoned_no_reply_since(self.routing_before_ms)
+            })
+            .into_iter()
+            .flatten();
         let requests: Vec<_> = self
             .live_requests()
+            .chain(archived_backfill)
             .filter(|r| !retired_automation(r))
             // A cancelled reply wake is not an unanswered request to this worker.
             .filter(|r| !(r.bus_generated && matches!(r.prompt.author, Author::Agent(_))))

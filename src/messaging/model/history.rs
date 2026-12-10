@@ -14,7 +14,27 @@ pub(crate) const HISTORY_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct History {
     pub(super) requests: BTreeMap<RequestId, Arc<Request>>,
+    /// Insertion log of archived request IDs so deltas (`newly_archived_requests_since`)
+    /// stay O(delta) even when a lower-ID request archives after a higher ID.
+    request_order: Vec<RequestId>,
     request_rooms: BTreeMap<RoomId, BTreeSet<RequestId>>,
+    /// Per room, distinct visible archived prompt IDs (with one representative
+    /// request ID) in PromptId order, so Up-arrow recall skips hidden routing
+    /// envelopes in O(visible) time.
+    visible_room_prompts: BTreeMap<RoomId, BTreeMap<PromptId, RequestId>>,
+    /// Per agent, archived request summary for O(1) idle-worker checks.
+    agent_summaries: BTreeMap<AgentId, AgentHistorySummary>,
+    /// Per room, archived idle-agent alert rosters for O(1) deduplication.
+    idle_alert_rosters: BTreeMap<RoomId, BTreeSet<BTreeSet<AgentId>>>,
+    /// Per room, latest archived Bus "Restarted " timestamp (ms).
+    latest_restart_ms: BTreeMap<RoomId, u64>,
+    /// Archived requests indexed by attested `(agent, launch, session, turn)` for
+    /// O(1) late-callback lookup on archived MASTER turns.
+    attested_turns: BTreeMap<(AgentId, String, Option<String>, String), Vec<RequestId>>,
+    /// Archived abandoned no-reply requests indexed by `(settled_at_ms, request_id)`
+    /// so legacy upgrade backfill scans only eligible failures in the recovery
+    /// window instead of all completed archived history.
+    abandoned_no_reply: BTreeMap<(u64, RequestId), ()>,
     pub(super) groups: super::history_index::HistoryIndex,
     /// Derived at insert/load; request bodies remain shared. The archive is
     /// append-only except for an explicit restart `--clear-data`.
@@ -22,6 +42,15 @@ pub(crate) struct History {
     pub(super) rooms: BTreeMap<RoomId, String>,
     /// Per room, in id order.
     pub(super) notices: BTreeMap<RoomId, BTreeMap<PromptId, Arc<Prompt>>>,
+    /// Insertion log of archived `(room, prompt_id)` pairs for O(delta) notice diffing.
+    notice_order: Vec<(RoomId, PromptId)>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct AgentHistorySummary {
+    pub(super) latest_message_at: u64,
+    pub(super) has_completed: bool,
+    pub(super) last_request: Option<RequestId>,
 }
 
 /// One archived item, as it is stored on one line of `history.jsonl`.
@@ -99,20 +128,63 @@ impl History {
             )
     }
 
-    /// Requests newly archived since `older`, without scanning unchanged
-    /// archived history when `self` and `older` share the same `Arc<History>`.
-    pub(crate) fn newly_archived_requests_since<'a>(
-        &'a self,
-        older: &'a Self,
-    ) -> impl Iterator<Item = &'a Request> {
-        let floor = older
-            .requests
-            .last_key_value()
-            .map_or(RequestId(0), |(id, _)| RequestId(id.0.saturating_add(1)));
+    /// Requests newly archived since `older`, in O(delta) via the append-only
+    /// insertion log so out-of-order lower IDs are never missed.
+    pub(crate) fn newly_archived_requests_since<'a>(&'a self, older: &Self) -> Vec<&'a Request> {
+        if self.request_order.len() >= older.request_order.len()
+            && self
+                .request_order
+                .get(..older.request_order.len())
+                .is_some_and(|prefix| prefix == older.request_order.as_slice())
+        {
+            return self.request_order[older.request_order.len()..]
+                .iter()
+                .filter_map(|id| self.request(*id))
+                .collect();
+        }
         self.requests
-            .range(floor..)
+            .iter()
+            .filter(|(id, _)| !older.requests.contains_key(id))
             .map(|(_, request)| request.as_ref())
-            .filter(move |request| !older.requests.contains_key(&request.id))
+            .collect()
+    }
+
+    /// Notices newly archived since `older`, in O(delta) via the append-only
+    /// insertion log.
+    pub(crate) fn newly_archived_notices_since<'a>(
+        &'a self,
+        older: &Self,
+    ) -> Vec<(RoomId, &'a Prompt)> {
+        if self.notice_order.len() >= older.notice_order.len()
+            && self
+                .notice_order
+                .get(..older.notice_order.len())
+                .is_some_and(|prefix| prefix == older.notice_order.as_slice())
+        {
+            return self.notice_order[older.notice_order.len()..]
+                .iter()
+                .filter_map(|(room, id)| {
+                    self.notices
+                        .get(room)
+                        .and_then(|map| map.get(id))
+                        .map(|prompt| (*room, prompt.as_ref()))
+                })
+                .collect();
+        }
+        self.notices
+            .iter()
+            .flat_map(move |(room, notices)| {
+                notices
+                    .iter()
+                    .filter(move |(id, _)| {
+                        !older
+                            .notices
+                            .get(room)
+                            .is_some_and(|known| known.contains_key(id))
+                    })
+                    .map(move |(_, prompt)| (*room, prompt.as_ref()))
+            })
+            .collect()
     }
 
     pub(crate) fn contains(&self, item: &Archived) -> bool {
@@ -131,28 +203,104 @@ impl History {
             Archived::Room { id, name } => {
                 self.rooms.insert(id, name);
             }
-            Archived::Request(request) => {
-                let request = Arc::new(*request);
-                if let Some(previous) = self.requests.insert(request.id, Arc::clone(&request)) {
-                    self.messages.remove(&(previous.prompt.id, previous.id));
-                    if let Some(ids) = self.request_rooms.get_mut(&previous.room_id) {
-                        ids.remove(&previous.id);
-                    }
+            Archived::Request(request) => self.insert_request(Arc::new(*request)),
+            Archived::Notice { room, prompt } => self.insert_notice(room, Arc::from(prompt)),
+        }
+    }
+
+    fn insert_request(&mut self, request: Arc<Request>) {
+        let is_new = match self.requests.insert(request.id, Arc::clone(&request)) {
+            Some(previous) => {
+                self.messages.remove(&(previous.prompt.id, previous.id));
+                self.abandoned_no_reply
+                    .remove(&(settled_at_ms(&previous), previous.id));
+                if let Some(ids) = self.request_rooms.get_mut(&previous.room_id) {
+                    ids.remove(&previous.id);
                 }
-                self.request_rooms
-                    .entry(request.room_id)
-                    .or_default()
-                    .insert(request.id);
-                self.groups.insert(&request);
-                self.messages
-                    .insert((request.prompt.id, request.id), request);
+                false
             }
-            Archived::Notice { room, prompt } => {
-                self.notices
-                    .entry(room)
-                    .or_default()
-                    .insert(prompt.id, Arc::from(prompt));
+            None => true,
+        };
+        if is_new {
+            self.request_order.push(request.id);
+        }
+        self.request_rooms
+            .entry(request.room_id)
+            .or_default()
+            .insert(request.id);
+        self.index_request_metadata(&request);
+        self.groups.insert(&request);
+        self.messages
+            .insert((request.prompt.id, request.id), request);
+    }
+
+    fn index_request_metadata(&mut self, request: &Request) {
+        if request.visible_in_history() {
+            self.visible_room_prompts
+                .entry(request.room_id)
+                .or_default()
+                .entry(request.prompt.id)
+                .or_insert(request.id);
+        }
+        let msg_at = request
+            .completed_at_ms
+            .map_or(request.prompt.submitted_at_ms, |completed| {
+                completed.max(request.prompt.submitted_at_ms)
+            });
+        let summary = self.agent_summaries.entry(request.agent_id).or_default();
+        summary.latest_message_at = summary.latest_message_at.max(msg_at);
+        if request.phase == super::RequestPhase::Completed {
+            summary.has_completed = true;
+        }
+        if summary.last_request.is_none_or(|prev| request.id > prev) {
+            summary.last_request = Some(request.id);
+        }
+        if request.prompt.author == Author::Bus && !request.prompt.idle_agent_ids.is_empty() {
+            self.idle_alert_rosters
+                .entry(request.room_id)
+                .or_default()
+                .insert(request.prompt.idle_agent_ids.clone());
+        }
+        if request.prompt.author == Author::Bus && request.prompt.text.starts_with("Restarted ") {
+            let entry = self.latest_restart_ms.entry(request.room_id).or_insert(0);
+            *entry = (*entry).max(request.prompt.submitted_at_ms);
+        }
+        if request.trusted_start_bound {
+            if let (Some(launch), Some(turn)) = (
+                request.expected_launch_id.as_ref(),
+                request.provider_turn_id.as_ref(),
+            ) {
+                let key = (
+                    request.agent_id,
+                    launch.clone(),
+                    request.provider_session_id.clone(),
+                    turn.clone(),
+                );
+                let ids = self.attested_turns.entry(key).or_default();
+                if !ids.contains(&request.id) {
+                    ids.push(request.id);
+                }
             }
+        }
+        if request.phase == super::RequestPhase::Abandoned && request.reply().is_none() {
+            self.abandoned_no_reply
+                .insert((settled_at_ms(request), request.id), ());
+        }
+    }
+
+    fn insert_notice(&mut self, room: RoomId, prompt: Arc<Prompt>) {
+        if prompt.author == Author::Bus && prompt.text.starts_with("Restarted ") {
+            let entry = self.latest_restart_ms.entry(room).or_insert(0);
+            *entry = (*entry).max(prompt.submitted_at_ms);
+        }
+        let prompt_id = prompt.id;
+        let replaced = self
+            .notices
+            .entry(room)
+            .or_default()
+            .insert(prompt_id, prompt);
+        if replaced.is_none() {
+            self.notice_order.push((room, prompt_id));
         }
     }
 
@@ -172,6 +320,52 @@ impl History {
             .filter_map(|id| self.request(*id))
     }
 
+    /// Distinct visible archived prompts in `room`, newest first, in O(1) per entry.
+    pub(super) fn recent_visible_room_prompts(
+        &self,
+        room: RoomId,
+    ) -> impl Iterator<Item = &Prompt> {
+        self.visible_room_prompts
+            .get(&room)
+            .into_iter()
+            .flat_map(|prompts| prompts.values().rev())
+            .filter_map(|id| self.request(*id).map(|request| &request.prompt))
+    }
+
+    pub(super) fn agent_summary(&self, agent: AgentId) -> Option<AgentHistorySummary> {
+        self.agent_summaries.get(&agent).copied()
+    }
+
+    pub(super) fn has_idle_alert_roster(&self, room: RoomId, idle: &BTreeSet<AgentId>) -> bool {
+        self.idle_alert_rosters
+            .get(&room)
+            .is_some_and(|rosters| rosters.contains(idle))
+    }
+
+    pub(super) fn latest_restart_ms(&self, room: RoomId) -> Option<u64> {
+        self.latest_restart_ms.get(&room).copied()
+    }
+
+    pub(super) fn attested_turn_requests(
+        &self,
+        agent: AgentId,
+        launch: &str,
+        session: &Option<String>,
+        turn: &str,
+    ) -> impl Iterator<Item = &Request> {
+        let key = (agent, launch.to_owned(), session.clone(), turn.to_owned());
+        self.attested_turns
+            .get(&key)
+            .into_iter()
+            .flat_map(|ids| ids.iter().filter_map(|id| self.request(*id)))
+    }
+
+    pub(super) fn abandoned_no_reply_since(&self, floor_ms: u64) -> impl Iterator<Item = &Request> {
+        self.abandoned_no_reply
+            .range((floor_ms, RequestId(0))..)
+            .filter_map(|((_, id), ())| self.request(*id))
+    }
+
     pub(super) fn requests_for_message(&self, message: PromptId) -> impl Iterator<Item = &Request> {
         self.messages
             .range((message, RequestId(0))..=(message, RequestId(u64::MAX)))
@@ -182,9 +376,25 @@ impl History {
     /// and notices stay; they are not dashboard request history.
     pub(super) fn clear_requests(&mut self) {
         self.requests.clear();
+        self.request_order.clear();
         self.request_rooms.clear();
+        self.visible_room_prompts.clear();
+        self.agent_summaries.clear();
+        self.idle_alert_rosters.clear();
+        self.attested_turns.clear();
+        self.abandoned_no_reply.clear();
         self.groups = super::history_index::HistoryIndex::default();
         self.messages.clear();
+        // Rebuild latest_restart_ms from remaining archived notices only.
+        self.latest_restart_ms.clear();
+        for (&room, notices) in &self.notices {
+            for prompt in notices.values() {
+                if prompt.author == Author::Bus && prompt.text.starts_with("Restarted ") {
+                    let entry = self.latest_restart_ms.entry(room).or_insert(0);
+                    *entry = (*entry).max(prompt.submitted_at_ms);
+                }
+            }
+        }
     }
 
     pub(super) fn room_notices(&self, room: RoomId) -> impl DoubleEndedIterator<Item = &Prompt> {

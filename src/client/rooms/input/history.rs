@@ -10,6 +10,10 @@ impl BusUi {
     /// Esc) and recent persisted prompts merge by time, so an archived edit of a
     /// sent prompt is newer than that prompt and comes back on the first Up.
     pub(in crate::client::rooms) fn history_entries(&self, room: RoomId) -> Vec<String> {
+        self.room_prompt_entries(room, Some(MAX_RECALL_PROMPTS))
+    }
+
+    fn room_prompt_entries(&self, room: RoomId, limit: Option<usize>) -> Vec<String> {
         let state = &self.snapshot.state;
         let mut stamped: Vec<(u64, &str)> = self
             .locals
@@ -18,17 +22,8 @@ impl BusUi {
             .flat_map(|local| &local.recall)
             .map(|recalled| (recalled.at_ms, recalled.text.as_str()))
             .collect();
-        let mut prompts_seen = std::collections::BTreeSet::new();
-        for request in state
-            .recent_room_requests(room, u64::MAX)
-            .filter(|request| super::super::history::visible_request(request))
-        {
-            if prompts_seen.insert(request.prompt.id) {
-                stamped.push((request.prompt.submitted_at_ms, request.prompt.text.as_str()));
-                if prompts_seen.len() >= MAX_RECALL_PROMPTS {
-                    break;
-                }
-            }
+        for prompt in state.recent_visible_room_prompts(room, limit) {
+            stamped.push((prompt.submitted_at_ms, prompt.text.as_str()));
         }
         // Only a durable notice can supply the latest non-request recall entry.
         // The obsolete latest-only cache cannot recreate a hidden diagnostic.
@@ -150,7 +145,8 @@ impl BusUi {
         query: &str,
     ) -> Vec<String> {
         let query = query.to_lowercase();
-        self.history_entries(room)
+        let limit = query.is_empty().then_some(MAX_RECALL_PROMPTS);
+        self.room_prompt_entries(room, limit)
             .into_iter()
             .rev()
             .filter(|text| query.is_empty() || text.to_lowercase().contains(&query))

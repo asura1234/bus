@@ -40,7 +40,10 @@ impl BusState {
 
     fn latest_restart_ms(&self, room: RoomId, now_ms: u64) -> Option<u64> {
         const WINDOW_MS: u64 = 15 * 60 * 1000;
-        let mut latest = None;
+        let mut latest = self
+            .history
+            .latest_restart_ms(room)
+            .filter(|at| now_ms.saturating_sub(*at) <= WINDOW_MS);
         let mut note = |author: &Author, text: &str, at: u64| {
             if author == &Author::Bus
                 && text.starts_with("Restarted ")

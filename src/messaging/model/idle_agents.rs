@@ -161,15 +161,30 @@ impl BusState {
     }
 
     fn latest_message_at(&self, id: AgentId) -> Option<u64> {
-        self.all_requests_including_archive()
+        let live_max = self
+            .live_requests()
             .filter(|request| request.agent_id == id)
             .map(message_at)
-            .max()
+            .max();
+        let archived_max = self
+            .history
+            .agent_summary(id)
+            .map(|summary| summary.latest_message_at);
+        match (live_max, archived_max) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     fn has_completed_request(&self, id: AgentId) -> bool {
-        self.all_requests_including_archive()
-            .any(|request| request.agent_id == id && request.phase == RequestPhase::Completed)
+        self.history
+            .agent_summary(id)
+            .is_some_and(|summary| summary.has_completed)
+            || self
+                .live_requests()
+                .any(|request| request.agent_id == id && request.phase == RequestPhase::Completed)
     }
 
     fn sitting_idle(&self, id: AgentId) -> bool {
@@ -274,10 +289,27 @@ impl BusState {
         {
             return false;
         }
-        let last = self
-            .all_requests_including_archive()
-            .filter(|request| request.agent_id == agent.id)
-            .last();
+        let last_live = self
+            .live_requests()
+            .rev()
+            .find(|request| request.agent_id == agent.id);
+        let last_archived = self
+            .history
+            .agent_summary(agent.id)
+            .and_then(|summary| summary.last_request)
+            .and_then(|id| self.history.request(id));
+        let last = match (last_live, last_archived) {
+            (Some(live), Some(archived)) => {
+                if live.id >= archived.id {
+                    Some(live)
+                } else {
+                    Some(archived)
+                }
+            }
+            (Some(live), None) => Some(live),
+            (None, Some(archived)) => Some(archived),
+            (None, None) => None,
+        };
         last.is_some_and(|request| {
             request.failure_reason.as_deref() != Some("reply_not_captured")
                 && now_ms.saturating_sub(request.prompt.submitted_at_ms) >= STAFFING_GRACE_MS
@@ -286,11 +318,12 @@ impl BusState {
 
     fn idle_alerted_before(&self, room: RoomId, idle: &[AgentId]) -> bool {
         let idle = idle.iter().copied().collect::<BTreeSet<_>>();
-        self.all_requests_including_archive().any(|request| {
-            request.room_id == room
-                && request.prompt.author == Author::Bus
-                && request.prompt.idle_agent_ids == idle
-        })
+        self.history.has_idle_alert_roster(room, &idle)
+            || self.live_requests().any(|request| {
+                request.room_id == room
+                    && request.prompt.author == Author::Bus
+                    && request.prompt.idle_agent_ids == idle
+            })
     }
 }
 

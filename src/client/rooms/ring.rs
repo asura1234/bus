@@ -54,7 +54,16 @@ pub(super) fn ringing_room(previous: &BusState, next: &BusState) -> Option<RoomI
                 .flat_map(|room| previous.live_notices(room.id).map(|prompt| prompt.id)),
         )
         .collect();
-    next.live_requests()
+    let is_new_ring = |(room, prompt): &(RoomId, &crate::messaging::model::Prompt)| {
+        prompt.author != Author::Developer
+            && rings(*room)
+            && !known.contains(&prompt.id)
+            && !previous.has_notice(*room, prompt.id)
+            && !previous.has_prompt_in_requests(prompt.id)
+            && !next.stale_dialog_notice(*room, prompt)
+    };
+    if let Some((room, _)) = next
+        .live_requests()
         .map(|request| (request.room_id, &request.prompt))
         .chain(
             next.rooms()
@@ -64,15 +73,25 @@ pub(super) fn ringing_room(previous: &BusState, next: &BusState) -> Option<RoomI
             next.live_notices(room.id)
                 .map(move |prompt| (room.id, prompt))
         }))
-        .find(|(room, prompt)| {
-            prompt.author != Author::Developer
-                && rings(*room)
-                && !known.contains(&prompt.id)
-                && !previous.has_notice(*room, prompt.id)
-                && !previous.has_prompt_in_requests(prompt.id)
-                && !next.stale_dialog_notice(*room, prompt)
-        })
-        .map(|(room, _)| room)
+        .find(is_new_ring)
+    {
+        return Some(room);
+    }
+    if !std::sync::Arc::ptr_eq(previous.history(), next.history()) {
+        let archived_requests = next
+            .history()
+            .newly_archived_requests_since(previous.history());
+        let archived_notices = next
+            .history()
+            .newly_archived_notices_since(previous.history());
+        return archived_requests
+            .into_iter()
+            .map(|request| (request.room_id, &request.prompt))
+            .chain(archived_notices)
+            .find(is_new_ring)
+            .map(|(room, _)| room);
+    }
+    None
 }
 
 /// Rate-limits dings: silent during the startup grace, then one per burst.
