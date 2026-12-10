@@ -228,3 +228,54 @@ fn a_disconnect_from_the_replacement_is_not_mistaken_for_the_old_reader() {
         "a disconnect from the active replacement must close its connection"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn select_prioritizes_stdin_over_overdue_timer_and_coalesces_typing_burst() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (stdin_tx, mut stdin_rx) = crate::utils::perf::queue::channel::<ClientLoopEvent>(16);
+        let (event_tx, mut event_rx) = crate::utils::perf::queue::channel::<ClientLoopEvent>(16);
+        let mut stdin_open = true;
+
+        // Seed both a ready server event and an already-overdue timer deadline,
+        // plus 3 consecutive stdin chunks.
+        event_tx
+            .try_send(ClientLoopEvent::Resize(100, 30, 8, 16, true))
+            .unwrap();
+        stdin_tx
+            .try_send(ClientLoopEvent::StdinInput(b"a".to_vec()))
+            .unwrap();
+        stdin_tx
+            .try_send(ClientLoopEvent::StdinInput(b"b".to_vec()))
+            .unwrap();
+        stdin_tx
+            .try_send(ClientLoopEvent::StdinInput(b"c".to_vec()))
+            .unwrap();
+
+        let overdue = Instant::now() - Duration::from_millis(50);
+        let first =
+            select_next_client_event(&mut stdin_rx, &mut stdin_open, &mut event_rx, overdue).await;
+        let mut deferred = None;
+        let coalesced = coalesce_stdin_burst(first, &mut stdin_rx, &mut deferred);
+        assert!(deferred.is_none());
+        match coalesced {
+            ClientLoopEvent::StdinInput(bytes) => {
+                assert_eq!(
+                    bytes, b"abc",
+                    "stdin must win over overdue timer and coalesce burst chunks"
+                );
+            }
+            _ => panic!("expected StdinInput ahead of overdue timer"),
+        }
+
+        // With stdin drained, overdue timer fires next before non-stdin events.
+        let next =
+            select_next_client_event(&mut stdin_rx, &mut stdin_open, &mut event_rx, overdue).await;
+        assert!(matches!(next, ClientLoopEvent::Timer));
+    });
+}
+

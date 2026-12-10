@@ -70,12 +70,10 @@ pub(super) async fn run_client_loop(
         cell_height_px: initial_cell_height_px,
         pixel_geometry_exact: initial_pixel_geometry_exact,
     };
-    // Windows console draining remains independent of server-frame backpressure.
+    // Stdin stays on its own high-priority channel so keyboard input is never
+    // blocked behind server frames or overdue timer ticks.
     let (event_tx, mut event_rx) = crate::utils::perf::queue::channel::<ClientLoopEvent>(256);
-    #[cfg(windows)]
     let (stdin_tx, mut stdin_rx) = crate::utils::perf::queue::channel::<ClientLoopEvent>(256);
-    #[cfg(unix)]
-    let stdin_tx = event_tx.clone();
     let mut driver = start_client_loop(
         initial,
         geometry,
@@ -87,8 +85,12 @@ pub(super) async fn run_client_loop(
     )?;
     let _output_route = driver.state.output.route();
     let mut client_timer = timer::ClientLoopTimer::new();
-    #[cfg(windows)]
     let mut stdin_open = true;
+    // Cap consecutive stdin-priority turns when a timer is already overdue so
+    // an endless stdin stream (e.g. massive paste) cannot starve timers.
+    const MAX_CONSECUTIVE_STDIN_WHEN_TIMER_DUE: usize = 8;
+    let mut consecutive_stdin = 0usize;
+    let mut deferred_stdin: Option<ClientLoopEvent> = None;
     while !should_quit.load(Ordering::Acquire) {
         let timer_delay = driver
             .state
@@ -101,28 +103,29 @@ pub(super) async fn run_client_loop(
         if let Some(settle) = driver.resize_settle_deadline {
             timer_deadline = timer_deadline.min(settle);
         }
-        let event = {
-            #[cfg(windows)]
-            {
-                tokio::select! {
-                    _ = tokio::time::sleep_until(timer_deadline.into()) => ClientLoopEvent::Timer,
-                    ev = stdin_rx.recv(), if stdin_open => match ev {
-                        Some(event) => event,
-                        None => {
-                            stdin_open = false;
-                            ClientLoopEvent::Timer
-                        }
-                    },
-                    ev = event_rx.recv() => ev.unwrap_or(ClientLoopEvent::Timer),
-                }
-            }
-            #[cfg(unix)]
-            {
-                tokio::select! {
-                    biased;
-                    _ = tokio::time::sleep_until(timer_deadline.into()) => ClientLoopEvent::Timer,
-                    ev = event_rx.recv() => ev.unwrap_or(ClientLoopEvent::Timer),
-                }
+        let now_before_select = std::time::Instant::now();
+        let timer_starved = consecutive_stdin >= MAX_CONSECUTIVE_STDIN_WHEN_TIMER_DUE
+            && now_before_select >= timer_deadline;
+        let event = if timer_starved {
+            consecutive_stdin = 0;
+            ClientLoopEvent::Timer
+        } else if let Some(queued) = deferred_stdin.take() {
+            consecutive_stdin += 1;
+            queued
+        } else {
+            let selected = select_next_client_event(
+                &mut stdin_rx,
+                &mut stdin_open,
+                &mut event_rx,
+                timer_deadline,
+            )
+            .await;
+            if is_stdin_event(&selected) {
+                consecutive_stdin += 1;
+                coalesce_stdin_burst(selected, &mut stdin_rx, &mut deferred_stdin)
+            } else {
+                consecutive_stdin = 0;
+                selected
             }
         };
 
@@ -130,7 +133,7 @@ pub(super) async fn run_client_loop(
         if matches!(event, ClientLoopEvent::Timer) {
             perf::TIMER_LAG.record(now.saturating_duration_since(timer_deadline));
         }
-        perf::EVENT_QUEUE.observe(event_rx.len() as u64);
+        perf::EVENT_QUEUE.observe((event_rx.len() + stdin_rx.len()) as u64);
         let _busy = perf::UI_LOOP.enter(perf::event_stage(&event));
         match driver.handle_event(event, now, &mut client_timer) {
             Ok(true) => return Ok(()),
@@ -142,6 +145,77 @@ pub(super) async fn run_client_loop(
     let _ = write_to_server(&mut driver.write_stream, &ClientMessage::Detach);
     let _ = crate::client::host_terminal::output::stdout().flush();
     Ok(())
+}
+
+async fn select_next_client_event(
+    stdin_rx: &mut crate::utils::perf::queue::Receiver<ClientLoopEvent>,
+    stdin_open: &mut bool,
+    event_rx: &mut crate::utils::perf::queue::Receiver<ClientLoopEvent>,
+    timer_deadline: std::time::Instant,
+) -> ClientLoopEvent {
+    tokio::select! {
+        biased;
+        ev = stdin_rx.recv(), if *stdin_open => match ev {
+            Some(event) => event,
+            None => {
+                *stdin_open = false;
+                ClientLoopEvent::Timer
+            }
+        },
+        _ = tokio::time::sleep_until(timer_deadline.into()) => ClientLoopEvent::Timer,
+        ev = event_rx.recv() => ev.unwrap_or(ClientLoopEvent::Timer),
+    }
+}
+
+fn is_stdin_event(event: &ClientLoopEvent) -> bool {
+    match event {
+        #[cfg(unix)]
+        ClientLoopEvent::StdinInput(_) | ClientLoopEvent::PixelMouse(_, _) => true,
+        #[cfg(windows)]
+        ClientLoopEvent::StdinEvents(_) => true,
+        _ => false,
+    }
+}
+
+/// Coalesces immediately-ready consecutive stdin events into one batch so a
+/// fast typing burst composes a single frame instead of one frame per byte.
+fn coalesce_stdin_burst(
+    first: ClientLoopEvent,
+    stdin_rx: &mut crate::utils::perf::queue::Receiver<ClientLoopEvent>,
+    deferred: &mut Option<ClientLoopEvent>,
+) -> ClientLoopEvent {
+    const MAX_COALESCED_CHUNKS: usize = 64;
+    match first {
+        #[cfg(unix)]
+        ClientLoopEvent::StdinInput(mut bytes) => {
+            for _ in 0..MAX_COALESCED_CHUNKS {
+                match stdin_rx.try_recv() {
+                    Ok(ClientLoopEvent::StdinInput(more)) => bytes.extend_from_slice(&more),
+                    Ok(other) => {
+                        *deferred = Some(other);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            ClientLoopEvent::StdinInput(bytes)
+        }
+        #[cfg(windows)]
+        ClientLoopEvent::StdinEvents(mut events) => {
+            for _ in 0..MAX_COALESCED_CHUNKS {
+                match stdin_rx.try_recv() {
+                    Ok(ClientLoopEvent::StdinEvents(more)) => events.extend(more),
+                    Ok(other) => {
+                        *deferred = Some(other);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            ClientLoopEvent::StdinEvents(events)
+        }
+        other => other,
+    }
 }
 
 #[derive(Clone, Copy)]
