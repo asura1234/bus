@@ -127,18 +127,22 @@ fn pwd_edits_completes_with_mouse_and_expands_tilde_on_add() {
 }
 
 #[test]
-fn invalid_pwd_closes_and_reports_failure_in_the_room() {
+fn invalid_pwd_stays_inline_without_creating_a_provisional_agent() {
     let session = Session::start("add-bad");
     form(&session, "bad-pwd", "claude", "~/missing");
     session.ok(&["press", "Enter"]);
-    assert!(!screen(&session).contains(FORM));
     session.ok(&["wait", "--text", "Agent PWD", "--timeout", "2s"]);
-    assert!(screen(&session).contains("bad-pwd"));
+    assert!(screen(&session).contains(FORM));
+    session.ok(&["press", "Esc"]);
+    let after = screen(&session);
+    assert!(!after.contains(FORM), "{after}");
+    assert!(!after.contains("bad-pwd"), "{after}");
+    assert!(!after.contains("Could not add"), "{after}");
     no_agent(&session, "bad-pwd");
 }
 
 #[test]
-fn unavailable_provider_closes_and_reports_failure_in_the_room() {
+fn unavailable_provider_closes_reports_failure_and_dismisses_via_sidebar_delete() {
     let session = Session::hold(session_name("add-miss"));
     let (code, status) = parse(tui_raw(
         &session.0,
@@ -163,6 +167,23 @@ fn unavailable_provider_closes_and_reports_failure_in_the_room() {
         "--timeout",
         "3s",
     ]);
+    let failed = screen(&session);
+    assert!(failed.contains("Unavailable ×"), "{failed}");
+    no_agent(&session, "missing-provider");
+
+    session.ok(&["click", "--hit", "delete-agent:missing-provider"]);
+    session.ok(&[
+        "wait",
+        "--text",
+        "Could not add missing-provider",
+        "--gone",
+        "--timeout",
+        "2s",
+    ]);
+    let after = screen(&session);
+    assert!(!after.contains("Delete agent"), "{after}");
+    assert!(!after.contains("Unavailable ×"), "{after}");
+    assert!(!after.contains("missing-pro"), "{after}");
     no_agent(&session, "missing-provider");
 }
 
@@ -187,6 +208,63 @@ fn slow_add_closes_immediately_and_keeps_the_room_editable() {
     assert!(immediate.contains("Launching"), "{immediate}");
     assert!(editing.contains("draft during startup"), "{editing}");
     assert!(screen(&session).contains("draft during startup"));
+}
+
+#[test]
+fn master_invalid_pwd_and_duplicate_name_stay_inline() {
+    let session = Session::start("add-mst");
+    let pwd = home(&session);
+    let (code, reply) = parse(scratch_bus(
+        &session,
+        &[
+            "agent",
+            "add",
+            "--room",
+            "bus",
+            "--name",
+            "existing-worker",
+            "--provider",
+            "claude",
+            "--pwd",
+            pwd.to_str().unwrap(),
+        ],
+    ));
+    assert_eq!(code, 0, "{reply}");
+    session.ok(&["click", "--hit", "room:MASTER"]);
+    session.ok(&["wait", "--text", "# MASTER", "--timeout", "2s"]);
+    let fill_master = |name: &str, pwd: &str| {
+        session.ok(&["click", "--hit", "new-agent"]);
+        session.ok(&["wait", "--text", "Orchestrates room", "--timeout", "2s"]);
+        session.ok(&["type", name]);
+        session.ok(&["press", "Tab"]);
+        session.ok(&["wait", "--text", "Claude Code", "--timeout", "2s"]);
+        session.ok(&["press", "Enter"]);
+        session.ok(&["press", "Ctrl+a"]);
+        session.ok(&["press", "Ctrl+k"]);
+        session.ok(&["type", pwd]);
+    };
+    fill_master("bad-orch", "~/no-such-dir");
+    session.ok(&["click", "--hit", "add"]);
+    session.ok(&["wait", "--text", "Agent PWD", "--timeout", "2s"]);
+    assert!(screen(&session).contains(FORM));
+    session.ok(&["press", "Esc"]);
+    let after = screen(&session);
+    assert!(!after.contains("bad-orch"), "{after}");
+    assert!(!after.contains("Unavailable"), "{after}");
+    no_agent(&session, "bad-orch");
+
+    fill_master("existing-worker", "~/");
+    session.ok(&["click", "--hit", "add"]);
+    session.ok(&[
+        "wait",
+        "--text",
+        "is already used by agent",
+        "--timeout",
+        "2s",
+    ]);
+    assert!(screen(&session).contains(FORM));
+    session.ok(&["press", "Esc"]);
+    assert_eq!(bus_state(&session)["agents"].as_array().unwrap().len(), 1);
 }
 
 #[test]
