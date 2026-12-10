@@ -86,9 +86,6 @@ pub(super) async fn run_client_loop(
     let _output_route = driver.state.output.route();
     let mut client_timer = timer::ClientLoopTimer::new();
     let mut stdin_open = true;
-    // Cap consecutive stdin-priority turns when a timer is already overdue so
-    // an endless stdin stream (e.g. massive paste) cannot starve timers.
-    const MAX_CONSECUTIVE_STDIN_WHEN_TIMER_DUE: usize = 8;
     let mut consecutive_stdin = 0usize;
     let mut deferred_stdin: Option<ClientLoopEvent> = None;
     while !should_quit.load(Ordering::Acquire) {
@@ -103,31 +100,15 @@ pub(super) async fn run_client_loop(
         if let Some(settle) = driver.resize_settle_deadline {
             timer_deadline = timer_deadline.min(settle);
         }
-        let now_before_select = std::time::Instant::now();
-        let timer_starved = consecutive_stdin >= MAX_CONSECUTIVE_STDIN_WHEN_TIMER_DUE
-            && now_before_select >= timer_deadline;
-        let event = if timer_starved {
-            consecutive_stdin = 0;
-            ClientLoopEvent::Timer
-        } else if let Some(queued) = deferred_stdin.take() {
-            consecutive_stdin += 1;
-            queued
-        } else {
-            let selected = select_next_client_event(
-                &mut stdin_rx,
-                &mut stdin_open,
-                &mut event_rx,
-                timer_deadline,
-            )
-            .await;
-            if is_stdin_event(&selected) {
-                consecutive_stdin += 1;
-                coalesce_stdin_burst(selected, &mut stdin_rx, &mut deferred_stdin)
-            } else {
-                consecutive_stdin = 0;
-                selected
-            }
-        };
+        let event = next_stdin_or_select(
+            &mut deferred_stdin,
+            &mut stdin_rx,
+            &mut stdin_open,
+            &mut event_rx,
+            timer_deadline,
+            &mut consecutive_stdin,
+        )
+        .await;
 
         let now = std::time::Instant::now();
         if matches!(event, ClientLoopEvent::Timer) {
@@ -147,13 +128,55 @@ pub(super) async fn run_client_loop(
     Ok(())
 }
 
+async fn next_stdin_or_select(
+    deferred_stdin: &mut Option<ClientLoopEvent>,
+    stdin_rx: &mut crate::utils::perf::queue::Receiver<ClientLoopEvent>,
+    stdin_open: &mut bool,
+    event_rx: &mut crate::utils::perf::queue::Receiver<ClientLoopEvent>,
+    timer_deadline: std::time::Instant,
+    consecutive_stdin: &mut usize,
+) -> ClientLoopEvent {
+    const MAX_CONSECUTIVE_STDIN_TURNS: usize = 8;
+    if *consecutive_stdin < MAX_CONSECUTIVE_STDIN_TURNS {
+        if let Some(queued) = deferred_stdin.take() {
+            *consecutive_stdin += 1;
+            return queued;
+        }
+    }
+    let selected = select_next_client_event(
+        stdin_rx,
+        stdin_open,
+        event_rx,
+        timer_deadline,
+        consecutive_stdin,
+    )
+    .await;
+    if is_stdin_event(&selected) {
+        coalesce_stdin_burst(selected, stdin_rx, deferred_stdin)
+    } else {
+        selected
+    }
+}
+
 async fn select_next_client_event(
     stdin_rx: &mut crate::utils::perf::queue::Receiver<ClientLoopEvent>,
     stdin_open: &mut bool,
     event_rx: &mut crate::utils::perf::queue::Receiver<ClientLoopEvent>,
     timer_deadline: std::time::Instant,
+    consecutive_stdin: &mut usize,
 ) -> ClientLoopEvent {
-    tokio::select! {
+    const MAX_CONSECUTIVE_STDIN_TURNS: usize = 8;
+    if *consecutive_stdin >= MAX_CONSECUTIVE_STDIN_TURNS {
+        if let Ok(non_stdin) = event_rx.try_recv() {
+            *consecutive_stdin = 0;
+            return non_stdin;
+        }
+        if std::time::Instant::now() >= timer_deadline {
+            *consecutive_stdin = 0;
+            return ClientLoopEvent::Timer;
+        }
+    }
+    let event = tokio::select! {
         biased;
         ev = stdin_rx.recv(), if *stdin_open => match ev {
             Some(event) => event,
@@ -164,13 +187,21 @@ async fn select_next_client_event(
         },
         _ = tokio::time::sleep_until(timer_deadline.into()) => ClientLoopEvent::Timer,
         ev = event_rx.recv() => ev.unwrap_or(ClientLoopEvent::Timer),
+    };
+    if is_stdin_event(&event) {
+        *consecutive_stdin += 1;
+    } else {
+        *consecutive_stdin = 0;
     }
+    event
 }
 
 fn is_stdin_event(event: &ClientLoopEvent) -> bool {
     match event {
         #[cfg(unix)]
-        ClientLoopEvent::StdinInput(_) | ClientLoopEvent::PixelMouse(_, _) => true,
+        ClientLoopEvent::StdinInput(_)
+        | ClientLoopEvent::StdinInputFrames(_)
+        | ClientLoopEvent::PixelMouse(_, _) => true,
         #[cfg(windows)]
         ClientLoopEvent::StdinEvents(_) => true,
         _ => false,
@@ -179,6 +210,8 @@ fn is_stdin_event(event: &ClientLoopEvent) -> bool {
 
 /// Coalesces immediately-ready consecutive stdin events into one batch so a
 /// fast typing burst composes a single frame instead of one frame per byte.
+/// On Unix, each already-framed byte chunk stays separate so a timed-out
+/// Escape frame never merges with the next key into an Alt shortcut.
 fn coalesce_stdin_burst(
     first: ClientLoopEvent,
     stdin_rx: &mut crate::utils::perf::queue::Receiver<ClientLoopEvent>,
@@ -187,10 +220,11 @@ fn coalesce_stdin_burst(
     const MAX_COALESCED_CHUNKS: usize = 64;
     match first {
         #[cfg(unix)]
-        ClientLoopEvent::StdinInput(mut bytes) => {
+        ClientLoopEvent::StdinInput(first_chunk) => {
+            let mut frames = vec![first_chunk];
             for _ in 0..MAX_COALESCED_CHUNKS {
                 match stdin_rx.try_recv() {
-                    Ok(ClientLoopEvent::StdinInput(more)) => bytes.extend_from_slice(&more),
+                    Ok(ClientLoopEvent::StdinInput(more)) => frames.push(more),
                     Ok(other) => {
                         *deferred = Some(other);
                         break;
@@ -198,7 +232,11 @@ fn coalesce_stdin_burst(
                     Err(_) => break,
                 }
             }
-            ClientLoopEvent::StdinInput(bytes)
+            if frames.len() == 1 {
+                ClientLoopEvent::StdinInput(frames.pop().unwrap_or_default())
+            } else {
+                ClientLoopEvent::StdinInputFrames(frames)
+            }
         }
         #[cfg(windows)]
         ClientLoopEvent::StdinEvents(mut events) => {
@@ -442,13 +480,28 @@ impl ClientLoopDriver {
         match event {
             #[cfg(unix)]
             ClientLoopEvent::StdinInput(data) => {
+                let events = crate::protocol::keys::host::parse_raw_input_bytes_sync(&data);
                 if self.state.shell.is_some() && self.will_query_host_cell_size {
-                    let events = crate::protocol::keys::host::parse_raw_input_bytes_sync(&data);
                     if let Some((width_px, height_px)) = reported_cell_size_from_events(&events) {
                         store_reported_cell_size(&self.reported_cell_size, width_px, height_px);
                     }
                 }
-                return self.apply_shell_input(|shell| shell.handle_input_bytes(&data));
+                return self.apply_shell_input(|shell| shell.handle_raw_events(events));
+            }
+            #[cfg(unix)]
+            ClientLoopEvent::StdinInputFrames(frames) => {
+                let mut events = Vec::new();
+                for frame in &frames {
+                    events.extend(crate::protocol::keys::host::parse_raw_input_bytes_sync(
+                        frame,
+                    ));
+                }
+                if self.state.shell.is_some() && self.will_query_host_cell_size {
+                    if let Some((width_px, height_px)) = reported_cell_size_from_events(&events) {
+                        store_reported_cell_size(&self.reported_cell_size, width_px, height_px);
+                    }
+                }
+                return self.apply_shell_input(|shell| shell.handle_raw_events(events));
             }
             #[cfg(unix)]
             ClientLoopEvent::PixelMouse(data, geometry) => {
