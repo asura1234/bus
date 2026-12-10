@@ -368,6 +368,15 @@ fn input_with_cursor(kind: AgentKind, screen: &str, cursor: Option<(u16, u16)>) 
     input_since_launch(kind, screen, cursor, false)
 }
 
+fn before_shortcuts_footer(kind: AgentKind, rows: &[String]) -> &[String] {
+    match kind {
+        AgentKind::Codex => {
+            &rows[..crate::agents::codex_shortcuts_footer(rows).unwrap_or(rows.len())]
+        }
+        _ => rows,
+    }
+}
+
 fn input_since_launch(
     kind: AgentKind,
     screen: &str,
@@ -401,6 +410,7 @@ fn input_since_launch(
             }
         })
         .collect();
+    let lines = before_shortcuts_footer(kind, &lines);
     // Cursor 2026.10.14 has a shaded box; older builds have half-block borders.
     let markers: &[char] = match kind {
         AgentKind::Claude => &['❯'],
@@ -415,7 +425,7 @@ fn input_since_launch(
         .then_some(index)
     });
     let background_box = (kind == AgentKind::Cursor)
-        .then(|| cursor_background_composer(&styled, &lines))
+        .then(|| cursor_background_composer(&styled, lines))
         .flatten()
         // A later legacy prompt wins over older shaded history. A marker
         // inside this box is a continuation, so keep the box's first row.

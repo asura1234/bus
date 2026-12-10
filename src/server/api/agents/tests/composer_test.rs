@@ -1,6 +1,23 @@
 use super::*;
 
 #[test]
+fn codex_0_166_shortcuts_footer_is_outside_the_empty_or_typed_composer() {
+    let captured =
+        include_str!("../../../../../tests/fixtures/codex-startup/empty-footer-0.166.txt");
+    assert_eq!(
+        observe(AgentKind::Codex, captured, "next"),
+        InputObservation::Empty
+    );
+    let shortcuts = captured.lines().last().unwrap();
+    let compact = format!("› Ask Codex to do anything\n{shortcuts}\n");
+    assert_eq!(input(AgentKind::Codex, &compact).as_deref(), Some(""));
+
+    let draft = "first line\n← for agents · ? for shortcuts\nlast line";
+    let frame = compact.replace("Ask Codex to do anything", draft);
+    assert_eq!(input(AgentKind::Codex, &frame).as_deref(), Some(draft));
+}
+
+#[test]
 fn claude_completed_mixed_caption_read_accepts_a_collapsed_text_chip() {
     let expected = format!(
         "[Bus message 5 from you]\nfrom bus\nDialog screenshot: /tmp/a.png\n\"/tmp/b.jpg\"\n{}",

@@ -632,6 +632,7 @@ fn invisible_content(kind: AgentKind, screen: &str, cursor: Option<(u16, u16)>) 
                 .collect()
         })
         .collect();
+    let lines = super::before_shortcuts_footer(kind, &lines);
     let Some((row, offset)) = lines.iter().enumerate().rev().find_map(|(row, line)| {
         line.char_indices()
             .find(|(_, c)| markers.contains(c))

@@ -5,6 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 CLI = Path(__file__).resolve().parents[1] / "agent_stats.py"
 
 
@@ -28,7 +30,8 @@ def test_validate_rejects_unrecognized_and_untrusted_records(tmp_path):
         assert "invalid" in result.stderr.lower()
 
 
-def test_assignment_captures_identity_model_and_is_idempotent(tmp_path):
+@pytest.mark.parametrize("model", ["GPT-6.1-Sol xhigh", "GPT-6.2-Astra max", "gpt-6.2-astra max"])
+def test_assignment_captures_identity_model_and_is_idempotent(tmp_path, model):
     state = {
         "ok": True,
         "result": {
@@ -58,7 +61,7 @@ def test_assignment_captures_identity_model_and_is_idempotent(tmp_path):
         "result": {
             "agent_id": 2,
             "runtime": {"launch_id": "launch-a", "session_verified": True},
-            "text": "Some task mentions Claude Opus 99\n  GPT-6.1-Sol xhigh · ~/work/bus · Task title\n",
+            "text": f"Some task mentions Claude Opus 99\n  {model} · ~/work/bus · Task title\n",
         },
     }
     pane_path = tmp_path / "pane.json"
@@ -100,7 +103,7 @@ def test_assignment_captures_identity_model_and_is_idempotent(tmp_path):
         "id": "2",
         "name": "author",
         "provider": "codex",
-        "model": "GPT-6.1-Sol xhigh",
+        "model": model,
     }
     assert rec["orchestrator"]["model"] == "unknown"
     assert rec["data"]["message_id"] == 81

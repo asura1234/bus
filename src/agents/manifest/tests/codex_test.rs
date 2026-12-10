@@ -300,6 +300,47 @@ fn startup_readiness_accepts_a_bare_composer_but_preserves_a_typed_draft() {
 }
 
 #[test]
+fn codex_0_166_startup_footer_overrides_only_the_bootstrap_spinner() {
+    let captured = include_str!("../../../../tests/fixtures/codex-startup/empty-footer-0.166.txt");
+    let codex = AgentKind::Codex;
+    let loaded = bundled_loaded_manifest(codex, bundled_manifest(codex).unwrap());
+    let spinner = DetectionInput {
+        screen: captured,
+        osc_title: "⠦ libtv-desktop",
+        osc_progress: "",
+    };
+    for screen in [captured.to_owned(), captured.replace("GPT-", "gpt-")] {
+        let input = DetectionInput {
+            screen: &screen,
+            ..spinner
+        };
+        assert_eq!(
+            matched_manifest_rule(input, &loaded, true, None).map(|rule| rule.id.as_str()),
+            Some("startup_prompt_idle"),
+            "{screen}"
+        );
+        let result = evaluate_loaded_manifest(input, &loaded, true);
+        assert_eq!(result.state, AgentState::Idle);
+        assert!(result.visible_idle);
+    }
+    for screen in [
+        format!("• Working (4s • esc to interrupt)\n\n{captured}"),
+        captured.replace(" · ? for shortcuts", ""),
+    ] {
+        let result = evaluate_loaded_manifest(
+            DetectionInput {
+                screen: &screen,
+                ..spinner
+            },
+            &loaded,
+            true,
+        );
+        assert_eq!(result.state, AgentState::Working, "{screen}");
+        assert!(!result.visible_idle, "{screen}");
+    }
+}
+
+#[test]
 fn codex_captured_0_164_footer_confirms_startup_and_preserves_negative_controls() {
     let _guard = crate::utils::config::test_config_env_lock().lock().unwrap();
     // Captured from the real v0.164.0 launch that failed STAFF-01. The blank

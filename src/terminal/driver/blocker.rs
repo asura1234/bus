@@ -114,8 +114,11 @@ pub(crate) fn editable_composer_region(rows: &[String]) -> Option<Range<usize>> 
     // with a real frame counts: a border on the previous row and a border
     // after it, or a footer that actually closes the composer. A draft row
     // that merely shares a footer prefix is not that closer.
+    let codex_shortcuts = crate::agents::codex_shortcuts_footer(rows);
     let chrome_after = |start: usize| -> Option<usize> {
-        (start + 1..rows.len()).find(|&index| {
+        let shortcuts = codex_shortcuts.filter(|_| plain(&rows[start]).starts_with('›'));
+        let end = shortcuts.unwrap_or(rows.len());
+        let closer = (start + 1..end).find(|&index| {
             let row = plain(&rows[index]);
             if border(row) {
                 return true;
@@ -123,7 +126,7 @@ pub(crate) fn editable_composer_region(rows: &[String]) -> Option<Range<usize>> 
             if !footer(row) {
                 return false;
             }
-            let later_border = (index + 1..rows.len()).find(|&later| border(plain(&rows[later])));
+            let later_border = (index + 1..end).find(|&later| border(plain(&rows[later])));
             if let Some(border_at) = later_border {
                 let only_chrome = (index + 1..border_at).all(|later| {
                     let later = plain(&rows[later]);
@@ -133,11 +136,12 @@ pub(crate) fn editable_composer_region(rows: &[String]) -> Option<Range<usize>> 
                     return false;
                 }
             }
-            (index + 1..rows.len()).all(|later| {
+            (index + 1..end).all(|later| {
                 let later = plain(&rows[later]);
                 later.is_empty() || border(later) || footer(later)
             })
-        })
+        });
+        closer.or(shortcuts)
     };
     let start = (0..rows.len()).rev().find(|&start| {
         if !plain(&rows[start]).starts_with(['❯', '›', '>', '→']) {
@@ -156,7 +160,7 @@ pub(crate) fn editable_composer_region(rows: &[String]) -> Option<Range<usize>> 
         let framed = start > 0
             && (border(plain(&rows[start - 1])) || agy_padded_top)
             && border(plain(&rows[end]));
-        framed || footer(plain(&rows[end]))
+        framed || !border(plain(&rows[end]))
     })?;
     let end = chrome_after(start)?;
     Some(start..end.saturating_add(1))
