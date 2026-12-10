@@ -162,6 +162,18 @@ impl BusUi {
         };
         self.pending
             .retain(|pending| pending.enqueued || !target_removed(&pending.command));
+        let pending = &self.pending;
+        self.dismissed_agent_creations.retain(|&cmd_id, entry| {
+            if entry.agent.is_some_and(agent_removed) || room_removed(entry.room) {
+                let add_pending = pending.iter().any(|pending| pending.id == cmd_id);
+                let delete_pending = entry
+                    .delete_command_id
+                    .is_some_and(|id| pending.iter().any(|pending| pending.id == id));
+                add_pending || delete_pending
+            } else {
+                true
+            }
+        });
         self.failed
             .retain(|pending| !target_removed(&pending.command));
         self.submissions
@@ -188,6 +200,7 @@ impl BusUi {
                 self.queue(BusCommand::SelectRoom(room), Effect::None);
             }
         }
+        self.flush_deferred_agent_creations();
     }
 }
 

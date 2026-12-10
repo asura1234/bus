@@ -46,7 +46,7 @@ impl BusUi {
         }
     }
 
-    fn hit_name(&self, action: &Action) -> String {
+    pub(in crate::client::rooms) fn hit_name(&self, action: &Action) -> String {
         let file = |path: &std::path::Path| {
             path.file_name().map_or_else(
                 || path.display().to_string(),
@@ -67,6 +67,12 @@ impl BusUi {
             Action::Agent(id) => format!("agent:{}", self.agent_name(*id)),
             Action::NewRoom => "new-room".into(),
             Action::ReviewAgentSetup(id) => format!("review-agent-setup:{id}"),
+            Action::DismissProvisionalAgent(id) => format!(
+                "delete-agent:{}",
+                self.agent_creations
+                    .get(id)
+                    .map_or_else(|| id.to_string(), |creation| creation.name.clone())
+            ),
             Action::NewAgent => "new-agent".into(),
             Action::ScrollFiles(up) => format!("scroll-files:{}", way(*up)),
             Action::Composer => "composer".into(),

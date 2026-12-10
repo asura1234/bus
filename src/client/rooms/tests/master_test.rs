@@ -527,7 +527,7 @@ fn adding_an_agent_in_master_asks_which_unorchestrated_room_it_orchestrates() {
 
     if let Some(forms::Form::Agent { name, cwd, .. }) = &mut ui.form {
         name.insert("cursor-orch");
-        *cwd = editor::Editor::new("/repo".into());
+        *cwd = editor::Editor::new(std::env::temp_dir().to_string_lossy().into_owned());
     }
     ui.action(render::Action::Provider(Provider::Cursor));
     ui.action(render::Action::Add);
@@ -644,13 +644,14 @@ fn the_master_agent_form_prefills_the_prompt_and_refills_it_until_edited() {
 #[test]
 fn enter_adds_a_prompt_line_and_ctrl_enter_adds_the_orchestrator_with_it() {
     let (mut ui, master, _, other, _) = master_fixture();
+    let valid_pwd = std::env::temp_dir().to_string_lossy().into_owned();
     ui.open_room(master);
     ui.action(render::Action::NewAgent);
     typed(&mut ui, "orch");
     ui.action(render::Action::Orchestrates);
     ui.action(render::Action::Provider(Provider::ClaudeCode));
     if let Some(forms::Form::Agent { cwd, args, .. }) = &mut ui.form {
-        *cwd = editor::Editor::new("/repo".into());
+        *cwd = editor::Editor::new(valid_pwd.clone());
         **args = editor::Editor::new("--model sonnet".into());
     }
     ui.action(render::Action::Field(forms::PROMPT_FIELD));
@@ -666,7 +667,7 @@ fn enter_adds_a_prompt_line_and_ctrl_enter_adds_the_orchestrator_with_it() {
     assert!(ui.pending.iter().any(|p| matches!(
         &p.command,
         BusCommand::AddOrchestrator(input, spec)
-            if input.cwd == "/repo"
+            if input.cwd == valid_pwd
                 && input.extra_args == "--model sonnet"
                 && input.provider == Provider::ClaudeCode
                 && spec.room == other
@@ -1088,8 +1089,9 @@ fn master_and_work_room_forms_offer_codex_and_submit_its_role() {
         })
     ));
     ui.action(render::Action::Provider(Provider::Codex));
+    let valid_pwd = std::env::temp_dir().to_string_lossy().into_owned();
     if let Some(forms::Form::Agent { cwd, .. }) = &mut ui.form {
-        *cwd = editor::Editor::new("/repo".into());
+        *cwd = editor::Editor::new(valid_pwd.clone());
     }
     key(&mut ui, KeyCode::Enter, KeyModifiers::CONTROL);
     assert!(ui.error.is_none(), "{:?}", ui.error);
@@ -1122,7 +1124,7 @@ fn master_and_work_room_forms_offer_codex_and_submit_its_role() {
     );
     ui.action(render::Action::Provider(Provider::Codex));
     if let Some(forms::Form::Agent { cwd, args, .. }) = &mut ui.form {
-        *cwd = editor::Editor::new("/repo".into());
+        *cwd = editor::Editor::new(valid_pwd);
         **args = editor::Editor::new("resume 01a10f9e-71ac-79e2-81b2-56f26341e7e4".into());
     }
     key(&mut ui, KeyCode::Enter, KeyModifiers::CONTROL);
@@ -1273,13 +1275,14 @@ fn scrolled_master_sidebar_reaches_its_last_orchestrator_below_the_room_name() {
 #[test]
 fn master_pwd_list_scrolls_with_down_and_enter_submits_the_typed_directory() {
     let (mut ui, master, _, _, _) = master_fixture();
+    let valid_pwd = std::env::temp_dir().to_string_lossy().into_owned();
     ui.open_room(master);
     ui.action(render::Action::NewAgent);
     ui.action(render::Action::Provider(Provider::ClaudeCode));
     ui.action(render::Action::Field(2));
     if let Some(forms::Form::Agent { name, cwd, .. }) = &mut ui.form {
         *name = editor::Editor::new("scroll-orch".into());
-        *cwd = editor::Editor::new("/projects/f".into());
+        *cwd = editor::Editor::new(valid_pwd.clone());
     }
     let paths =
         ["alpha", "bravo", "charlie", "delta", "echo"].map(|leaf| format!("/projects/f-{leaf}"));
@@ -1309,7 +1312,7 @@ fn master_pwd_list_scrolls_with_down_and_enter_submits_the_typed_directory() {
     assert!(ui.pending.iter().any(|p| matches!(
         &p.command,
         BusCommand::AddAgent(input) | BusCommand::AddOrchestrator(input, _)
-            if input.cwd == "/projects/f"
+            if input.cwd == valid_pwd
     )));
 }
 
@@ -1380,4 +1383,38 @@ fn master_sidebar_that_fits_does_not_scroll_an_extra_blank_row() {
         ui.sidebar_scroll, 0,
         "a wheel event must not move a fully visible sidebar"
     );
+}
+
+#[test]
+fn master_form_keeps_invalid_pwd_error_visible_at_compact_terminal_heights() {
+    let (mut ui, master, _, _, _) = master_fixture();
+    ui.open_room(master);
+    ui.action(render::Action::NewAgent);
+    if let Some(forms::Form::Agent {
+        name,
+        provider,
+        cwd,
+        ..
+    }) = &mut ui.form
+    {
+        *name = editor::Editor::new("compact-orch".into());
+        *provider = Some(Provider::ClaudeCode);
+        *cwd = editor::Editor::new("~/does-not-exist-compact-master".into());
+    }
+    ui.pending.clear();
+    ui.action(render::Action::Add);
+    assert!(matches!(ui.form, Some(forms::Form::Agent { field: 2, .. })));
+    assert!(ui.pending.is_empty());
+
+    for (cols, rows) in [(80, 24), (80, 16), (80, 14)] {
+        let screen = room_screen(&mut ui, cols, rows);
+        assert!(
+            screen.contains("Add (Enter)"),
+            "expected Add button visible at {cols}x{rows}:\n{screen}"
+        );
+        assert!(
+            screen.contains("Agent PWD"),
+            "expected PWD validation error visible at {cols}x{rows}:\n{screen}"
+        );
+    }
 }

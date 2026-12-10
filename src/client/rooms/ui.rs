@@ -5,7 +5,7 @@ pub(super) use super::drafts::{
 use super::editor::Editor;
 use super::notices::{command_agent, command_room};
 use super::{
-    agent_creation::AgentCreation,
+    agent_creation::{AgentCreation, DismissedAgentCreation},
     forms::{Form, Rename, Suggestions},
     render::View,
 };
@@ -92,6 +92,9 @@ pub(in crate::client) struct BusUi {
     pub(super) form: Option<Form>,
     pub(super) agent_form_error: Option<String>,
     pub(super) agent_creations: BTreeMap<u64, AgentCreation>,
+    /// Dismissed in-flight launch command IDs awaiting late correlation and
+    /// automatic deletion, retired once their server work settles.
+    pub(super) dismissed_agent_creations: BTreeMap<u64, DismissedAgentCreation>,
     pub(super) form_generation: u64,
     pub(super) deletion: Option<super::deletion::DeleteDialog>,
     pub(super) rename: Option<Rename>,
@@ -216,6 +219,7 @@ impl BusUi {
             form: None,
             agent_form_error: None,
             agent_creations: BTreeMap::new(),
+            dismissed_agent_creations: BTreeMap::new(),
             form_generation: 0,
             deletion: None,
             rename: None,
@@ -441,9 +445,14 @@ impl BusUi {
                 }
             }
             BusEvent::AgentAdded { agent, command_id } => {
-                if self.completion_owns_current_form(command_id) {
+                if !self.receive_agent_added(command_id, agent)
+                    && self.completion_owns_current_form(command_id)
+                {
                     self.open_terminal(agent);
                 }
+            }
+            BusEvent::AgentLaunchFailed { agent, command_id } => {
+                self.receive_agent_launch_failed(command_id, agent);
             }
             BusEvent::TerminalFocused { agent, pane_id }
                 if self.terminal == Some(agent)

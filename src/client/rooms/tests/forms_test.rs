@@ -62,7 +62,7 @@ fn submit_agent_form(ui: &mut BusUi) {
     };
     name.text = "first-agent".into();
     *provider = Some(Provider::ClaudeCode);
-    cwd.text = "/projects/first".into();
+    cwd.text = std::env::temp_dir().to_string_lossy().into_owned();
     key(ui, KeyCode::Enter, KeyModifiers::NONE);
 }
 
@@ -404,6 +404,7 @@ fn external_creation_ack_preserves_a_newer_form_and_rename() {
     ui.rename = Some(forms::Rename {
         target: forms::RenameTarget::Room(room),
         editor: editor::Editor::new("newer-room-name".into()),
+        error: None,
     });
     ui.receive_event(BusEvent::RoomCreated {
         room: created,
@@ -787,6 +788,7 @@ fn help_cancels_same_room_unsent_intent_before_it_can_become_an_agent_prompt() {
 
 #[test]
 fn agent_enter_adds_from_non_model_fields_with_its_own_directory_and_escape_cancels() {
+    let valid_pwd = std::env::temp_dir().to_string_lossy().into_owned();
     for field in [0, 3] {
         let (mut ui, room, _) = fixture();
         ui.form = Some(forms::Form::Agent {
@@ -794,7 +796,7 @@ fn agent_enter_adds_from_non_model_fields_with_its_own_directory_and_escape_canc
             provider: Some(Provider::ClaudeCode),
             provider_cursor: Provider::ClaudeCode,
             provider_choices: forms::provider_choices(false),
-            cwd: editor::Editor::new("/projects/frontend".into()),
+            cwd: editor::Editor::new(valid_pwd.clone()),
             args: Box::new(editor::Editor::new("--model sonnet".into())),
             field,
             orchestrates: None,
@@ -812,7 +814,7 @@ fn agent_enter_adds_from_non_model_fields_with_its_own_directory_and_escape_canc
             .pending
             .iter()
             .any(|p| matches!(&p.command, BusCommand::AddAgent(input)
-            if input.room == room && input.name == "frontend" && input.cwd == "/projects/frontend"
+            if input.room == room && input.name == "frontend" && input.cwd == valid_pwd
             && input.provider == Provider::ClaudeCode && input.extra_args == "--model sonnet")));
         let (mut ui, _, _) = fixture();
         ui.action(render::Action::NewAgent);
@@ -1040,7 +1042,7 @@ fn agent_form_with_open_pwd_suggestions(master: bool) -> BusUi {
         provider: Some(Provider::ClaudeCode),
         provider_cursor: Provider::ClaudeCode,
         provider_choices: forms::provider_choices(master),
-        cwd: editor::Editor::new("/projects/fr".into()),
+        cwd: editor::Editor::new(std::env::temp_dir().to_string_lossy().into_owned()),
         args: Box::new(editor::Editor::new(String::new())),
         field: 2,
         orchestrates: master.then_some(forms::Orchestrates(Some(room))),
@@ -1095,12 +1097,13 @@ fn submitted_launch(ui: &BusUi) -> Option<(String, String)> {
 
 #[test]
 fn tab_moves_agent_form_focus_while_pwd_suggestions_are_open() {
+    let valid_pwd = std::env::temp_dir().to_string_lossy().into_owned();
     for master in [false, true] {
         let mut ui = agent_form_with_open_pwd_suggestions(master);
         key(&mut ui, KeyCode::Tab, KeyModifiers::NONE);
         assert_eq!(
             agent_focus(&ui),
-            (3, 0, "/projects/fr".to_string()),
+            (3, 0, valid_pwd.clone()),
             "Tab must focus Additional launch args; master={master}"
         );
         assert_eq!(submitted_launch(&ui), None);
@@ -1116,7 +1119,7 @@ fn tab_moves_agent_form_focus_while_pwd_suggestions_are_open() {
         key(&mut ui, KeyCode::BackTab, KeyModifiers::SHIFT);
         assert_eq!(
             agent_focus(&ui),
-            (1, 0, "/projects/fr".to_string()),
+            (1, 0, valid_pwd.clone()),
             "Shift+Tab must focus Agent, not the previous suggestion; master={master}"
         );
     }
@@ -1124,6 +1127,7 @@ fn tab_moves_agent_form_focus_while_pwd_suggestions_are_open() {
 
 #[test]
 fn up_and_down_are_the_only_pwd_list_navigation() {
+    let valid_pwd = std::env::temp_dir().to_string_lossy().into_owned();
     for master in [false, true] {
         let mut ui = agent_form_with_open_pwd_suggestions(master);
         key(&mut ui, KeyCode::Down, KeyModifiers::NONE);
@@ -1131,7 +1135,7 @@ fn up_and_down_are_the_only_pwd_list_navigation() {
         key(&mut ui, KeyCode::Down, KeyModifiers::NONE);
         assert_eq!(
             agent_focus(&ui),
-            (2, 2, "/projects/fr".to_string()),
+            (2, 2, valid_pwd.clone()),
             "Down moves the highlight and stops on the last row; master={master}"
         );
         assert_eq!(submitted_launch(&ui), None);
@@ -1141,14 +1145,14 @@ fn up_and_down_are_the_only_pwd_list_navigation() {
         key(&mut ui, KeyCode::Up, KeyModifiers::NONE);
         assert_eq!(
             agent_focus(&ui),
-            (2, 0, "/projects/fr".to_string()),
+            (2, 0, valid_pwd.clone()),
             "Up moves the highlight and stops on the first row; master={master}"
         );
         key(&mut ui, KeyCode::Down, KeyModifiers::NONE);
         key(&mut ui, KeyCode::Tab, KeyModifiers::NONE);
         assert_eq!(
             agent_focus(&ui),
-            (3, 1, "/projects/fr".to_string()),
+            (3, 1, valid_pwd.clone()),
             "Tab must not move the directory highlight; master={master}"
         );
     }
@@ -1156,12 +1160,13 @@ fn up_and_down_are_the_only_pwd_list_navigation() {
 
 #[test]
 fn enter_submits_the_agent_form_from_each_unambiguous_field() {
+    let valid_pwd = std::env::temp_dir().to_string_lossy().into_owned();
     for master in [false, true] {
         let mut ui = agent_form_with_open_pwd_suggestions(master);
         key(&mut ui, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(
             submitted_launch(&ui),
-            Some(("/projects/fr".into(), String::new())),
+            Some((valid_pwd.clone(), String::new())),
             "Enter in PWD must Add the typed directory; master={master}"
         );
         assert!(ui.form.is_none());
@@ -1171,7 +1176,7 @@ fn enter_submits_the_agent_form_from_each_unambiguous_field() {
         key(&mut ui, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(
             submitted_launch(&ui).map(|(cwd, _)| cwd),
-            Some("/projects/fr".into()),
+            Some(valid_pwd.clone()),
             "Enter in Name must Add; master={master}"
         );
 
@@ -1184,7 +1189,7 @@ fn enter_submits_the_agent_form_from_each_unambiguous_field() {
         key(&mut ui, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(
             submitted_launch(&ui),
-            Some(("/projects/fr".into(), "--verbose".into())),
+            Some((valid_pwd.clone(), "--verbose".into())),
             "Enter in Additional launch args must Add; master={master}"
         );
 
@@ -1229,6 +1234,7 @@ fn enter_submits_the_agent_form_from_each_unambiguous_field() {
 #[test]
 fn ctrl_enter_confirms_the_typed_pwd_even_with_directory_suggestions_open() {
     use crate::agents::providers::suggest::PathSuggestion;
+    let valid_pwd = std::env::temp_dir().to_string_lossy().into_owned();
 
     for expanded in [false, true] {
         let (mut ui, room, _) = fixture();
@@ -1237,7 +1243,7 @@ fn ctrl_enter_confirms_the_typed_pwd_even_with_directory_suggestions_open() {
             provider: Some(Provider::ClaudeCode),
             provider_cursor: Provider::ClaudeCode,
             provider_choices: forms::provider_choices(false),
-            cwd: editor::Editor::new("/projects/".into()),
+            cwd: editor::Editor::new(valid_pwd.clone()),
             args: Box::new(editor::Editor::new(String::new())),
             field: 2,
             orchestrates: None,
@@ -1264,7 +1270,7 @@ fn ctrl_enter_confirms_the_typed_pwd_even_with_directory_suggestions_open() {
             });
         assert_eq!(
             submitted,
-            Some((room, "/projects/")),
+            Some((room, valid_pwd.as_str())),
             "Ctrl+Enter confirms the form's typed directory; suggestions open: {expanded}"
         );
     }
@@ -1273,6 +1279,7 @@ fn ctrl_enter_confirms_the_typed_pwd_even_with_directory_suggestions_open() {
 #[test]
 fn master_pwd_suggestions_stay_visible_and_enter_submits_the_typed_directory() {
     let (mut ui, room, _) = fixture();
+    let valid_pwd = std::env::temp_dir().to_string_lossy().into_owned();
     let mut snapshot = (*ui.snapshot).clone();
     let master = snapshot.state.ensure_master_room();
     ui.receive_snapshot(Arc::new(snapshot));
@@ -1282,7 +1289,7 @@ fn master_pwd_suggestions_stay_visible_and_enter_submits_the_typed_directory() {
     ui.action(render::Action::Field(2));
     if let Some(forms::Form::Agent { name, cwd, .. }) = &mut ui.form {
         *name = editor::Editor::new("orchestrator".into());
-        *cwd = editor::Editor::new("/projects/fr".into());
+        *cwd = editor::Editor::new(valid_pwd.clone());
     }
     ui.receive_event(BusEvent::Suggestions {
         query_id: ui.suggestions.query_id,
@@ -1320,7 +1327,7 @@ fn master_pwd_suggestions_stay_visible_and_enter_submits_the_typed_directory() {
     assert!(ui.pending.iter().any(|p| matches!(
         &p.command,
         BusCommand::AddAgent(input) | BusCommand::AddOrchestrator(input, _)
-            if input.cwd == "/projects/fr"
+            if input.cwd == valid_pwd
     )));
     assert_ne!(master, room);
 }
@@ -1328,12 +1335,13 @@ fn master_pwd_suggestions_stay_visible_and_enter_submits_the_typed_directory() {
 #[test]
 fn enter_uses_typed_pwd_when_the_suggestion_list_does_not_fit() {
     let (mut ui, _, _) = fixture();
+    let valid_pwd = std::env::temp_dir().to_string_lossy().into_owned();
     ui.action(render::Action::NewAgent);
     ui.action(render::Action::Provider(Provider::ClaudeCode));
     ui.action(render::Action::Field(2));
     if let Some(forms::Form::Agent { name, cwd, .. }) = &mut ui.form {
         *name = editor::Editor::new("worker".into());
-        *cwd = editor::Editor::new("/projects".into());
+        *cwd = editor::Editor::new(valid_pwd.clone());
     }
     ui.receive_event(BusEvent::Suggestions {
         query_id: ui.suggestions.query_id,
@@ -1346,7 +1354,7 @@ fn enter_uses_typed_pwd_when_the_suggestion_list_does_not_fit() {
     assert!(!screen.contains("/projects/hidden"), "{screen}");
     key(&mut ui, KeyCode::Enter, KeyModifiers::NONE);
     assert!(ui.pending.iter().any(|p| matches!(&p.command,
-        BusCommand::AddAgent(input) if input.cwd == "/projects")));
+        BusCommand::AddAgent(input) if input.cwd == valid_pwd)));
 }
 
 fn form_rows(ui: &mut BusUi, cols: u16, rows: u16) -> Vec<String> {
@@ -1522,11 +1530,12 @@ fn agy_appears_in_worker_form_and_is_omitted_from_master_orchestrator_form() {
 #[test]
 fn async_pwd_rejection_reaches_the_room_and_keeps_its_diagnostic_log() {
     let (mut ui, room, _) = fixture();
+    let valid_pwd = std::env::temp_dir().to_string_lossy().into_owned();
     ui.action(render::Action::NewAgent);
     ui.action(render::Action::Provider(Provider::Codex));
     if let Some(forms::Form::Agent { name, cwd, .. }) = &mut ui.form {
         *name = editor::Editor::new("worker".into());
-        *cwd = editor::Editor::new("/definitely/missing".into());
+        *cwd = editor::Editor::new(valid_pwd.clone());
     }
     ui.action(render::Action::Add);
     let id = ui
@@ -1573,7 +1582,7 @@ fn async_pwd_rejection_reaches_the_room_and_keeps_its_diagnostic_log() {
     );
     assert!(logs.contains("agent=\"worker\""), "{logs}");
     assert!(logs.contains("field=\"pwd\""), "{logs}");
-    assert!(logs.contains("path=\"/definitely/missing\""), "{logs}");
+    assert!(logs.contains(&format!("path={valid_pwd:?}")), "{logs}");
 }
 
 #[test]
@@ -1683,4 +1692,254 @@ fn external_room_ack_preserves_the_form_of_a_rejected_creation() {
         Some(room),
         "an external acknowledgement moved the visible room"
     );
+}
+
+#[test]
+fn add_agent_form_rejects_invalid_pwd_inline_without_creating_provisional_agent() {
+    let (mut ui, room, _) = fixture();
+    let mut snapshot = (*ui.snapshot).clone();
+    let master = snapshot.state.ensure_master_room();
+    ui.receive_snapshot(Arc::new(snapshot));
+
+    let temp_file = std::env::temp_dir().join(format!(
+        "bus-invalid-pwd-file-{}-{}.txt",
+        std::process::id(),
+        crate::utils::time::now_ns()
+    ));
+    std::fs::write(&temp_file, "not a directory").unwrap();
+    let temp_file_str = temp_file.to_string_lossy().into_owned();
+
+    let cases = [
+        ("/definitely/missing/bus-inline-pwd", "cannot be read"),
+        (
+            "relative/path/not-allowed",
+            "must be an absolute path or ~/ path",
+        ),
+        (temp_file_str.as_str(), "must be an existing directory"),
+    ];
+
+    for target_room in [room, master] {
+        for (bad_pwd, expected_error) in cases {
+            ui.open_room(target_room);
+            ui.action(render::Action::NewAgent);
+            ui.action(render::Action::Provider(Provider::Codex));
+            if let Some(forms::Form::Agent { name, cwd, .. }) = &mut ui.form {
+                *name = editor::Editor::new("bad-pwd-agent".into());
+                *cwd = editor::Editor::new(bad_pwd.into());
+            }
+            ui.pending.clear();
+            let capture = crate::utils::logging::test_capture::Capture::default();
+            capture.run(|| ui.action(render::Action::Add));
+
+            assert!(
+                matches!(ui.form, Some(forms::Form::Agent { field: 2, ref name, ref cwd, .. }) if name.text == "bad-pwd-agent" && cwd.text == bad_pwd),
+                "form must stay open with input preserved and PWD focused for {bad_pwd}"
+            );
+            assert!(
+                !ui.pending.iter().any(|pending| matches!(
+                    pending.command,
+                    BusCommand::AddAgent(_) | BusCommand::AddOrchestrator(..)
+                )),
+                "must not submit AddAgent/AddOrchestrator for invalid PWD {bad_pwd}"
+            );
+            assert_eq!(
+                ui.provisional_agents().count(),
+                0,
+                "must not create a provisional agent for invalid PWD {bad_pwd}"
+            );
+            let screen = room_screen(&mut ui, 100, 24);
+            assert!(
+                screen.contains(expected_error),
+                "inline error {expected_error:?} must be visible in 24-row form for room {target_room:?}: {screen}"
+            );
+            let logs = capture.text();
+            assert!(logs.contains("bus.form.validation_failed"), "{logs}");
+            assert!(logs.contains("field=\"pwd\""), "{logs}");
+        }
+    }
+
+    let _ = std::fs::remove_file(&temp_file);
+}
+
+#[test]
+fn add_agent_form_rejects_duplicate_and_reserved_agent_names_inline_without_submitting() {
+    let (mut ui, room, _) = fixture();
+    let mut snapshot = (*ui.snapshot).clone();
+    let other_room = snapshot.state.create_room("other").unwrap();
+    let master = snapshot.state.ensure_master_room();
+    snapshot
+        .state
+        .create_agent(
+            other_room,
+            "cross-room-worker",
+            Provider::Codex,
+            "/project".into(),
+            None,
+        )
+        .unwrap();
+    let mut saved = serde_json::to_value(&snapshot.state).unwrap();
+    saved["bots"] = serde_json::json!({"ci-bot":{"name":"ci-bot","room_id":room}});
+    snapshot.state = serde_json::from_value(saved).unwrap();
+    ui.receive_snapshot(Arc::new(snapshot));
+
+    let valid_pwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let pending_input = crate::messaging::coordinator::agents::AddAgent {
+        room,
+        name: "pending-launch".into(),
+        provider: Provider::Codex,
+        cwd: valid_pwd.clone(),
+        extra_args: String::new(),
+        consent_project_hooks: false,
+    };
+    ui.submit_agent_creation(
+        BusCommand::AddAgent(pending_input.clone()),
+        room,
+        pending_input.name.clone(),
+    );
+    let consent_input = crate::messaging::coordinator::agents::AddAgent {
+        name: "pending-consent".into(),
+        ..pending_input
+    };
+    ui.submit_agent_creation(
+        BusCommand::AddAgent(consent_input.clone()),
+        room,
+        consent_input.name.clone(),
+    );
+    let consent_cmd = ui.creation_origins.back().unwrap().id;
+    ui.form_generation = ui.form_generation.wrapping_add(1);
+    ui.receive_event(BusEvent::SetupRequired {
+        command_id: consent_cmd,
+        input: consent_input,
+        orchestrator: None,
+        notice: crate::agents::providers::launch::SetupNotice {
+            path: "/project/.codex/hooks.json".into(),
+            message: "review hooks".into(),
+        },
+    });
+
+    let duplicate_cases = [
+        ("author", "already used by agent"),
+        ("  author  ", "already used by agent"),
+        ("cross-room-worker", "already used by agent"),
+        ("ci-bot", "already used by bot"),
+        ("you", "reserved"),
+        ("human", "reserved"),
+        ("pending-launch", "already has a pending launch"),
+        ("pending-consent", "already has a pending launch"),
+    ];
+
+    for target_room in [room, master] {
+        for (bad_name, expected_fragment) in duplicate_cases {
+            ui.open_room(target_room);
+            ui.action(render::Action::NewAgent);
+            ui.action(render::Action::Provider(Provider::Codex));
+            if let Some(forms::Form::Agent { name, cwd, .. }) = &mut ui.form {
+                *name = editor::Editor::new(bad_name.into());
+                *cwd = editor::Editor::new(valid_pwd.clone());
+            }
+            ui.pending.clear();
+            let before_creations = ui.agent_creations.len();
+
+            let capture = crate::utils::logging::test_capture::Capture::default();
+            capture.run(|| ui.action(render::Action::Add));
+
+            assert!(
+                matches!(ui.form, Some(forms::Form::Agent { field: 0, .. })),
+                "duplicate name {bad_name:?} must keep form open with Name focused"
+            );
+            assert!(
+                !ui.pending.iter().any(|pending| matches!(
+                    pending.command,
+                    BusCommand::AddAgent(_) | BusCommand::AddOrchestrator(..)
+                )),
+                "duplicate name {bad_name:?} must not submit AddAgent/AddOrchestrator"
+            );
+            assert_eq!(ui.agent_creations.len(), before_creations);
+            let screen = room_screen(&mut ui, 100, 30);
+            assert!(
+                screen.contains(expected_fragment),
+                "expected {expected_fragment:?} for {bad_name:?} in room {target_room:?}: {screen}"
+            );
+            assert!(capture.text().contains("bus.form.validation_failed"));
+        }
+    }
+}
+
+#[test]
+fn inline_agent_rename_rejects_duplicate_or_pending_agent_name() {
+    let (mut ui, room, agent) = fixture();
+    let mut snapshot = (*ui.snapshot).clone();
+    let other_room = snapshot.state.create_room("other").unwrap();
+    snapshot
+        .state
+        .create_agent(
+            other_room,
+            "taken-elsewhere",
+            Provider::Codex,
+            "/project".into(),
+            None,
+        )
+        .unwrap();
+    ui.receive_snapshot(Arc::new(snapshot));
+
+    let pending_input = crate::messaging::coordinator::agents::AddAgent {
+        room,
+        name: "launching-peer".into(),
+        provider: Provider::Codex,
+        cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+        extra_args: String::new(),
+        consent_project_hooks: false,
+    };
+    ui.submit_agent_creation(
+        BusCommand::AddAgent(pending_input.clone()),
+        room,
+        pending_input.name,
+    );
+
+    for (invalid_name, expected_fragment) in [
+        ("taken-elsewhere", "already used by agent"),
+        ("launching-peer", "pending launch"),
+        ("you", "reserved"),
+        ("   ", "Name is required."),
+    ] {
+        ui.start_rename(forms::RenameTarget::Agent(agent));
+        ui.rename.as_mut().unwrap().editor = editor::Editor::new(invalid_name.into());
+        ui.pending.clear();
+        key(&mut ui, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            ui.rename.is_some(),
+            "invalid agent rename {invalid_name:?} must keep inline rename open"
+        );
+        assert!(
+            !ui.pending
+                .iter()
+                .any(|pending| matches!(pending.command, BusCommand::RenameAgent(..))),
+            "invalid agent rename {invalid_name:?} must not queue RenameAgent"
+        );
+        let screen = room_screen(&mut ui, 100, 30);
+        assert!(
+            screen.contains(expected_fragment),
+            "rejected rename {invalid_name:?} must display {expected_fragment:?} inline: {screen}"
+        );
+        // Editing the rename text must clear the stale validation error.
+        key(&mut ui, KeyCode::Char('x'), KeyModifiers::NONE);
+        assert!(ui.rename.as_ref().unwrap().error.is_none());
+        let cleared = room_screen(&mut ui, 100, 30);
+        assert!(
+            !cleared.contains(expected_fragment),
+            "editing after rejection must clear the inline rename error: {cleared}"
+        );
+    }
+
+    for valid_name in ["author", "unique-worker"] {
+        ui.start_rename(forms::RenameTarget::Agent(agent));
+        ui.rename.as_mut().unwrap().editor = editor::Editor::new(valid_name.into());
+        ui.pending.clear();
+        key(&mut ui, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(ui.rename.is_none());
+        assert!(ui.pending.iter().any(|pending| matches!(
+            &pending.command,
+            BusCommand::RenameAgent(id, name) if *id == agent && name == valid_name
+        )));
+    }
 }

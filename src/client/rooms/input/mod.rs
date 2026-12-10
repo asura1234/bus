@@ -590,6 +590,7 @@ impl BusUi {
             Action::NewAgent => self.open_agent_form(),
             Action::ReviewAgentSetup(id) if self.form.is_none() => self.review_agent_setup(id),
             Action::ReviewAgentSetup(_) => {}
+            Action::DismissProvisionalAgent(id) => self.dismiss_provisional_agent(id),
             Action::Orchestrates => self.cycle_orchestrates_setting(),
             Action::Composer => {
                 self.recipient_menu = false;
@@ -685,6 +686,9 @@ impl BusUi {
                 if matches!(self.form, Some(Form::ErrorOrchestrator { .. })) {
                     self.set_form(Form::Settings);
                     return;
+                }
+                if let Some(Form::Consent { command_id, .. }) = self.form {
+                    self.agent_creations.remove(&command_id);
                 }
                 if let Some(room) = self.room {
                     self.open_room(room);

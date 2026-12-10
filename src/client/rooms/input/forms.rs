@@ -76,6 +76,7 @@ impl BusUi {
             self.rename = Some(Rename {
                 target,
                 editor: Editor::new(name),
+                error: None,
             });
         }
     }
@@ -461,10 +462,21 @@ impl BusUi {
             Ok(name) => name,
             Err(error) => {
                 log_rejection("name", &error);
+                if let Some(Form::Agent { field, .. }) = &mut self.form {
+                    *field = 0;
+                }
                 self.agent_form_error = Some(error);
                 return;
             }
         };
+        if let Err(error) = crate::agents::providers::launch::canonical_directory(&cwd.text) {
+            log_rejection("pwd", &error);
+            if let Some(Form::Agent { field, .. }) = &mut self.form {
+                *field = 2;
+            }
+            self.agent_form_error = Some(error);
+            return;
+        }
         let Some(room) = self.room else {
             return;
         };
@@ -523,10 +535,12 @@ impl BusUi {
                 }
             }
             Form::Consent {
+                command_id,
                 mut input,
                 orchestrator,
                 ..
             } => {
+                self.agent_creations.remove(&command_id);
                 input.consent_project_hooks = true;
                 let (room, name) = (input.room, input.name.clone());
                 let command = match orchestrator {

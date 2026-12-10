@@ -83,6 +83,7 @@ impl BusUi {
         let text = normalized.as_deref().unwrap_or(text);
         if let Some(rename) = &mut self.rename {
             rename.editor.insert(text);
+            rename.error = None;
             return;
         }
         if let Some(form) = &mut self.form {
@@ -187,6 +188,28 @@ impl BusUi {
         match code {
             KeyCode::Esc => self.rename = None,
             KeyCode::Enter => {
+                let validation = self.rename.as_ref().and_then(|rename| match rename.target {
+                    RenameTarget::Agent(id) => Some((
+                        id,
+                        rename.editor.text.clone(),
+                        self.validate_agent_name(&rename.editor.text, Some(id)),
+                    )),
+                    RenameTarget::Room(_) => None,
+                });
+                if let Some((id, attempted, Err(error))) = validation {
+                    tracing::warn!(
+                        event = "bus.form.validation_failed",
+                        room_id = ?self.room.map(|room| room.0),
+                        agent_id = id.0,
+                        agent = %attempted,
+                        field = "name",
+                        %error,
+                    );
+                    if let Some(rename) = &mut self.rename {
+                        rename.error = Some(error);
+                    }
+                    return;
+                }
                 if let Some(rename) = self.rename.take() {
                     let cmd = match rename.target {
                         RenameTarget::Room(id) => BusCommand::RenameRoom(id, rename.editor.text),
@@ -204,7 +227,9 @@ impl BusUi {
             }
             _ => {
                 if let Some(rename) = &mut self.rename {
-                    rename.editor.key(code, modifiers);
+                    if rename.editor.key(code, modifiers) {
+                        rename.error = None;
+                    }
                 }
             }
         }

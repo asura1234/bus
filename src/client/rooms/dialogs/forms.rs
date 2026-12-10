@@ -37,6 +37,7 @@ pub(super) enum Form {
     },
     Files(Editor),
     Consent {
+        command_id: u64,
         input: AddAgent,
         orchestrator: Option<OrchestratorSpec>,
         notice: SetupNotice,
@@ -214,4 +215,5 @@ pub(super) enum RenameTarget {
 pub(super) struct Rename {
     pub target: RenameTarget,
     pub editor: Editor,
+    pub error: Option<String>,
 }
