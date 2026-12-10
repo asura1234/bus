@@ -1212,3 +1212,153 @@ async fn claude_interrupt_still_stashes_after_real_developer_typing_following_mo
     assert_eq!(reply["result"]["type"], "agent_prompted", "{reply}");
     assert!(reply["result"].get("discarded_aborted_payload").is_none());
 }
+
+#[tokio::test]
+async fn claude_stashes_mouse_edited_draft_after_middle_button_paste() {
+    use crate::protocol::wire::{ClientMouseButton, ClientMouseKind};
+    assert_mouse_edited_draft_stashed(ClientMouseKind::Down(ClientMouseButton::Middle)).await;
+}
+
+#[tokio::test]
+async fn claude_stashes_mouse_edited_draft_after_right_button_paste() {
+    use crate::protocol::wire::{ClientMouseButton, ClientMouseKind};
+    assert_mouse_edited_draft_stashed(ClientMouseKind::Down(ClientMouseButton::Right)).await;
+}
+
+#[tokio::test]
+async fn claude_stashes_mouse_edited_draft_after_wheel_recalls_history() {
+    assert_mouse_edited_draft_stashed(crate::protocol::wire::ClientMouseKind::ScrollUp).await;
+}
+
+async fn assert_mouse_edited_draft_stashed(gesture: crate::protocol::wire::ClientMouseKind) {
+    use crate::protocol::wire::{ClientMouseKind, ClientMousePosition, ClientPaneInputEvent};
+    let _env = IsolatedDraftEnv::new();
+    let kind = AgentKind::Claude;
+    let first = "[Bus message 71611 from you (room 0)]\nstatus\non\nall\nfour\noriginal\nrequests";
+    let foreign = (0..9)
+        .map(|line| format!("Scratch clipboard line {line}: {}", "example ".repeat(20)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let chip = format!("[Pasted text #12 +{} lines]", foreign.matches('\n').count());
+    let (mut app, mut lead, mut writes) = provider_fixture(kind, true, "");
+    let mut follow = lead.clone();
+    let pane = app.state.workspaces[0].tabs[0].root_pane;
+    let runtime = app.lookup_runtime_sender(0, pane).unwrap();
+    match gesture {
+        ClientMouseKind::Down(_) => {
+            runtime.test_process_pty_bytes(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+        }
+        ClientMouseKind::ScrollUp => {
+            runtime
+                .test_process_pty_bytes(b"\x1b[?1049h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1007h");
+        }
+        _ => unreachable!(),
+    };
+    redraw(&app, kind, "");
+    let Method::AgentPromptIfIdle(params) = &mut lead else {
+        unreachable!()
+    };
+    params.text = first.into();
+    let sent = start(&mut app, lead);
+    assert_eq!(
+        next_write(&mut writes).await,
+        Bytes::from(format!("\x1b[200~{first}\x1b[201~"))
+    );
+    redraw(&app, kind, &first.replace('\n', "\r\n"));
+    assert_eq!(next_write(&mut writes).await.as_ref(), b"\r");
+    redraw(&app, kind, "");
+    assert!(sent.recv_timeout(WAIT).unwrap().contains("agent_prompted"));
+
+    let agent = app.agent_info(0, pane).unwrap();
+    let stop = Method::AgentSendKeys(crate::protocol::api::schema::AgentSendKeysParams {
+        target: agent.pane_id,
+        keys: vec!["esc".into()],
+        expected_terminal_id: Some(agent.terminal_id),
+        expected_activity: None,
+        native_interrupt: None,
+    });
+    let response = app.handle_api_request(Request {
+        id: "stop".into(),
+        method: stop,
+    });
+    assert!(response.contains("\"type\":\"ok\""), "{response}");
+    assert_eq!(next_write(&mut writes).await.as_ref(), b"\x1b");
+    redraw(&app, kind, "");
+
+    let event = |kind| ClientPaneInputEvent::Mouse {
+        kind,
+        position: ClientMousePosition::Cell { column: 4, row: 4 },
+        geometry: None,
+        modifiers: 0,
+        lines: 1,
+    };
+    let runtime = app.lookup_runtime_sender(0, pane).unwrap();
+    match gesture {
+        ClientMouseKind::Down(button) => {
+            crate::server::clients::input::apply_client_pane_input_events(
+                runtime,
+                &[event(gesture), event(ClientMouseKind::Up(button))],
+            )
+            .unwrap();
+            let down = next_write(&mut writes).await;
+            let up = next_write(&mut writes).await;
+            assert!(
+                down.starts_with(b"\x1b[<") && down.ends_with(b"M"),
+                "{down:?}"
+            );
+            assert!(up.starts_with(b"\x1b[<") && up.ends_with(b"m"), "{up:?}");
+        }
+        ClientMouseKind::ScrollUp => {
+            crate::server::clients::input::apply_client_pane_input_events(
+                runtime,
+                &[event(gesture)],
+            )
+            .unwrap();
+            let up = next_write(&mut writes).await;
+            assert!(matches!(up.as_ref(), b"\x1b[A" | b"\x1bOA"), "{up:?}");
+        }
+        _ => unreachable!(),
+    }
+    // The provider edits the composer in response to the mouse packet or Up key.
+    // Its collapsed draft has the same line count as a framed return of the Bus prompt.
+    redraw(&app, kind, &chip);
+    let Method::AgentPromptIfIdle(params) = &mut follow else {
+        unreachable!()
+    };
+    params.text = "next request".into();
+    params.discard_aborted_payload =
+        Some(crate::protocol::api::schema::AbortedPayloadAction::Replay {
+            replay: first.into(),
+        });
+    let reply = start(&mut app, follow);
+    let mut observed = vec![next_write(&mut writes).await];
+    if observed[0].as_ref() == b"\x01" {
+        redraw(&app, kind, &chip);
+        observed.push(next_write(&mut writes).await);
+    }
+    assert_eq!(
+        observed,
+        [Bytes::from_static(b"\x13")],
+        "stash the developer draft changed by {gesture:?}"
+    );
+    let draw_stashed = |body: &str| {
+        let display = format!(
+            "\x1b[2J\x1b[H› stashed\r\n────────────────────────\r\n❯ {body}\r\n────────────────────────\r\n"
+        );
+        app.lookup_runtime_sender(0, pane)
+            .unwrap()
+            .test_process_pty_bytes(display.as_bytes());
+    };
+    draw_stashed("");
+    assert_eq!(
+        next_write(&mut writes).await.as_ref(),
+        b"\x1b[200~next request\x1b[201~"
+    );
+    draw_stashed("next request");
+    assert_eq!(next_write(&mut writes).await.as_ref(), b"\r");
+    redraw(&app, kind, &chip);
+    let reply: serde_json::Value =
+        serde_json::from_str(&reply.recv_timeout(WAIT).unwrap()).unwrap();
+    assert_eq!(reply["result"]["type"], "agent_prompted");
+    assert!(reply["result"].get("discarded_aborted_payload").is_none());
+}

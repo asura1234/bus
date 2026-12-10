@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 
 use crate::protocol::wire::ClientPaneInputEvent;
 
@@ -67,8 +67,10 @@ fn apply_scroll(
             let Some(bytes) = runtime.encode_alternate_scroll(wheel_kind) else {
                 return Ok(());
             };
+            // Alternate-scroll turns wheel events into Up/Down arrow keys,
+            // which can recall composer history and replace the draft.
             runtime
-                .try_send_non_typing_bytes(Bytes::from(bytes))
+                .try_send_bytes(Bytes::from(bytes))
                 .map_err(|err| format!("pane alternate scroll input failed: {err}"))?;
         }
         Some(crate::terminal::runtime::WheelRouting::HostScroll) | None => match wheel_kind {
@@ -199,9 +201,23 @@ fn apply_client_pane_mouse_input(
         if kind != MouseEventKind::Moved {
             runtime.scroll_reset();
         }
-        runtime
-            .try_send_non_typing_bytes(Bytes::from(bytes))
-            .map_err(|err| format!("targeted pane mouse input failed: {err}"))?;
+        // Middle/right clicks can trigger native clipboard paste inside
+        // providers (e.g. Claude on Linux/Windows), modifying the composer.
+        let non_editing_mouse = matches!(
+            kind,
+            MouseEventKind::ScrollLeft
+                | MouseEventKind::ScrollRight
+                | MouseEventKind::Moved
+                | MouseEventKind::Down(MouseButton::Left)
+                | MouseEventKind::Up(MouseButton::Left)
+                | MouseEventKind::Drag(MouseButton::Left)
+        );
+        let send_result = if non_editing_mouse {
+            runtime.try_send_non_typing_bytes(Bytes::from(bytes))
+        } else {
+            runtime.try_send_bytes(Bytes::from(bytes))
+        };
+        send_result.map_err(|err| format!("targeted pane mouse input failed: {err}"))?;
     }
     Ok(())
 }
