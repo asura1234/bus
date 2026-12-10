@@ -897,6 +897,45 @@ async fn agy_working_composer_status_bar_esc_to_cancel_with_model_summary_is_not
     );
 }
 
+#[test]
+fn agy_tray_only_subagent_preview_remains_display_text() {
+    let fixture =
+        include_str!("../../../../tests/fixtures/agy-activity/working-with-subagent-1.txt");
+    let (_, tray) = fixture.split_once("\n>\n").unwrap();
+    let screen = format!("⠋ Running...\n{tray}");
+    let preview = screen.replace(
+        "Verifying test fixtures confirms rob...",
+        "Checking [y/n] answers...",
+    );
+    let status_only = preview.replacen("? for shortcuts", "               ", 1);
+    let cancel_footer = preview.replacen("? for shortcuts", "esc to cancel  ", 1);
+    let task_preview = include_str!(
+        "../../../server/api/agents/tests/fixtures/agy_working_with_task_tray_no_composer.txt"
+    )
+    .replace("build running", "prompt [y/n] running");
+    let trust = include_str!("../../../../tests/fixtures/agy-activity/folder-trust.txt");
+    let dialog = format!("{preview}\n{trust}");
+    let footer_control = format!("{} · [y/n]\n", cancel_footer.trim_end());
+
+    for non_blocking in [
+        screen.as_str(),
+        preview.as_str(),
+        status_only.as_str(),
+        cancel_footer.as_str(),
+        task_preview.as_str(),
+    ] {
+        assert!(
+            !has_blocking_input_controls(non_blocking, true),
+            "{non_blocking}"
+        );
+    }
+    assert!(has_blocking_input_controls(&dialog, true), "{dialog}");
+    assert!(
+        has_blocking_input_controls(&footer_control, true),
+        "{footer_control}"
+    );
+}
+
 #[tokio::test]
 async fn agy_subagent_tray_preserves_composer_bounds_and_suppresses_cancel_status_bar() {
     for screen in [

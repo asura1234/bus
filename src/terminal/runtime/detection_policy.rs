@@ -744,6 +744,26 @@ mod tests {
         assert_eq!(result.state, AgentState::Working, "{screen}");
         assert!(result.visible_working, "{screen}");
         assert!(!result.visible_blocker, "{screen}");
+
+        // A tray-only subagent screen whose preview contains `[y/n]` stays
+        // Working, while a trust prompt below the tray stays Blocked.
+        let (_, tray_only_body) =
+            include_str!("../../../tests/fixtures/agy-activity/working-with-subagent-1.txt")
+                .split_once("\n>\n")
+                .unwrap();
+        let tray_only_preview = format!("⠋ Running...\n{tray_only_body}").replace(
+            "Verifying test fixtures confirms rob...",
+            "Checking [y/n] answers...",
+        );
+        let result = published(AgentKind::Antigravity, &tray_only_preview, "");
+        assert_eq!(result.state, AgentState::Working, "{tray_only_preview}");
+        assert!(result.visible_working, "{tray_only_preview}");
+        assert!(!result.visible_blocker, "{tray_only_preview}");
+
+        let dialog_below = format!("{tray_only_preview}\n{trust}");
+        let result = published(AgentKind::Antigravity, &dialog_below, "");
+        assert_eq!(result.state, AgentState::Blocked, "{dialog_below}");
+        assert!(result.visible_blocker, "{dialog_below}");
     }
 
     #[test]

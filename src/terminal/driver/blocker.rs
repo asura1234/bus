@@ -266,6 +266,76 @@ fn agy_footer_index(
     agy_tray_and_footer(rows, composer_start, after_composer).map(|(_, footer_idx)| footer_idx)
 }
 
+fn is_agy_horizontal_rule(row: &str) -> bool {
+    row.chars().count() >= 10 && row.chars().all(|ch| ch == '─')
+}
+
+/// A live AGY background task / subagent tray bounded by horizontal rules and
+/// followed by an AGY status footer can appear even when the editable composer
+/// is scrolled out or absent. Return the tray row range and its footer index.
+fn standalone_agy_tray_and_footer(rows: &[String]) -> Option<(Range<usize>, usize)> {
+    let mut non_empty = rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| (index, plain(row)))
+        .filter(|(_, row)| !row.is_empty());
+    let mut open_rule = None;
+    let mut last_match = None;
+    while let Some((index, row)) = non_empty.next() {
+        if is_agy_horizontal_rule(row) {
+            open_rule = Some(index);
+            continue;
+        }
+        let Some(top_rule) = open_rule else {
+            continue;
+        };
+        if !agy_tray_row(row) {
+            open_rule = None;
+            continue;
+        }
+        let mut has_entry = agy_tray_entry_row(row);
+        let Some((close_rule, close_text)) = non_empty.find(|(_, row)| {
+            if agy_tray_entry_row(row) {
+                has_entry = true;
+                false
+            } else {
+                !agy_tray_overflow_row(row)
+            }
+        }) else {
+            break;
+        };
+        if !has_entry || !is_agy_horizontal_rule(close_text) {
+            open_rule = None;
+            continue;
+        }
+        let Some((footer_idx, footer_text)) = non_empty.next() else {
+            break;
+        };
+        if is_agy_status_footer(footer_text) {
+            last_match = Some((top_rule + 1..close_rule, footer_idx));
+            open_rule = None;
+        } else {
+            open_rule = is_agy_horizontal_rule(footer_text).then_some(footer_idx);
+        }
+    }
+    last_match
+}
+
+fn clear_agy_status_cancel_footer(rows: &mut [String], footer_idx: usize) {
+    let lower = plain(&rows[footer_idx]).to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("esc to cancel") {
+        let status_only = rest.is_empty()
+            || (rest.starts_with("  ")
+                && !rest.contains("enter")
+                && !rest.contains('↵')
+                && !rest.contains('⏎')
+                && !rest.split('·').any(|field| keyboard_hint(field).is_some()));
+        if status_only {
+            rows[footer_idx].clear();
+        }
+    }
+}
+
 fn outside_composer(mut rows: Vec<String>) -> Vec<String> {
     hide_codex_tool_output(&mut rows);
     if let Some(region) = editable_composer_region(&rows) {
@@ -303,19 +373,17 @@ fn outside_composer(mut rows: Vec<String>) -> Vec<String> {
                         }
                     }
                 }
-                if let Some(rest) = lower.strip_prefix("esc to cancel") {
-                    let status_only = rest.is_empty()
-                        || (rest.starts_with("  ")
-                            && !rest.contains("enter")
-                            && !rest.contains('↵')
-                            && !rest.contains('⏎')
-                            && !rest.split('·').any(|field| keyboard_hint(field).is_some()));
-                    if status_only {
-                        rows[footer_idx].clear();
-                    }
-                }
+                clear_agy_status_cancel_footer(&mut rows, footer_idx);
             }
         }
+    } else if let Some((tray, footer_idx)) = standalone_agy_tray_and_footer(&rows) {
+        // AGY can render a running background task/subagent tray without a
+        // visible composer above it. Exclude tray display rows while keeping
+        // the status row and any dialog below it eligible for control scanning.
+        for row in &mut rows[tray] {
+            row.clear();
+        }
+        clear_agy_status_cancel_footer(&mut rows, footer_idx);
     }
     rows
 }
