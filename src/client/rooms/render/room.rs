@@ -55,6 +55,7 @@ impl BusUi {
             return;
         };
         let width = main.width.saturating_sub(4);
+        let files = self.draft_files(room);
         let banner = self.composer_banner(room.id);
         let recipients = self.recipient_layout(local, width.saturating_sub(TOOLBAR_LEFT_MARGIN));
         let layout = self.composer_layout(
@@ -63,6 +64,7 @@ impl BusUi {
             local,
             &recipients,
             u16::from(!banner.is_empty()),
+            !files.is_empty(),
         );
         self.recipient_scroll = self.recipient_scroll.min(view.recipient_max_scroll);
         let filters = self.effective_history_filters(room.id).unwrap_or_default();
@@ -153,7 +155,6 @@ impl BusUi {
         composer_banner_view(view, &banner, layout);
         self.recipient_bar_view(view, &recipients);
         self.composer_editor_view(view, local, layout);
-        let files = self.draft_files(room);
         self.file_scroll = self.file_scroll.min(files.len().saturating_sub(1));
         file_rows(view, &files, self.file_scroll, layout);
         if view.file_path_at(self.detail_at.0, self.detail_at.1) != self.detail_path {
@@ -233,6 +234,7 @@ impl BusUi {
         local: &LocalRoom,
         recipients: &RecipientLayout,
         banner_height: u16,
+        has_files: bool,
     ) -> RoomLayout {
         let x = main.x + 2;
         let width = main.width.saturating_sub(4);
@@ -242,14 +244,18 @@ impl BusUi {
         // a three-row draft, and its chrome rows (four plus any inner banner).
         // The logical chip list still wraps without a row limit and scrolls
         // in this viewport.
-        let chrome_rows = 4 + banner_height;
-        let bar_budget = composer_bottom.saturating_sub(10 + chrome_rows);
+        let base_chrome = 4 + banner_height;
+        let bar_budget = composer_bottom.saturating_sub(10 + base_chrome);
         let bar_height = if recipients.chips.is_empty() {
             1
         } else {
             recipients.height.min((bar_budget / 3 * 3).max(3))
         };
         view.recipient_max_scroll = recipients.height.saturating_sub(bar_height);
+        // Omit the empty attachment row only when reserving it would leave
+        // the draft editor with zero visible rows on a very short terminal.
+        let file_row = u16::from(has_files || composer_bottom >= bar_height + base_chrome + 1);
+        let chrome_rows = 3 + file_row + banner_height;
         // One active draft per frame, independent of agent/pane cardinality.
         let max_height = composer_bottom.saturating_sub(bar_height + chrome_rows);
         let text_height = match local.composer_size {
@@ -261,7 +267,7 @@ impl BusUi {
             ComposerSize::Compact => 3,
         }
         .min(max_height);
-        let composer_y = composer_bottom.saturating_sub(text_height + bar_height + 3);
+        let composer_y = composer_bottom.saturating_sub(text_height + bar_height + 2 + file_row);
         view.composer_box = Rect::new(
             main.x + 1,
             composer_y.saturating_sub(1 + banner_height),
@@ -545,13 +551,15 @@ impl BusUi {
         let RoomLayout { x, width, .. } = layout;
         if let Some(path) = &self.detail_path {
             let lines = wrap(path, width);
-            let fits_above = lines.len() <= usize::from(view.composer_box.y.saturating_sub(6));
-            let popup_bottom = if fits_above {
-                view.composer_box.y
+            let above = view.composer_box.y.saturating_sub(4);
+            let inside = view.composer.bottom().saturating_sub(view.recipient_bar.y);
+            let (popup_bottom, max_height) = if lines.len() <= usize::from(above) || above >= inside
+            {
+                (view.composer_box.y, above)
             } else {
-                view.composer.bottom()
+                (view.composer.bottom(), inside)
             };
-            let height = lines.len().min(usize::from(popup_bottom.saturating_sub(3))) as u16;
+            let height = lines.len().min(usize::from(max_height)) as u16;
             let popup = Rect::new(x, popup_bottom.saturating_sub(height), width, height);
             for (index, line) in lines.into_iter().take(usize::from(height)).enumerate() {
                 view.overlay_row(

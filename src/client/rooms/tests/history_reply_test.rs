@@ -232,3 +232,167 @@ fn reply_banner_renders_inside_clean_border_across_sizes_and_menus() {
     );
     assert_clean_top_border_and_inner_banner(&ui, &buffer, &full_banner, "with delivery menu");
 }
+
+#[test]
+fn reply_keeps_typed_draft_visible_at_eight_rows() {
+    let (mut ui, room, sender) = fixture();
+    let mut snapshot = (*ui.snapshot).clone();
+    let source = snapshot
+        .state
+        .post_to_developer(room, sender, "Original".into(), vec![], 3)
+        .unwrap();
+    snapshot.revision += 1;
+    ui.receive_snapshot(Arc::new(snapshot));
+    ui.open_room(room);
+    ui.locals.get_mut(&room).unwrap().recipients.insert(sender);
+
+    ui.action(render::Action::Reply(source, sender));
+    for character in "visible-reply".chars() {
+        key(&mut ui, KeyCode::Char(character), KeyModifiers::NONE);
+    }
+    let buffer = render_buffer(&mut ui, 80, 8);
+    let active = room_screen(&mut ui, 80, 8);
+    let editor = ui.view.composer;
+    let caret = ui.view.cursor.is_some();
+    let full_banner = format!("Reply to message #{} (Esc to cancel)", source.0);
+    assert_clean_top_border_and_inner_banner(&ui, &buffer, &full_banner, "80x8 active reply");
+    assert_eq!(ui.locals[&room].text.text, "visible-reply");
+    assert!(
+        editor.height >= 1 && active.contains("visible-reply") && caret,
+        "typed reply and caret must be visible; active editor {editor:?}, caret={caret}, active={active:?}"
+    );
+
+    key(&mut ui, KeyCode::Esc, KeyModifiers::NONE);
+    let canceled = room_screen(&mut ui, 80, 8);
+    assert!(canceled.contains("visible-reply"));
+    assert!(ui.view.cursor.is_some());
+}
+
+#[test]
+fn attachment_hover_keeps_top_border_and_reply_banner_clean_at_45x25() {
+    let (mut ui, room, sender) = fixture();
+    let mut snapshot = (*ui.snapshot).clone();
+    let source = snapshot
+        .state
+        .post_to_developer(room, sender, "Original".into(), vec![], 3)
+        .unwrap();
+    // Nine wrapped lines at 45x25 (main width 30, editor width 26).
+    let path = std::path::PathBuf::from(format!("/tmp/{}/tail-marker.md", "segment-".repeat(28)));
+    snapshot.state.attach_file(room, path.clone()).unwrap();
+    snapshot.revision += 1;
+    ui.receive_snapshot(Arc::new(snapshot));
+    ui.open_room(room);
+    ui.locals.get_mut(&room).unwrap().recipients.insert(sender);
+
+    // Before reply: hover the attachment chip and confirm detail text renders cleanly above the border.
+    ui.compute_view(45, 25);
+    let chip = ui
+        .view
+        .hits
+        .iter()
+        .find(|hit| matches!(&hit.action, render::Action::RemoveFile(p) if p == &path))
+        .expect("attachment chip before reply")
+        .rect;
+    mouse(&mut ui, MouseEventKind::Moved, chip.x, chip.y);
+    let before = room_screen(&mut ui, 45, 25);
+    assert!(before.contains("tail-marker.md"), "{before}");
+
+    // During reply: hovering the same nine-line path must never overwrite the
+    // green top border or the inner reply banner.
+    ui.action(render::Action::Reply(source, sender));
+    ui.compute_view(45, 25);
+    let chip = ui
+        .view
+        .hits
+        .iter()
+        .find(|hit| matches!(&hit.action, render::Action::RemoveFile(p) if p == &path))
+        .expect("attachment chip during reply")
+        .rect;
+    mouse(&mut ui, MouseEventKind::Moved, chip.x, chip.y);
+    let buffer = render_buffer(&mut ui, 45, 25);
+    let short_prefix = format!("Reply to message #{}", source.0);
+    assert_clean_top_border_and_inner_banner(
+        &ui,
+        &buffer,
+        &short_prefix,
+        "45x25 nine-line hover during reply",
+    );
+    let during = room_screen(&mut ui, 45, 25);
+    assert!(during.contains("tail-marker.md"), "{during}");
+
+    // Full-height composer fallback must also keep top border and reply banner intact.
+    ui.locals.get_mut(&room).unwrap().composer_size = ComposerSize::Full;
+    let buffer = render_buffer(&mut ui, 45, 25);
+    assert_clean_top_border_and_inner_banner(
+        &ui,
+        &buffer,
+        &short_prefix,
+        "45x25 full-height hover during reply",
+    );
+}
+
+#[test]
+fn recipient_picker_keeps_top_border_and_reply_banner_clean_at_80x16_with_seven_agents() {
+    let (mut ui, room, sender) = fixture();
+    let mut snapshot = (*ui.snapshot).clone();
+    for index in 1..7 {
+        snapshot
+            .state
+            .create_agent(
+                room,
+                &format!("peer-{index}"),
+                Provider::ClaudeCode,
+                "/project".into(),
+                None,
+            )
+            .unwrap();
+    }
+    let source = snapshot
+        .state
+        .post_to_developer(room, sender, "Original".into(), vec![], 3)
+        .unwrap();
+    snapshot.revision += 1;
+    ui.receive_snapshot(Arc::new(snapshot));
+    ui.open_room(room);
+    ui.locals.get_mut(&room).unwrap().recipients.insert(sender);
+
+    ui.action(render::Action::Reply(source, sender));
+    key(&mut ui, KeyCode::Char('p'), KeyModifiers::CONTROL);
+    let buffer = render_buffer(&mut ui, 80, 16);
+    let full_banner = format!("Reply to message #{} (Esc to cancel)", source.0);
+    assert!(
+        ui.view.picker.bottom() <= ui.view.composer_box.y,
+        "picker {:?} must sit above composer box {:?}",
+        ui.view.picker,
+        ui.view.composer_box
+    );
+    assert!(
+        ui.view
+            .hits
+            .iter()
+            .any(|hit| matches!(hit.action, render::Action::Recipient(_))),
+        "picker must retain visible scrollable choices"
+    );
+    assert_clean_top_border_and_inner_banner(
+        &ui,
+        &buffer,
+        &full_banner,
+        "80x16 seven-agent picker during reply",
+    );
+
+    // Full-composer fallback (no space above box) must still keep top border and reply banner uncovered.
+    ui.locals.get_mut(&room).unwrap().composer_size = ComposerSize::Full;
+    let buffer = render_buffer(&mut ui, 80, 16);
+    assert!(
+        ui.view.picker.y >= ui.view.recipient_bar.y,
+        "fallback picker {:?} must start at or below recipient bar {:?}",
+        ui.view.picker,
+        ui.view.recipient_bar
+    );
+    assert_clean_top_border_and_inner_banner(
+        &ui,
+        &buffer,
+        &full_banner,
+        "80x16 full-composer picker fallback during reply",
+    );
+}
