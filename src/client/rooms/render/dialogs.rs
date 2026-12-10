@@ -172,6 +172,12 @@ impl BusUi {
         );
     }
 
+    fn agent_form_error_rows(&self, width: u16) -> u16 {
+        self.agent_form_error
+            .as_deref()
+            .map_or(0, |error| wrap(error, width).len().min(3) as u16)
+    }
+
     fn agent_fields(&self, view: &mut View, main: Rect, form: &Form) -> u16 {
         let Form::Agent {
             name,
@@ -181,6 +187,7 @@ impl BusUi {
             field,
             provider_cursor,
             provider_choices,
+            orchestrates,
             prompt,
             ..
         } = form
@@ -196,9 +203,13 @@ impl BusUi {
         };
         let picker_rows = choices.len() as u16;
         let gap = agent_form_gap(main, form, picker_rows);
-        // Reclaim the top spacer when the MASTER form needs it for the footer.
-        let mut y = if prompt.is_some() && picker_rows > 0 && main.height <= 15 + picker_rows {
-            2
+        let error_rows = self.agent_form_error_rows(width);
+        let extra_fields =
+            u16::from(orchestrates.is_some()) * (1 + gap) + u16::from(prompt.is_some()) * 2;
+        let min_rows = 4 * (1 + gap) + picker_rows + extra_fields + 1 + error_rows;
+        // Reclaim top padding on short panes so the footer and validation error stay visible.
+        let mut y = if 3 + min_rows > main.height {
+            main.height.saturating_sub(min_rows).min(3)
         } else {
             3
         };
@@ -294,6 +305,13 @@ impl BusUi {
         }
         if let Some(prompt) = prompt {
             let index = super::super::forms::PROMPT_FIELD;
+            let error_rows = self.agent_form_error_rows(width);
+            let footer_rows = 1 + error_rows;
+            // On very short panes, keep the buttons and focused-field error visible
+            // rather than letting an unfocused prompt push the error off-screen.
+            if *field != index && y + 2 + footer_rows > main.bottom() {
+                return y;
+            }
             view.row(
                 Rect::new(x, y, width, 1),
                 "System prompt (Enter adds a line, Ctrl+Enter adds the agent)",
@@ -302,11 +320,8 @@ impl BusUi {
                 true,
             );
             y += 1;
-            // Leave room for the buttons and a short PWD list.
-            let mut below = 3;
-            if let Some(error) = &self.agent_form_error {
-                below += wrap(error, width).len().min(3) as u16;
-            }
+            // Leave room for the buttons, error, and a short PWD list.
+            let mut below = 2 + error_rows;
             let suggestions = self.suggestions.entries.len().min(3) as u16;
             if suggestions > 0 {
                 below += 2 + suggestions;
@@ -319,11 +334,7 @@ impl BusUi {
                 *field == index,
             );
             y += height;
-            let error_rows = self
-                .agent_form_error
-                .as_deref()
-                .map_or(0, |error| wrap(error, width).len().min(3) as u16);
-            if y + 1 + error_rows < main.bottom() {
+            if y + 1 + footer_rows <= main.bottom() {
                 y += 1;
             }
         }

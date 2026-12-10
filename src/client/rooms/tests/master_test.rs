@@ -1384,3 +1384,37 @@ fn master_sidebar_that_fits_does_not_scroll_an_extra_blank_row() {
         "a wheel event must not move a fully visible sidebar"
     );
 }
+
+#[test]
+fn master_form_keeps_invalid_pwd_error_visible_at_compact_terminal_heights() {
+    let (mut ui, master, _, _, _) = master_fixture();
+    ui.open_room(master);
+    ui.action(render::Action::NewAgent);
+    if let Some(forms::Form::Agent {
+        name,
+        provider,
+        cwd,
+        ..
+    }) = &mut ui.form
+    {
+        *name = editor::Editor::new("compact-orch".into());
+        *provider = Some(Provider::ClaudeCode);
+        *cwd = editor::Editor::new("~/does-not-exist-compact-master".into());
+    }
+    ui.pending.clear();
+    ui.action(render::Action::Add);
+    assert!(matches!(ui.form, Some(forms::Form::Agent { field: 2, .. })));
+    assert!(ui.pending.is_empty());
+
+    for (cols, rows) in [(80, 24), (80, 16), (80, 14)] {
+        let screen = room_screen(&mut ui, cols, rows);
+        assert!(
+            screen.contains("Add (Enter)"),
+            "expected Add button visible at {cols}x{rows}:\n{screen}"
+        );
+        assert!(
+            screen.contains("Agent PWD"),
+            "expected PWD validation error visible at {cols}x{rows}:\n{screen}"
+        );
+    }
+}
