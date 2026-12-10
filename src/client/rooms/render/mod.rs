@@ -128,7 +128,7 @@ pub(super) struct View {
     pub composer_max_height: u16,
     pub composer_scroll: usize,
     pub composer_rows: usize,
-    composer_box: Rect,
+    pub composer_box: Rect,
     composer_divider: Rect,
     history_divider: Rect,
     dialog: Rect,

@@ -864,7 +864,29 @@ fn room_history_reply_targets_the_original_sender_and_preserves_the_reference() 
     let hit = format!("reply:{source}");
     session.ok(&["wait", "--text", "[Reply]", "--timeout", "10s"]);
     session.ok(&["click", "--hit", &hit]);
-    session.ok(&["wait", "--text", &format!("Replying to #{source}")]);
+    let banner = format!("Reply to message #{source} (Esc to cancel)");
+    session.ok(&["wait", "--text", &banner]);
+    let screen = session.ok(&["snapshot"]);
+    let rows: Vec<&str> = screen["rows"]
+        .as_array()
+        .expect("snapshot rows")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let banner_idx = rows
+        .iter()
+        .position(|line| line.contains(&banner))
+        .expect("reply banner line");
+    let banner_line = rows[banner_idx];
+    assert!(
+        banner_line.contains(&format!("│ {banner}")),
+        "reply banner must render inside the green composer box: {banner_line:?}"
+    );
+    let top_border = rows[banner_idx - 1];
+    assert!(
+        top_border.contains("┌──") && top_border.contains("──┐") && !top_border.contains("Reply"),
+        "top border above reply banner must stay clean: {top_border:?}"
+    );
     session.ok(&["type", "Answer from the composer"]);
     session.ok(&["press", "enter"]);
     let reference = format!("[Reply to #{source}]");

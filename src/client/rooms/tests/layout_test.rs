@@ -245,11 +245,35 @@ fn nothing_is_drawn_under_the_composer() {
     let screen = assert_composer_on_last_row(&mut ui, 100, 30, "queued requests");
     assert!(!screen.contains("queued requests"), "{screen}");
 
-    // The Ctrl+T recall search titles the composer instead.
+    // The Ctrl+T recall search renders on its own inner banner row inside the
+    // composer box without mixing text into the top border.
     key(&mut ui, KeyCode::Char('t'), KeyModifiers::CONTROL);
     assert!(ui.history_search.is_some());
     let screen = assert_composer_on_last_row(&mut ui, 100, 30, "recall search");
     assert!(screen.contains("search   1/"), "{screen}");
+    let mut buffer = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 100, 30));
+    ui.render(&mut buffer);
+    let box_rect = ui.view.composer_box;
+    let top = box_rect.y;
+    let left = box_rect.x;
+    let right = box_rect.right() - 1;
+    assert_eq!(buffer[(left, top)].symbol(), "┌");
+    assert_eq!(buffer[(right, top)].symbol(), "┐");
+    for x in left + 1..right {
+        assert_eq!(
+            buffer[(x, top)].symbol(),
+            "─",
+            "recall search must not mix text into the composer top border at x={x}"
+        );
+    }
+    let banner_y = top + 1;
+    assert!(banner_y < ui.view.recipient_bar.y);
+    assert_eq!(buffer[(left, banner_y)].symbol(), "│");
+    assert_eq!(buffer[(right, banner_y)].symbol(), "│");
+    let banner_row: String = (left + 1..right)
+        .map(|x| buffer[(x, banner_y)].symbol())
+        .collect();
+    assert!(banner_row.contains("search   1/"), "{banner_row:?}");
 }
 
 #[test]

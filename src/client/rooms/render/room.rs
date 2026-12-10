@@ -55,9 +55,15 @@ impl BusUi {
             return;
         };
         let width = main.width.saturating_sub(4);
-        let title = self.composer_title(room.id);
+        let banner = self.composer_banner(room.id);
         let recipients = self.recipient_layout(local, width.saturating_sub(TOOLBAR_LEFT_MARGIN));
-        let layout = self.composer_layout(view, main, local, &recipients);
+        let layout = self.composer_layout(
+            view,
+            main,
+            local,
+            &recipients,
+            u16::from(!banner.is_empty()),
+        );
         self.recipient_scroll = self.recipient_scroll.min(view.recipient_max_scroll);
         let filters = self.effective_history_filters(room.id).unwrap_or_default();
         let history_y = self.room_header(view, main, room, layout, filters);
@@ -144,15 +150,7 @@ impl BusUi {
             .take(usize::from(view.history.height));
         let links = visible_links(&mut self.link_paths, visible);
         self.paint_history_rows(view, content, &links);
-        if !title.is_empty() && view.composer_box.height > 0 {
-            view.row(
-                Rect::new(layout.x, view.composer_box.y, width, 1),
-                format!(" {title} "),
-                None,
-                false,
-                false,
-            );
-        }
+        composer_banner_view(view, &banner, layout);
         self.recipient_bar_view(view, &recipients);
         self.composer_editor_view(view, local, layout);
         let files = self.draft_files(room);
@@ -214,8 +212,8 @@ impl BusUi {
         );
     }
 
-    /// The Ctrl+T recall search, which has no panel of its own.
-    fn composer_title(&self, room: RoomId) -> String {
+    /// Dedicated inner banner line for Ctrl+T recall search or an active reply.
+    fn composer_banner(&self, room: RoomId) -> String {
         if let Some(search) = self.history_search.as_ref() {
             let total = self.filtered_history(room, &search.query).len().max(1);
             return format!("search {}  {}/{total}", search.query, search.selected + 1);
@@ -224,7 +222,7 @@ impl BusUi {
             .get(&room)
             .and_then(|local| local.reply)
             .map_or_else(String::new, |reply| {
-                format!("Replying to #{} (Esc to cancel)", reply.source.0)
+                format!("Reply to message #{} (Esc to cancel)", reply.source.0)
             })
     }
 
@@ -234,15 +232,18 @@ impl BusUi {
         main: Rect,
         local: &LocalRoom,
         recipients: &RecipientLayout,
+        banner_height: u16,
     ) -> RoomLayout {
         let x = main.x + 2;
         let width = main.width.saturating_sub(4);
         // The composer box always ends on the last row; none is reserved.
         let composer_bottom = main.bottom();
         // Preserve the four-row room header, at least three history rows,
-        // a three-row draft, and its four chrome rows. The logical chip
-        // list still wraps without a row limit and scrolls in this viewport.
-        let bar_budget = composer_bottom.saturating_sub(14);
+        // a three-row draft, and its chrome rows (four plus any inner banner).
+        // The logical chip list still wraps without a row limit and scrolls
+        // in this viewport.
+        let chrome_rows = 4 + banner_height;
+        let bar_budget = composer_bottom.saturating_sub(10 + chrome_rows);
         let bar_height = if recipients.chips.is_empty() {
             1
         } else {
@@ -250,7 +251,7 @@ impl BusUi {
         };
         view.recipient_max_scroll = recipients.height.saturating_sub(bar_height);
         // One active draft per frame, independent of agent/pane cardinality.
-        let max_height = composer_bottom.saturating_sub(bar_height + 4);
+        let max_height = composer_bottom.saturating_sub(bar_height + chrome_rows);
         let text_height = match local.composer_size {
             ComposerSize::Auto => wrap(&local.text.text, width)
                 .len()
@@ -263,9 +264,9 @@ impl BusUi {
         let composer_y = composer_bottom.saturating_sub(text_height + bar_height + 3);
         view.composer_box = Rect::new(
             main.x + 1,
-            composer_y.saturating_sub(1),
+            composer_y.saturating_sub(1 + banner_height),
             main.width.saturating_sub(2),
-            text_height + bar_height + 4,
+            text_height + bar_height + chrome_rows,
         )
         .intersection(main);
         view.composer_divider = Rect::new(
@@ -300,13 +301,8 @@ impl BusUi {
         layout: RoomLayout,
         filters: crate::messaging::model::RoomHistoryFilters,
     ) -> u16 {
-        let RoomLayout {
-            x,
-            width,
-            composer_y,
-            ..
-        } = layout;
-        if composer_y > 2 {
+        let RoomLayout { x, width, .. } = layout;
+        if view.composer_box.y > 1 {
             view.row(
                 Rect::new(x, 1, width, 1),
                 format!("# {}", room.name),
@@ -315,7 +311,7 @@ impl BusUi {
                 false,
             );
         }
-        if composer_y > 3 {
+        if view.composer_box.y > 2 {
             let filter_x = x + width.saturating_sub(24);
             for (offset, label, enabled, action) in [
                 (0, "* → You", filters.to_you, Action::ToggleToYou),
@@ -546,17 +542,12 @@ impl BusUi {
     }
 
     fn file_detail_view(&self, view: &mut View, layout: RoomLayout) {
-        let RoomLayout {
-            x,
-            width,
-            composer_y,
-            ..
-        } = layout;
+        let RoomLayout { x, width, .. } = layout;
         if let Some(path) = &self.detail_path {
             let lines = wrap(path, width);
-            let fits_above = lines.len() <= usize::from(composer_y.saturating_sub(7));
+            let fits_above = lines.len() <= usize::from(view.composer_box.y.saturating_sub(6));
             let popup_bottom = if fits_above {
-                composer_y.saturating_sub(1)
+                view.composer_box.y
             } else {
                 view.composer.bottom()
             };
@@ -582,6 +573,25 @@ impl BusUi {
                 .retain(|thumbnail| !thumbnail.rect().intersects(popup));
         }
     }
+}
+
+fn composer_banner_view(view: &mut View, banner: &str, layout: RoomLayout) {
+    if banner.is_empty() {
+        return;
+    }
+    let banner_y = view.composer_box.y.saturating_add(1);
+    if banner_y >= view.recipient_bar.y || banner_y >= view.composer_box.bottom().saturating_sub(1)
+    {
+        return;
+    }
+    let margin = TOOLBAR_LEFT_MARGIN.min(layout.width);
+    view.row(
+        Rect::new(layout.x + margin, banner_y, layout.width - margin, 1),
+        banner,
+        None,
+        false,
+        false,
+    );
 }
 
 fn history_search_view(
