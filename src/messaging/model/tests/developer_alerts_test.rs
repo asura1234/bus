@@ -832,3 +832,111 @@ fn coalesced_developer_and_peer_requests_keep_developer_phrase_context() {
         ["worker is waiting on you: Approve access"]
     );
 }
+
+#[test]
+fn unseen_archived_blocker_reaches_the_tui_and_feishu_once() {
+    use crate::messaging::model::ARCHIVE_AFTER_MS;
+    let (before, room, _, sender) = fixture();
+    let mut after = before.clone();
+    let alert = after
+        .post_to_developer(
+            room,
+            sender,
+            "[waiting-on-you] approve export".into(),
+            vec![],
+            1,
+        )
+        .unwrap();
+    let now = ARCHIVE_AFTER_MS + 2;
+    assert!(after.archive(now));
+    assert!(after.has_notice(room, alert));
+    assert!(after.live_notices(room).next().is_none());
+
+    let alerts = tui(&before, &after);
+    after.prepare_feishu_alerts(&before, "session", "recipient", now);
+    let count = after.feishu.outbox.len();
+    let seen = after.clone();
+    after.prepare_feishu_alerts(&seen, "session", "recipient", now + 1);
+    assert_eq!((alerts.len(), count, after.feishu.outbox.len()), (1, 1, 1));
+}
+
+#[test]
+fn restart_notice_keeps_covering_open_work_for_fifteen_minutes() {
+    use crate::messaging::model::Draft;
+    let (mut state, _, room, orch) = fixture();
+    let worker = state
+        .create_agent(room, "worker", Provider::Codex, "/tmp".into(), None)
+        .unwrap();
+    let id = state
+        .submit_message_from(
+            room,
+            Draft {
+                text: "active before restart".into(),
+                files: vec![],
+                recipient_ids: [worker].into(),
+            },
+            Author::Agent(orch),
+            1,
+        )
+        .unwrap()[0];
+    let notice = state
+        .post_bus_notice(room, Some(orch), "Restarted old -> new".into(), 100)
+        .unwrap();
+    let restart_request = state.requests_for_message(notice).next().unwrap().id;
+    state.finish_for_test(restart_request, "received", 101);
+    let now = 100 + 11 * 60 * 1000;
+    assert!(state.restart_covers(state.request(id).unwrap(), now));
+    assert!(state.archive(now));
+    assert!(state
+        .live_requests()
+        .all(|request| request.id != restart_request));
+    assert!(
+        state.restart_covers(state.request(id).unwrap(), now),
+        "a completed restart notice still covers this existing request at minute eleven"
+    );
+    let expired = 100 + 16 * 60 * 1000;
+    assert!(
+        !state.restart_covers(state.request(id).unwrap(), expired),
+        "restart grace must expire after fifteen minutes"
+    );
+}
+
+#[test]
+fn upgrading_a_state_without_worker_events_recovers_a_retained_archived_failure() {
+    use crate::messaging::model::{Draft, ARCHIVE_AFTER_MS};
+    let (mut state, _, work, orch) = fixture();
+    let worker = state
+        .create_agent(work, "worker", Provider::Codex, "/tmp".into(), None)
+        .unwrap();
+    let source = state
+        .submit_message_from(
+            work,
+            Draft {
+                text: "check the build".into(),
+                files: vec![],
+                recipient_ids: [worker].into(),
+            },
+            Author::Agent(orch),
+            1,
+        )
+        .unwrap()[0];
+    state
+        .fail_missing_launch_directory(worker, "working directory missing".into(), 3)
+        .unwrap();
+    let at = ARCHIVE_AFTER_MS + 4;
+    assert!(state.archive(at));
+    let event = format!("ended:{}", source.0);
+    assert!(state.worker_events.contains_key(&event));
+    assert!(state.live_requests().all(|r| r.id != source));
+    let history = state.history().clone();
+    let mut saved = serde_json::to_value(&state).unwrap();
+    saved.as_object_mut().unwrap().remove("worker_events");
+    let restored: BusState = serde_json::from_value(saved).unwrap();
+    let mut restored = restored.with_history(history);
+    restored.advance_routing_floor(at + 1);
+    restored.retain_worker_outcomes(at + 1);
+    assert!(
+        restored.worker_events.contains_key(&event),
+        "recent retained failure present in history must be backfilled when upgrading"
+    );
+}

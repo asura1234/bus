@@ -257,24 +257,111 @@ fn select_prioritizes_stdin_over_overdue_timer_and_coalesces_typing_burst() {
             .unwrap();
 
         let overdue = Instant::now() - Duration::from_millis(50);
-        let first =
-            select_next_client_event(&mut stdin_rx, &mut stdin_open, &mut event_rx, overdue).await;
+        let mut consecutive_stdin = 0;
+        let first = select_next_client_event(
+            &mut stdin_rx,
+            &mut stdin_open,
+            &mut event_rx,
+            overdue,
+            &mut consecutive_stdin,
+        )
+        .await;
         let mut deferred = None;
         let coalesced = coalesce_stdin_burst(first, &mut stdin_rx, &mut deferred);
         assert!(deferred.is_none());
         match coalesced {
-            ClientLoopEvent::StdinInput(bytes) => {
+            ClientLoopEvent::StdinInputFrames(frames) => {
                 assert_eq!(
-                    bytes, b"abc",
-                    "stdin must win over overdue timer and coalesce burst chunks"
+                    frames,
+                    vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()],
+                    "stdin must win over overdue timer and preserve frame boundaries across burst chunks"
                 );
             }
-            _ => panic!("expected StdinInput ahead of overdue timer"),
+            _ => panic!("expected StdinInputFrames ahead of overdue timer"),
         }
 
         // With stdin drained, overdue timer fires next before non-stdin events.
-        let next =
-            select_next_client_event(&mut stdin_rx, &mut stdin_open, &mut event_rx, overdue).await;
+        let next = select_next_client_event(
+            &mut stdin_rx,
+            &mut stdin_open,
+            &mut event_rx,
+            overdue,
+            &mut consecutive_stdin,
+        )
+        .await;
         assert!(matches!(next, ClientLoopEvent::Timer));
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn timed_out_escape_stays_separate_from_the_next_printable_key() {
+    use crate::protocol::keys::host::{parse_raw_input_bytes_sync, RawInputByteFramer};
+    let mut framer = RawInputByteFramer::for_host_input();
+    assert!(framer.push(b"\x1b").is_empty());
+    let escaped = framer.flush_timeout().pop().expect("framed Escape");
+    let next = framer.push(b"b").pop().expect("framed printable b");
+    let mut expected = parse_raw_input_bytes_sync(&escaped);
+    expected.extend(parse_raw_input_bytes_sync(&next));
+
+    let (tx, mut rx) = crate::utils::perf::queue::channel(8);
+    tx.try_send(ClientLoopEvent::StdinInput(next)).unwrap();
+    let mut deferred = None;
+    let first = coalesce_stdin_burst(ClientLoopEvent::StdinInput(escaped), &mut rx, &mut deferred);
+    let mut actual = Vec::new();
+    for event in std::iter::once(first)
+        .chain(deferred)
+        .chain(std::iter::from_fn(|| rx.try_recv().ok()))
+    {
+        match event {
+            ClientLoopEvent::StdinInput(bytes) => {
+                actual.extend(parse_raw_input_bytes_sync(&bytes));
+            }
+            ClientLoopEvent::StdinInputFrames(frames) => {
+                for frame in frames {
+                    actual.extend(parse_raw_input_bytes_sync(&frame));
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_ready_server_disconnect_is_serviced_during_continuous_input() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (stdin, mut stdin_rx) = crate::utils::perf::queue::channel(2);
+        let (server, mut server_rx) = crate::utils::perf::queue::channel(2);
+        server
+            .try_send(ClientLoopEvent::ServerDisconnected { connection_id: 0 })
+            .unwrap();
+        let mut opened = true;
+        let mut consecutive_stdin = 0;
+        let mut serviced = false;
+        for _ in 0..256 {
+            let _ = stdin.try_send(ClientLoopEvent::StdinInput(b"x".to_vec()));
+            let event = select_next_client_event(
+                &mut stdin_rx,
+                &mut opened,
+                &mut server_rx,
+                Instant::now() + Duration::from_secs(1),
+                &mut consecutive_stdin,
+            )
+            .await;
+            if matches!(event, ClientLoopEvent::ServerDisconnected { .. }) {
+                serviced = true;
+                break;
+            }
+        }
+        assert!(
+            serviced,
+            "disconnect was still queued after 256 ready input turns"
+        );
     });
 }

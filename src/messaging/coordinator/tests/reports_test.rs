@@ -897,3 +897,67 @@ fn a_late_decision_for_a_developer_lead_with_worker_notification_reaches_master_
         assert!(bus.room_reports().is_empty(), "{:?}", bus.room_reports());
     }
 }
+
+#[test]
+fn archived_master_request_keeps_the_room_of_its_late_final() {
+    // The developer asked in MASTER. Idle grace completes that turn with no
+    // stored reply. The Stop that arrives afterward is a late report, so its
+    // text belongs in MASTER, not the work room.
+    let mut bus = fixture(Provider::ClaudeCode);
+    let (master, orchestrator) = (bus.master, bus.orchestrator);
+    let typed = bus.deliver(master, Author::Developer, orchestrator, "How is the PR?");
+    let spool = bus.dir.join("callbacks/orch");
+    callbacks::append(
+        &spool,
+        "orch",
+        Provider::ClaudeCode,
+        json!({"hook_event_name":"UserPromptSubmit","session_id":"session-orch","prompt_id":"asked","prompt":typed}),
+        &[],
+        false,
+    )
+    .unwrap();
+    bus.worker.consume_callbacks(orchestrator, &spool).unwrap();
+    let mut state = bus.worker.state.clone();
+    let now = crate::messaging::storage::io::now_ms();
+    state
+        .observe_status(orchestrator, RuntimeStatus::Working, now)
+        .unwrap();
+    state
+        .observe_status(orchestrator, RuntimeStatus::Idle, now)
+        .unwrap();
+    assert!(state
+        .settle_ended_request(
+            orchestrator,
+            now + crate::messaging::model::TURN_SETTLE_MS,
+            |_| None
+        )
+        .is_some());
+    bus.worker.save(state).unwrap();
+    bus.worker
+        .archive_history(
+            now + crate::messaging::model::TURN_SETTLE_MS
+                + crate::messaging::model::ARCHIVE_AFTER_MS
+                + 1,
+        )
+        .unwrap();
+    assert!(bus
+        .worker
+        .state
+        .live_requests()
+        .all(|r| r.agent_id != orchestrator));
+    callbacks::append(
+        &spool,
+        "orch",
+        Provider::ClaudeCode,
+        json!({"hook_event_name":"Stop","session_id":"session-orch","prompt_id":"asked","last_assistant_message":"Review is done; merging next."}),
+        &[],
+        false,
+    )
+    .unwrap();
+    bus.worker.consume_callbacks(orchestrator, &spool).unwrap();
+    assert_eq!(
+        (bus.reports(), bus.room_reports()),
+        (vec!["Review is done; merging next.".to_string()], vec![])
+    );
+    assert!(bus.room_reports().is_empty(), "{:?}", bus.room_reports());
+}

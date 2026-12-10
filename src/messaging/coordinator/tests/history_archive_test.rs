@@ -701,3 +701,37 @@ fn audit_retired_digest_metadata_keeps_the_full_source_reply() {
     assert!(saved.agent(agent).is_none());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn refreshing_idle_worker_notices_is_independent_of_archive_size() {
+    use crate::messaging::model::scale_complexity_test::seeded_state;
+    fn elapsed(count: usize) -> std::time::Duration {
+        let (mut state, _, _) = seeded_state(count, 0);
+        let id = state
+            .agents()
+            .find(|agent| agent.name == "agent-22")
+            .unwrap()
+            .id;
+        state
+            .observe_status(id, RuntimeStatus::Idle, 4_000_000)
+            .unwrap();
+        let mut alerted = Default::default();
+        state
+            .notify_idle_agents(100, 60, 4_300_000, &mut alerted)
+            .unwrap();
+        assert!(state.agent(id).unwrap().sitting_idle_since_ms.is_some());
+        let started = std::time::Instant::now();
+        for _ in 0..8 {
+            assert!(!state
+                .notify_idle_agents(100, 60, 4_300_000, &mut alerted)
+                .unwrap());
+        }
+        started.elapsed()
+    }
+    let small = elapsed(500);
+    let large = elapsed(50_000);
+    assert!(
+        large <= small.max(std::time::Duration::from_millis(1)) * 4,
+        "8 unchanged idle-notice polls: 500 archived {small:?}, 50000 archived {large:?}"
+    );
+}

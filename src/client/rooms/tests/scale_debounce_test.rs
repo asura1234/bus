@@ -271,3 +271,127 @@ fn debounced_draft_flushes_immediately_on_room_switch_quit_and_submit() {
         );
     }
 }
+
+fn displayed(state: BusState) -> BusUi {
+    BusUi::new(Arc::new(BusSnapshot {
+        state,
+        revision: 1,
+        last_command_id: 0,
+        error: None,
+    }))
+}
+
+#[test]
+fn delayed_snapshot_rings_for_an_archived_post_preceding_a_developer_message() {
+    let (before, room, agent) = seeded_state(0, 0);
+    let mut after = before.clone();
+    after
+        .post_to_developer(room, agent, "report".into(), vec![], 4_000_000)
+        .unwrap();
+    after
+        .submit_message_from(
+            room,
+            Draft {
+                text: "another task".into(),
+                files: vec![],
+                recipient_ids: [agent].into(),
+            },
+            Author::Developer,
+            4_000_001,
+        )
+        .unwrap();
+    assert_eq!(ring::ringing_room(&before, &after), Some(room));
+    assert!(after.archive(4_000_002 + ARCHIVE_AFTER_MS));
+    assert_eq!(ring::ringing_room(&before, &after), Some(room));
+}
+
+#[test]
+fn diagnostics_include_an_older_request_that_archives_after_a_newer_id() {
+    let (base, room, agent) = fixture();
+    let mut state = base.snapshot.state.clone();
+    state.set_draft_recipients(room, [agent]).unwrap();
+    state.set_draft_text(room, "longer task").unwrap();
+    let old = state.submit_draft(room, 1).unwrap()[0];
+    state.set_draft_text(room, "shorter task").unwrap();
+    let newer = state.submit_draft(room, 2).unwrap()[0];
+    state.finish_for_test(newer, "done", 3);
+    assert!(state.archive(ARCHIVE_AFTER_MS + 4));
+    assert!(state.live_requests().any(|request| request.id == old));
+    let mut ui = displayed(state.clone());
+    state
+        .fail_missing_launch_directory(
+            agent,
+            "working directory missing".into(),
+            ARCHIVE_AFTER_MS + 5,
+        )
+        .unwrap();
+    let reason = state.request(old).unwrap().failure_reason.clone().unwrap();
+    assert!(state.archive(2 * ARCHIVE_AFTER_MS + 6));
+    assert!(state.live_requests().all(|request| request.id != old));
+    let capture = crate::utils::logging::test_capture::Capture::default();
+    let next_snap = Arc::new(BusSnapshot {
+        state,
+        revision: 2,
+        last_command_id: 0,
+        error: None,
+    });
+    capture.run(|| {
+        ui.receive_snapshot(Arc::clone(&next_snap));
+        ui.receive_snapshot(next_snap);
+    });
+    assert_eq!(
+        capture.text().matches("bus.request.failed").count(),
+        1,
+        "missing or duplicate failure for request {} with reason {reason}: {}",
+        old.0,
+        capture.text()
+    );
+}
+
+#[test]
+fn up_arrow_cost_stays_bounded_when_recent_records_are_hidden() {
+    fn elapsed(count: u64) -> u64 {
+        let (state, room, agent) = seeded_state(0, 0);
+        let mut request = state
+            .live_requests()
+            .find(|r| r.room_id == room)
+            .unwrap()
+            .clone();
+        request.prompt.author = Author::Agent(agent);
+        request.bus_generated = true;
+        assert!(!request.visible_in_history());
+        let mut archive = History::default();
+        for i in 0..count {
+            request.prompt.id = PromptId(4_000_000 + 2 * i);
+            request.id = RequestId(4_000_001 + 2 * i);
+            archive.insert(Archived::Request(Box::new(request.clone())));
+        }
+        let ui = displayed(state.with_history(Arc::new(archive)));
+        measure_us(|| {
+            for _ in 0..5 {
+                std::hint::black_box(ui.history_entries(room));
+            }
+        })
+    }
+    let small = elapsed(500);
+    let large = elapsed(50_000);
+    assert!(
+        large < small.max(500) * 4,
+        "5 recalls over hidden records: 500 archived {small}us, 50000 archived {large}us"
+    );
+}
+
+#[test]
+fn prompt_search_can_find_an_older_prompt_outside_the_up_arrow_window() {
+    let (state, room, _) = seeded_state(2_500, 0);
+    let ui = displayed(state);
+    assert!(ui
+        .snapshot
+        .state
+        .recent_room_requests(room, u64::MAX)
+        .any(|r| r.prompt.text == "archived prompt 0"));
+    assert!(ui
+        .filtered_history(room, "archived prompt 0")
+        .iter()
+        .any(|text| text == "archived prompt 0"));
+}
