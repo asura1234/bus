@@ -10,6 +10,7 @@ fn form(session: &Session, name: &str, provider: &str, pwd: &str) {
         session.ok(&["type", name]);
     }
     session.ok(&["press", "Tab"]);
+    session.ok(&["wait", "--text", "Claude Code", "--timeout", "2s"]);
     session.ok(&["click", "--hit", &format!("provider:{provider}")]);
     session.ok(&["press", "Ctrl+a"]);
     session.ok(&["press", "Ctrl+k"]);
