@@ -72,6 +72,11 @@ pub(super) struct HistoryReply {
     pub sender: AgentId,
 }
 
+/// Delay before coalesced draft edits are persisted to the coordinator.
+/// Typing stays purely in memory during bursts and flushes immediately on
+/// submit, room switch, terminal switch, form open, or quit.
+pub(super) const DRAFT_SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(350);
+
 #[derive(Clone, Debug)]
 pub(super) struct LocalRoom {
     pub text: Editor,
@@ -89,6 +94,9 @@ pub(super) struct LocalRoom {
     pub recipient_generation: u64,
     pub saved_text_generation: u64,
     pub saved_recipient_generation: u64,
+    /// Deadline after which an unqueued local draft edit is flushed to the
+    /// coordinator as `BusCommand::SetDraftText`.
+    pub draft_flush_at: Option<std::time::Instant>,
 }
 impl From<&Room> for LocalRoom {
     fn from(room: &Room) -> Self {
@@ -107,6 +115,7 @@ impl From<&Room> for LocalRoom {
             recipient_generation: 0,
             saved_text_generation: 0,
             saved_recipient_generation: 0,
+            draft_flush_at: None,
         }
     }
 }
@@ -124,19 +133,87 @@ impl LocalRoom {
 }
 
 impl BusUi {
+    /// Marks `room`'s local draft text dirty and schedules a debounced
+    /// `BusCommand::SetDraftText` save instead of triggering a coordinator
+    /// journal/snapshot round-trip on every keystroke.
     pub fn text_changed(&mut self, room: RoomId) {
+        self.text_changed_at(room, std::time::Instant::now());
+    }
+
+    pub(super) fn text_changed_at(&mut self, room: RoomId, now: std::time::Instant) {
         if let Some(local) = self.locals.get_mut(&room) {
             local.composer_scroll = None;
             if local.text.text.is_empty() {
                 local.composer_size = ComposerSize::Auto;
             }
             local.text_generation += 1;
+            local.draft_flush_at = Some(now + DRAFT_SAVE_DEBOUNCE);
+        }
+    }
+
+    /// Queues `BusCommand::SetDraftText` immediately for `room` if its local
+    /// draft has unqueued edits, clearing the debounce deadline.
+    pub(super) fn flush_draft_text(&mut self, room: RoomId) -> bool {
+        let Some((text, generation)) = self.locals.get_mut(&room).and_then(|local| {
+            local.draft_flush_at.take()?;
+            Some((local.text.text.clone(), local.text_generation))
+        }) else {
+            return false;
+        };
+        self.queue(
+            BusCommand::SetDraftText(room, text),
+            Effect::Text(room, generation),
+        );
+        true
+    }
+
+    /// Queues `BusCommand::SetDraftText` immediately for `room` even if its
+    /// debounce deadline was already cleared (used when retrying a failed save
+    /// or after an atomic action like Clear/Submit failure recovery).
+    pub(super) fn queue_draft_text_now(&mut self, room: RoomId) {
+        if let Some(local) = self.locals.get_mut(&room) {
+            local.composer_scroll = None;
+            if local.text.text.is_empty() {
+                local.composer_size = ComposerSize::Auto;
+            }
+            local.text_generation += 1;
+            local.draft_flush_at = None;
             let (text, generation) = (local.text.text.clone(), local.text_generation);
             self.queue(
                 BusCommand::SetDraftText(room, text),
                 Effect::Text(room, generation),
             );
         }
+    }
+
+    /// Flushes every room with a pending debounced draft edit immediately.
+    pub(super) fn flush_all_drafts(&mut self) -> bool {
+        let rooms: Vec<RoomId> = self
+            .locals
+            .iter()
+            .filter(|(_, local)| local.draft_flush_at.is_some())
+            .map(|(room, _)| *room)
+            .collect();
+        let mut flushed = false;
+        for room in rooms {
+            flushed |= self.flush_draft_text(room);
+        }
+        flushed
+    }
+
+    /// Flushes any room whose draft debounce window has elapsed at `now`.
+    pub(super) fn flush_due_drafts(&mut self, now: std::time::Instant) -> bool {
+        let rooms: Vec<RoomId> = self
+            .locals
+            .iter()
+            .filter(|(_, local)| local.draft_flush_at.is_some_and(|at| now >= at))
+            .map(|(room, _)| *room)
+            .collect();
+        let mut flushed = false;
+        for room in rooms {
+            flushed |= self.flush_draft_text(room);
+        }
+        flushed
     }
 
     /// Legacy Option+Enter alias for Enter.
@@ -155,7 +232,7 @@ impl BusUi {
             .filter(|local| local.text.text.trim() == "/help")
         {
             local.text = Editor::default();
-            self.text_changed(room);
+            self.queue_draft_text_now(room);
             self.set_form(Form::Help { scroll: 0 });
             self.recipient_menu = false;
             self.detail_path = None;
@@ -199,13 +276,25 @@ impl BusUi {
         }
         for pending in failed {
             match pending.effect {
-                Effect::Text(id, _) => self.text_changed(id),
+                Effect::Text(id, _) => self.queue_draft_text_now(id),
                 Effect::Recipients(id, _) => self.recipients_changed(id),
                 Effect::Files(id) if id != room => self.failed.push(pending),
                 _ => {
                     self.queue(pending.command, pending.effect);
                 }
             }
+        }
+        // Flush any debounced draft edit in another room before submitting, and
+        // clear this room's pending debounce because Submit carries the exact draft
+        // and clears the room draft atomically in the coordinator.
+        let other_rooms: Vec<RoomId> = self
+            .locals
+            .iter()
+            .filter(|(id, local)| **id != room && local.draft_flush_at.is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        for other in other_rooms {
+            self.flush_draft_text(other);
         }
         self.error = None;
         self.submissions.retain(|submission| {
@@ -227,6 +316,7 @@ impl BusUi {
             local.live_draft = None;
             local.text = Editor::default();
             local.text_generation += 1;
+            local.draft_flush_at = None;
             local.composer_size = ComposerSize::Auto;
             local.composer_scroll = None;
         }
@@ -358,7 +448,7 @@ impl BusUi {
             local.text = Editor::new(text);
             local.composer_scroll = None;
         }
-        self.text_changed(room);
+        self.queue_draft_text_now(room);
     }
 
     pub(super) fn history_projection(
@@ -405,7 +495,7 @@ impl BusUi {
             local.history_index = None;
             local.live_draft = None;
         }
-        self.text_changed(room);
+        self.queue_draft_text_now(room);
     }
 
     pub(super) fn edit_in_external_editor(&mut self) -> Result<(), String> {
@@ -475,7 +565,7 @@ impl BusUi {
             local.text = Editor::default();
         }
         self.drag = None;
-        self.text_changed(room);
+        self.queue_draft_text_now(room);
         true
     }
 }

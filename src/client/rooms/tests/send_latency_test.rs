@@ -92,7 +92,9 @@ fn one_enter_sends_promptly_in_a_busy_master_room_without_further_input() {
     ui.open_room(master);
     let navigation = tick_until(&mut ui, WAIT, |ui| ui.pending.is_empty());
 
-    // Type at a brisk human pace with the 100 ms client tick interleaved.
+    // Type at a brisk human pace with the 100 ms client tick interleaved, then
+    // pause once past the debounce window so a coalesced autosave journals
+    // before Enter submits.
     let started = Instant::now();
     for c in "please review the draft".chars() {
         ui.input(
@@ -105,6 +107,8 @@ fn one_enter_sends_promptly_in_a_busy_master_room_without_further_input() {
         }
         std::thread::sleep(Duration::from_millis(60));
     }
+    std::thread::sleep(drafts::DRAFT_SAVE_DEBOUNCE + Duration::from_millis(50));
+    ui.tick();
     // A changed state.json timestamp cannot identify a blocking composer save:
     // the first archive tick can replace it after navigation was acknowledged.
     // Measure saves inside each serialized handler, separately from ticks.

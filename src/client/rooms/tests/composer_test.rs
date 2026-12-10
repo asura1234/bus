@@ -205,9 +205,14 @@ fn explicit_recipient_selection_is_required_after_repeated_submit_keys() {
 fn composer_autosave_and_save_errors_do_not_title_the_composer() {
     let (mut ui, room, _) = fixture();
     key(&mut ui, KeyCode::Char('x'), KeyModifiers::NONE);
+    assert!(
+        ui.pending.is_empty(),
+        "keystrokes must debounce SetDraftText instead of queueing immediately"
+    );
+    ui.flush_due_drafts(std::time::Instant::now() + drafts::DRAFT_SAVE_DEBOUNCE);
     assert!(ui.pending.iter().any(|pending| {
         matches!(&pending.command, BusCommand::SetDraftText(id, text) if *id == room && text == "x")
-    }), "typing must still autosave");
+    }), "typing must still autosave after debounce");
     assert!(!room_screen(&mut ui, 100, 30).contains("Saving"));
     ui.error = Some("Could not save: disk full".into());
     assert!(!room_screen(&mut ui, 100, 30).contains("Could not save: disk full"));
@@ -611,11 +616,15 @@ fn pending_text_commands_coalesce_without_overwriting_the_inflight_generation() 
     let (mut ui, room, _) = fixture();
     ui.locals.get_mut(&room).unwrap().text.insert("a");
     ui.text_changed(room);
+    ui.flush_all_drafts();
     ui.pending.front_mut().unwrap().enqueued = true;
     for _ in 0..100 {
         ui.locals.get_mut(&room).unwrap().text.insert("x");
         ui.text_changed(room);
     }
+    // Debounce keeps the 100 keystrokes out of pending until flushed.
+    assert_eq!(ui.pending.len(), 1);
+    ui.flush_all_drafts();
     assert_eq!(ui.pending.len(), 2);
     assert!(matches!(&ui.pending[0].command,BusCommand::SetDraftText(_,text) if text=="a"));
     assert!(matches!(&ui.pending[1].command,BusCommand::SetDraftText(_,text) if text.len()==101));
@@ -651,6 +660,7 @@ fn storage_recovery_in_the_failed_command_batch_requeues_the_unsaved_draft() {
         .text
         .insert("retained draft");
     ui.text_changed(room);
+    ui.flush_all_drafts();
     let command_id = ui.pending.front().unwrap().id;
     ui.pending.front_mut().unwrap().enqueued = true;
 

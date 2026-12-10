@@ -63,6 +63,7 @@ fn dragging_the_draft_copies_and_typing_replaces_the_selection() {
         &mut Default::default(),
     );
     assert_eq!(ui.locals[&room].text.text, "hello bold world");
+    ui.flush_all_drafts();
     assert!(ui.pending.iter().any(|p| matches!(&p.command,
         BusCommand::SetDraftText(id, text) if *id == room && text == "hello bold world")));
 }

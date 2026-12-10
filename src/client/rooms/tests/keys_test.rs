@@ -239,6 +239,7 @@ fn switching_rooms_restores_the_recall_source_even_after_an_old_save_ack() {
         .recall
         .push(Recalled::now("first recalled prompt".into()));
     key(&mut ui, KeyCode::Char('t'), KeyModifiers::CONTROL);
+    ui.flush_all_drafts();
     let preview = ui
         .pending
         .iter_mut()
@@ -410,6 +411,7 @@ fn recovered_draft_saves_wait_for_snapshot_and_retry_the_latest_edits() {
         .text
         .insert("initial draft");
     ui.text_changed(room);
+    ui.flush_all_drafts();
     ui.locals.get_mut(&room).unwrap().recipients.insert(agent);
     ui.recipients_changed(room);
     let ids: Vec<_> = ui
@@ -441,6 +443,7 @@ fn recovered_draft_saves_wait_for_snapshot_and_retry_the_latest_edits() {
         .text
         .insert(" plus newer edit");
     ui.text_changed(room);
+    ui.flush_all_drafts();
     let mut snapshot = (*ui.snapshot).clone();
     snapshot.last_command_id = *ids.last().unwrap();
     snapshot.revision += 1;

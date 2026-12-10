@@ -532,7 +532,7 @@ impl BusUi {
 
     fn retry_storage_failure(&mut self, pending: Pending) {
         match pending.effect {
-            Effect::Text(room, _) => self.text_changed(room),
+            Effect::Text(room, _) => self.queue_draft_text_now(room),
             Effect::Recipients(room, _) => self.recipients_changed(room),
             effect => {
                 self.queue(pending.command, effect);
@@ -589,7 +589,7 @@ impl BusUi {
         }
         self.reconcile_deleted_targets(&previous.state);
         self.sync_agent_notices();
-        self.sync_request_notices();
+        self.sync_request_notices(&previous.state);
     }
 
     pub fn settle(&mut self) {
@@ -685,7 +685,8 @@ impl BusUi {
 
     /// Called only from client update handling. IO lives in the coordinator worker.
     pub fn tick(&mut self) -> bool {
-        let mut changed = false;
+        let now = std::time::Instant::now();
+        let mut changed = self.flush_due_drafts(now);
         #[cfg(feature = "dev-tools")]
         for event in crate::messaging::coordinator::ui_hits::released_acks() {
             self.receive_event(event);
@@ -708,7 +709,7 @@ impl BusUi {
             }
         }
         self.settle();
-        changed |= self.tick_quit(std::time::Instant::now());
+        changed |= self.tick_quit(now);
         // Confirmation must reach the worker even while an earlier Submit is
         // awaiting its post-poll snapshot. Preserve command order and exact
         // acknowledgements, but enqueue the prefix through deletion together.
@@ -845,6 +846,7 @@ mod tests {
             .text
             .insert("PRIVATE_DRAFT");
         ui.text_changed(room);
+        ui.flush_all_drafts();
         let pending = ui.pending.front_mut().unwrap();
         pending.enqueued = true;
         pending.result = Some(Ok(()));
@@ -979,6 +981,7 @@ mod tests {
         let (mut ui, room) = ui();
         ui.locals.get_mut(&room).unwrap().text.insert("latest");
         ui.text_changed(room);
+        ui.flush_all_drafts();
         ui.request_send(room);
         assert!(ui.locals[&room].text.text.is_empty());
         assert!(ui.pending.iter().any(|pending| matches!(
@@ -1004,6 +1007,7 @@ mod tests {
             .text
             .insert("newer than saved");
         ui.text_changed(room);
+        ui.flush_all_drafts();
         ui.queue(BusCommand::LeaveRoom, Effect::None);
         ui.request_send(room);
         acknowledge(&mut ui, 1, false);
@@ -1020,6 +1024,7 @@ mod tests {
         let (mut ui, room) = ui();
         ui.locals.get_mut(&room).unwrap().text.insert("sent prompt");
         ui.text_changed(room);
+        ui.flush_all_drafts();
         let saved = ui.pending.front().expect("draft save").id;
         ui.request_send(room);
         let id = ui
