@@ -99,8 +99,12 @@ impl Worker {
         if state
             .notify_disk_space(
                 bytes,
-                saved.disk_warning_gb,
-                saved.disk_critical_gb,
+                saved
+                    .disk_warning_gb_enabled
+                    .then_some(saved.disk_warning_gb),
+                saved
+                    .disk_critical_gb_enabled
+                    .then_some(saved.disk_critical_gb),
                 super::io::now_ms(),
             )
             .map_err(|e| e.to_string())?
@@ -125,6 +129,27 @@ impl Worker {
                 saved.disk_warning_gb = value;
             } else {
                 saved.disk_critical_gb = value;
+            }
+        })?;
+        let _ = events.send(BusEvent::SettingsChanged(saved));
+        Ok(())
+    }
+
+    pub(super) fn set_disk_alert_enabled(
+        &mut self,
+        warning: bool,
+        enabled: bool,
+        events: &mpsc::Sender<BusEvent>,
+    ) -> Result<(), String> {
+        let path = self
+            .settings_path
+            .as_deref()
+            .ok_or("Bus settings location unavailable")?;
+        let saved = settings::update(path, |saved| {
+            if warning {
+                saved.disk_warning_gb_enabled = enabled;
+            } else {
+                saved.disk_critical_gb_enabled = enabled;
             }
         })?;
         let _ = events.send(BusEvent::SettingsChanged(saved));

@@ -120,3 +120,64 @@ fn disk_sample_completion_uses_current_shared_settings() {
     assert_eq!(alerts(&worker, room).len(), 1);
     cleanup(worker, dir);
 }
+
+#[test]
+fn disk_sample_completion_honors_disabled_warning_and_critical_checkboxes() {
+    let (mut worker, room, _, _, dir) = setup();
+    std::fs::write(
+        dir.join("settings.json"),
+        json!({
+            "disk_warning_gb": 30,
+            "disk_warning_gb_enabled": false,
+            "disk_critical_gb": 16,
+            "disk_critical_gb_enabled": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (sent, measured) = mpsc::channel();
+    worker.disk_space = DiskSpace::with_source(Arc::new(move |_| {
+        let _ = sent.send(());
+        Ok(4 * GB)
+    }));
+    let now = Instant::now();
+    worker.refresh_disk_space_at(now).unwrap();
+    measured.recv_timeout(Duration::from_secs(1)).unwrap();
+    let until = Instant::now() + Duration::from_secs(2);
+    while worker.disk_space.in_flight() && Instant::now() < until {
+        worker.refresh_disk_space_at(now).unwrap();
+        std::thread::yield_now();
+    }
+    assert!(
+        alerts(&worker, room).is_empty(),
+        "disabled disk checkboxes must suppress alerts"
+    );
+
+    // Re-enable warning only: next sample at 4 GB posts Disk low (not URGENT).
+    std::fs::write(
+        dir.join("settings.json"),
+        json!({
+            "disk_warning_gb": 30,
+            "disk_warning_gb_enabled": true,
+            "disk_critical_gb": 16,
+            "disk_critical_gb_enabled": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    worker
+        .refresh_disk_space_at(now + Duration::from_secs(60))
+        .unwrap();
+    measured.recv_timeout(Duration::from_secs(1)).unwrap();
+    let until = Instant::now() + Duration::from_secs(2);
+    while worker.disk_space.in_flight() && Instant::now() < until {
+        worker
+            .refresh_disk_space_at(now + Duration::from_secs(60))
+            .unwrap();
+        std::thread::yield_now();
+    }
+    let posted = alerts(&worker, room);
+    assert_eq!(posted.len(), 1);
+    assert!(posted[0].text.starts_with("Disk low:"));
+    cleanup(worker, dir);
+}

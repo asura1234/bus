@@ -22,8 +22,8 @@ impl BusState {
     /// agent's episode start dedupe both reminders across restarts.
     pub(crate) fn notify_idle_agents(
         &mut self,
-        limit: u32,
-        minutes: u32,
+        limit: Option<u32>,
+        minutes: Option<u32>,
         now_ms: u64,
         alerted: &mut BTreeSet<RoomId>,
     ) -> Result<bool, ModelError> {
@@ -35,49 +35,53 @@ impl BusState {
             .collect();
         alerted.retain(|room| rooms.contains(room));
         let mut changed = false;
-        for room in rooms {
-            if alerted.contains(&room) {
-                if self
-                    .idle_workers(room, |agent| self.finished(agent, now_ms))
-                    .len()
-                    <= limit as usize
-                {
-                    alerted.remove(&room);
+        if let Some(limit) = limit {
+            for room in rooms {
+                if alerted.contains(&room) {
+                    if self
+                        .idle_workers(room, |agent| self.finished(agent, now_ms))
+                        .len()
+                        <= limit as usize
+                    {
+                        alerted.remove(&room);
+                    }
+                    continue;
                 }
-                continue;
+                let idle = self.idle_workers(room, |agent| self.finished(agent, now_ms));
+                if idle.len() <= limit as usize {
+                    continue;
+                }
+                // post_bus_notice(None) falls back to the developer; never take that route.
+                let Some(orchestrator) = self.notice_orchestrator(room, None) else {
+                    continue;
+                };
+                alerted.insert(room);
+                if self.idle_alerted_before(room, &idle) {
+                    continue;
+                }
+                let labels = idle
+                    .iter()
+                    .map(|id| self.agent_message_label(*id))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let text = format!(
+                    "{} agents in room {} are idle (limit {}): {}{}",
+                    idle.len(),
+                    room.0,
+                    limit,
+                    labels,
+                    IDLE_ALERT_ACTION
+                );
+                let id = self.post_orchestrator_notice(room, orchestrator, text, now_ms)?;
+                let request = self
+                    .requests
+                    .get_mut(&id)
+                    .ok_or(ModelError::UnknownRequest(id))?;
+                request.prompt.idle_agent_ids = idle.into_iter().collect();
+                changed = true;
             }
-            let idle = self.idle_workers(room, |agent| self.finished(agent, now_ms));
-            if idle.len() <= limit as usize {
-                continue;
-            }
-            // post_bus_notice(None) falls back to the developer; never take that route.
-            let Some(orchestrator) = self.notice_orchestrator(room, None) else {
-                continue;
-            };
-            alerted.insert(room);
-            if self.idle_alerted_before(room, &idle) {
-                continue;
-            }
-            let labels = idle
-                .iter()
-                .map(|id| self.agent_message_label(*id))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let text = format!(
-                "{} agents in room {} are idle (limit {}): {}{}",
-                idle.len(),
-                room.0,
-                limit,
-                labels,
-                IDLE_ALERT_ACTION
-            );
-            let id = self.post_orchestrator_notice(room, orchestrator, text, now_ms)?;
-            let request = self
-                .requests
-                .get_mut(&id)
-                .ok_or(ModelError::UnknownRequest(id))?;
-            request.prompt.idle_agent_ids = idle.into_iter().collect();
-            changed = true;
+        } else {
+            alerted.clear();
         }
         // A count notice must not skip the duration pass: `||` would leave
         // that tick's episode clock unrecorded and save it on the next tick.
@@ -88,8 +92,12 @@ impl BusState {
     /// One notice per continuous idle episode, only to the work room's orchestrator.
     /// The episode clock is saved on the agent so a restart's Unavailable gap
     /// neither repeats a notice nor forgets time already idle.
-    fn notify_idle_duration(&mut self, minutes: u32, now_ms: u64) -> Result<bool, ModelError> {
-        let threshold_ms = u64::from(minutes).saturating_mul(MS_PER_MINUTE);
+    fn notify_idle_duration(
+        &mut self,
+        minutes: Option<u32>,
+        now_ms: u64,
+    ) -> Result<bool, ModelError> {
+        let threshold_ms = minutes.map(|m| u64::from(m).saturating_mul(MS_PER_MINUTE));
         let ids: Vec<_> = self.agents.keys().copied().collect();
         let mut changed = false;
         for id in ids {
@@ -103,8 +111,8 @@ impl BusState {
     fn update_idle_duration(
         &mut self,
         id: AgentId,
-        minutes: u32,
-        threshold_ms: u64,
+        minutes: Option<u32>,
+        threshold_ms: Option<u64>,
         now_ms: u64,
     ) -> Result<bool, ModelError> {
         if !self.sitting_idle(id) {
@@ -119,6 +127,9 @@ impl BusState {
             )
         };
         let (start, changed) = self.remember_episode_start(id, saved, status_since)?;
+        let (Some(minutes), Some(threshold_ms)) = (minutes, threshold_ms) else {
+            return Ok(changed);
+        };
         if now_ms.saturating_sub(start) <= threshold_ms || noticed == Some(start) {
             return Ok(changed);
         }

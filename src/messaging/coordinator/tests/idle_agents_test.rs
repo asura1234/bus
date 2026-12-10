@@ -1056,6 +1056,65 @@ fn raising_the_minutes_threshold_above_the_current_idle_time_stays_quiet() {
 }
 
 #[test]
+fn disabled_idle_agents_alert_suppresses_count_notices_only_until_reenabled() {
+    let mut r = setup(true, 6);
+    let (events, receiver) = mpsc::channel();
+    r.worker
+        .command(BusCommand::SetIdleAgentsAlertEnabled(false), &events)
+        .unwrap();
+    assert!(receiver.try_iter().any(|event| {
+        matches!(event, BusEvent::SettingsChanged(saved) if !saved.idle_agents_alert_enabled)
+    }));
+    idle(&mut r.worker, &r.workers[1..]);
+    sit(&mut r.worker, &[r.workers[0]], 6 * 60_000);
+    refresh(&mut r.worker);
+    assert!(alerts(&r.worker, r.room).is_empty());
+    // Duration notices are controlled independently and still fire while count is off.
+    assert_eq!(duration_notices(&r.worker, r.room).len(), 1);
+
+    // Re-enabling immediately fires the count alert.
+    r.worker
+        .command(BusCommand::SetIdleAgentsAlertEnabled(true), &events)
+        .unwrap();
+    assert!(receiver.try_iter().any(|event| {
+        matches!(event, BusEvent::SettingsChanged(saved) if saved.idle_agents_alert_enabled)
+    }));
+    assert_eq!(alerts(&r.worker, r.room).len(), 1);
+    cleanup(r);
+}
+
+#[test]
+fn disabled_idle_alert_minutes_suppresses_duration_notices_only_until_reenabled() {
+    let mut r = setup(true, 6);
+    let (events, receiver) = mpsc::channel();
+    r.worker
+        .command(BusCommand::SetIdleAlertMinutesEnabled(false), &events)
+        .unwrap();
+    assert!(receiver.try_iter().any(|event| {
+        matches!(event, BusEvent::SettingsChanged(saved) if !saved.idle_alert_minutes_enabled)
+    }));
+    sit(&mut r.worker, &[r.workers[0]], 6 * 60_000);
+    refresh(&mut r.worker);
+    assert!(duration_notices(&r.worker, r.room).is_empty());
+
+    // Count alerts are controlled independently and still fire while duration is off.
+    idle(&mut r.worker, &r.workers);
+    refresh(&mut r.worker);
+    assert_eq!(alerts(&r.worker, r.room).len(), 1);
+    assert!(duration_notices(&r.worker, r.room).is_empty());
+
+    // Re-enabling immediately fires the duration notice for an already-overdue worker.
+    r.worker
+        .command(BusCommand::SetIdleAlertMinutesEnabled(true), &events)
+        .unwrap();
+    assert!(receiver.try_iter().any(|event| {
+        matches!(event, BusEvent::SettingsChanged(saved) if saved.idle_alert_minutes_enabled)
+    }));
+    assert!(!duration_notices(&r.worker, r.room).is_empty());
+    cleanup(r);
+}
+
+#[test]
 fn a_master_orchestrator_is_not_an_idle_duration_notice() {
     let mut r = setup(true, 1);
     sit(&mut r.worker, &[r.workers[0]], 4 * 60_000);

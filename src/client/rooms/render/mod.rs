@@ -80,12 +80,17 @@ pub(super) enum Action {
     ToggleSound(SoundTarget),
     /// Picks the next (true) or previous system sound for a Settings sound row.
     CycleSound(SoundTarget, bool),
+    ToggleMaxCompactionsPerAgent,
     AdjustCompactionLimit(bool),
+    ToggleIdleAgentsAlert,
     /// Raises (true) or lowers the idle agents alert by one.
     AdjustIdleAgentsAlert(bool),
+    ToggleIdleAlertMinutes,
     /// Raises (true) or lowers the idle-duration threshold by one minute.
     AdjustIdleAlertMinutes(bool),
+    ToggleDiskWarningGb,
     AdjustDiskWarningGb(bool),
+    ToggleDiskCriticalGb,
     AdjustDiskCriticalGb(bool),
     /// Widens (true) or narrows the room sidebar by one cell.
     AdjustSidebarWidth(bool),
@@ -191,6 +196,7 @@ pub(super) enum SoundSettingsLine {
         label: &'static str,
         value: String,
         adjust: fn(bool) -> Action,
+        toggle: Option<(bool, Action)>,
     },
     ErrorOrchestrator {
         field: usize,

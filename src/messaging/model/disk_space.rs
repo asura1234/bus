@@ -32,8 +32,8 @@ impl BusState {
     pub(crate) fn notify_disk_space(
         &mut self,
         bytes: u64,
-        warning: u32,
-        critical: u32,
+        warning: Option<u32>,
+        critical: Option<u32>,
         now_ms: u64,
     ) -> Result<bool, ModelError> {
         let rooms: Vec<_> = self
@@ -46,8 +46,10 @@ impl BusState {
         let mut changed = false;
         for (room, before) in rooms {
             let next = DiskAlerts {
-                warning_sent: latch(before.warning_sent, bytes, warning),
-                critical_sent: latch(before.critical_sent, bytes, critical),
+                warning_sent: warning
+                    .is_some_and(|threshold| latch(before.warning_sent, bytes, threshold)),
+                critical_sent: critical
+                    .is_some_and(|threshold| latch(before.critical_sent, bytes, threshold)),
             };
             let recipient = self.notice_orchestrator(room, None);
             let critical_crossed = next.critical_sent && !before.critical_sent;

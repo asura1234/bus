@@ -49,10 +49,25 @@ impl Worker {
             C::SetMaxCompactionsPerAgent(limit) => {
                 return self.set_max_compactions_per_agent(limit, events);
             }
+            C::SetMaxCompactionsPerAgentEnabled(enabled) => {
+                return self.set_max_compactions_per_agent_enabled(enabled, events);
+            }
             C::SetIdleAgentsAlert(limit) => return self.set_idle_agents_alert(limit, events),
+            C::SetIdleAgentsAlertEnabled(enabled) => {
+                return self.set_idle_agents_alert_enabled(enabled, events);
+            }
             C::SetIdleAlertMinutes(minutes) => return self.set_idle_alert_minutes(minutes, events),
+            C::SetIdleAlertMinutesEnabled(enabled) => {
+                return self.set_idle_alert_minutes_enabled(enabled, events);
+            }
             C::SetDiskWarningGb(value) => return self.set_disk_threshold(true, value, events),
+            C::SetDiskWarningGbEnabled(enabled) => {
+                return self.set_disk_alert_enabled(true, enabled, events);
+            }
             C::SetDiskCriticalGb(value) => return self.set_disk_threshold(false, value, events),
+            C::SetDiskCriticalGbEnabled(enabled) => {
+                return self.set_disk_alert_enabled(false, enabled, events);
+            }
             C::SetFeishuRecipient(recipient) => {
                 return self.set_feishu_recipient(recipient, events);
             }

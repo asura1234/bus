@@ -102,10 +102,15 @@ pub(crate) enum BusCommand {
     /// Every work room's sound name (None is Bus's own ding), also saved for new rooms.
     SetAllRoomsSoundName(Option<String>),
     SetMaxCompactionsPerAgent(u32),
+    SetMaxCompactionsPerAgentEnabled(bool),
     SetIdleAgentsAlert(u32),
+    SetIdleAgentsAlertEnabled(bool),
     SetIdleAlertMinutes(u32),
+    SetIdleAlertMinutesEnabled(bool),
     SetDiskWarningGb(u32),
+    SetDiskWarningGbEnabled(bool),
     SetDiskCriticalGb(u32),
+    SetDiskCriticalGbEnabled(bool),
     /// The room sidebar's width in cells, clamped to the settings range.
     SetSidebarWidth(u16),
     SetErrorOrchestrator(Option<String>),

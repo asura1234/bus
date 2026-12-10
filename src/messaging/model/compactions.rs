@@ -3,10 +3,13 @@ use super::{AgentId, BusState, ModelError, RoomKind};
 
 impl BusState {
     /// The notice and its latch are part of the same saved state. Raising the
-    /// limit above the current count re-arms it without discarding history.
+    /// limit above the current count re-arms it without discarding history,
+    /// even while notifications are disabled so re-enabling after reaching
+    /// the higher limit still alerts.
     pub(crate) fn notify_compaction_limits(
         &mut self,
         limit: u32,
+        enabled: bool,
         now_ms: u64,
     ) -> Result<bool, ModelError> {
         let workers: Vec<_> =
@@ -32,7 +35,7 @@ impl BusState {
                         .limit_notice_sent = false;
                     changed = true;
                 }
-            } else if !compactions.limit_notice_sent {
+            } else if enabled && !compactions.limit_notice_sent {
                 self.post_compaction_notice(id, now_ms)?;
                 self.agents
                     .get_mut(&id)

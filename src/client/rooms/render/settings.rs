@@ -67,18 +67,30 @@ impl BusUi {
             label: "Max compactions per agent (1–100)",
             value: self.settings.max_compactions_per_agent.to_string(),
             adjust: Action::AdjustCompactionLimit,
+            toggle: Some((
+                self.settings.max_compactions_per_agent_enabled,
+                Action::ToggleMaxCompactionsPerAgent,
+            )),
         });
         lines.push(SoundSettingsLine::Stepper {
             field: self.idle_agents_field(),
             label: "Idle agents alert (1–10)",
             value: self.settings.idle_agents_alert.to_string(),
             adjust: Action::AdjustIdleAgentsAlert,
+            toggle: Some((
+                self.settings.idle_agents_alert_enabled,
+                Action::ToggleIdleAgentsAlert,
+            )),
         });
         lines.push(SoundSettingsLine::Stepper {
             field: self.idle_alert_minutes_field(),
             label: "Idle alert (minutes, 1–60)",
             value: self.settings.idle_alert_minutes.to_string(),
             adjust: Action::AdjustIdleAlertMinutes,
+            toggle: Some((
+                self.settings.idle_alert_minutes_enabled,
+                Action::ToggleIdleAlertMinutes,
+            )),
         });
         lines.push(SoundSettingsLine::Empty(""));
         lines.push(SoundSettingsLine::Heading("DISK"));
@@ -87,12 +99,20 @@ impl BusUi {
             label: "Disk warning (GB free)",
             value: self.settings.disk_warning_gb.to_string(),
             adjust: Action::AdjustDiskWarningGb,
+            toggle: Some((
+                self.settings.disk_warning_gb_enabled,
+                Action::ToggleDiskWarningGb,
+            )),
         });
         lines.push(SoundSettingsLine::Stepper {
             field: self.disk_critical_field(),
             label: "Disk critical (GB free)",
             value: self.settings.disk_critical_gb.to_string(),
             adjust: Action::AdjustDiskCriticalGb,
+            toggle: Some((
+                self.settings.disk_critical_gb_enabled,
+                Action::ToggleDiskCriticalGb,
+            )),
         });
         lines.push(SoundSettingsLine::Empty(""));
         lines.push(SoundSettingsLine::Heading("SIDEBAR"));
@@ -101,6 +121,7 @@ impl BusUi {
             label: "Sidebar width (20–60)",
             value: self.settings.sidebar_width.to_string(),
             adjust: Action::AdjustSidebarWidth,
+            toggle: None,
         });
         lines.push(SoundSettingsLine::Empty(""));
         lines.push(SoundSettingsLine::Heading("NOTIFICATIONS"));
@@ -288,7 +309,10 @@ impl BusUi {
                 label,
                 value,
                 adjust,
-            } => self.stepper_settings_row(view, rect, *field, label, value, *adjust),
+                toggle,
+            } => {
+                self.stepper_settings_row(view, rect, *field, label, value, *adjust, toggle.clone())
+            }
             SoundSettingsLine::ErrorOrchestrator { field } => {
                 let selected = self.settings.error_orchestrator.as_deref().unwrap_or("Off");
                 let available = self
@@ -440,8 +464,10 @@ impl BusUi {
         );
     }
 
-    /// A Settings stepper: its label, then `‹ value ›` at the right edge
-    /// where each arrow is a click target for `adjust(false)` / `adjust(true)`.
+    /// A Settings stepper: its label (with an optional `[x]`/`[ ]` checkbox),
+    /// then `‹ value ›` at the right edge where each arrow is a click target
+    /// for `adjust(false)` / `adjust(true)`.
+    #[allow(clippy::too_many_arguments)]
     fn stepper_settings_row(
         &self,
         view: &mut View,
@@ -450,9 +476,18 @@ impl BusUi {
         label: &str,
         value: &str,
         adjust: fn(bool) -> Action,
+        toggle: Option<(bool, Action)>,
     ) {
         let selected = self.settings_field == field;
-        let label_width = unicode_width::UnicodeWidthStr::width(label);
+        let (rendered_label, label_action, value_muted) = match toggle {
+            Some((enabled, action)) => (
+                format!("[{}] {label}", if enabled { "x" } else { " " }),
+                Some(action),
+                !enabled,
+            ),
+            None => (label.to_owned(), None, false),
+        };
+        let label_width = unicode_width::UnicodeWidthStr::width(rendered_label.as_str());
         let reserved = (label_width + 1).min(usize::from(rect.width / 2));
         let available = usize::from(rect.width).saturating_sub(reserved);
         let value = crate::utils::text::width::truncate_end(value, available.saturating_sub(4));
@@ -467,8 +502,8 @@ impl BusUi {
                 rect.width.saturating_sub(choice_width + 1),
                 1,
             ),
-            label,
-            None,
+            rendered_label,
+            label_action,
             selected,
             false,
         );
@@ -489,7 +524,7 @@ impl BusUi {
             format!("{value} ›"),
             Some(adjust(true)),
             selected,
-            false,
+            value_muted,
         );
     }
 }

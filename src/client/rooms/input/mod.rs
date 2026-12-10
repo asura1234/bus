@@ -532,6 +532,7 @@ impl BusUi {
     }
 
     fn open_sound_settings(&mut self) {
+        self.refresh_alert_settings_from_disk();
         self.settings_field = 0;
         self.settings_scroll = 0;
         if self.system_sounds.is_none() {
@@ -676,10 +677,15 @@ impl BusUi {
             Action::EditFeishuRecipient => self.open_feishu_setting(false),
             Action::EditFeishuCli => self.open_feishu_setting(true),
             Action::ToggleFeishuNotifications => self.toggle_feishu_notifications(),
+            Action::ToggleMaxCompactionsPerAgent => self.toggle_compaction_limit(),
             Action::AdjustCompactionLimit(forward) => self.adjust_compaction_limit(forward),
+            Action::ToggleIdleAgentsAlert => self.toggle_idle_agents_alert(),
             Action::AdjustIdleAgentsAlert(up) => self.adjust_idle_agents_alert(up),
+            Action::ToggleIdleAlertMinutes => self.toggle_idle_alert_minutes(),
             Action::AdjustIdleAlertMinutes(up) => self.adjust_idle_alert_minutes(up),
+            Action::ToggleDiskWarningGb => self.toggle_disk_threshold(true),
             Action::AdjustDiskWarningGb(up) => self.adjust_disk_threshold(true, up),
+            Action::ToggleDiskCriticalGb => self.toggle_disk_threshold(false),
             Action::AdjustDiskCriticalGb(up) => self.adjust_disk_threshold(false, up),
             Action::AdjustSidebarWidth(wider) => self.adjust_sidebar_width(wider),
             Action::Cancel => {

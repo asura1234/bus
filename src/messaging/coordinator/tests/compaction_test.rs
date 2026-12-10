@@ -328,6 +328,79 @@ fn settings_command_saves_publishes_and_rearms_before_the_next_compaction() {
 }
 
 #[test]
+fn disabled_compaction_limit_suppresses_notices_until_reenabled() {
+    let (mut worker, agent, room, _, dir) = setup(true);
+    let (events, receiver) = mpsc::channel();
+    worker
+        .command(BusCommand::SetMaxCompactionsPerAgentEnabled(false), &events)
+        .unwrap();
+    assert!(matches!(
+        receiver.recv().unwrap(),
+        BusEvent::SettingsChanged(saved) if !saved.max_compactions_per_agent_enabled
+    ));
+    compact(&mut worker, agent, 5);
+    assert!(notices(&worker, room).is_empty());
+
+    // Re-enabling immediately notifies for a worker already at or above the limit.
+    worker
+        .command(BusCommand::SetMaxCompactionsPerAgentEnabled(true), &events)
+        .unwrap();
+    assert!(matches!(
+        receiver.recv().unwrap(),
+        BusEvent::SettingsChanged(saved) if saved.max_compactions_per_agent_enabled
+    ));
+    assert_eq!(notices(&worker, room).len(), 1);
+    cleanup(worker, dir);
+}
+
+#[test]
+fn raising_compaction_limit_while_muted_rearms_for_crossing_after_reenable() {
+    let (mut worker, agent, room, _, dir) = setup(true);
+    let (events, _receiver) = mpsc::channel();
+    worker
+        .command(BusCommand::SetMaxCompactionsPerAgent(1), &events)
+        .unwrap();
+    compact(&mut worker, agent, 1);
+    assert_eq!(notices(&worker, room).len(), 1);
+    assert!(
+        worker
+            .state
+            .agent(agent)
+            .unwrap()
+            .compactions
+            .limit_notice_sent
+    );
+
+    // Mute, raise limit to 3 (above count 1), then compact up to 3 while muted.
+    worker
+        .command(BusCommand::SetMaxCompactionsPerAgentEnabled(false), &events)
+        .unwrap();
+    worker
+        .command(BusCommand::SetMaxCompactionsPerAgent(3), &events)
+        .unwrap();
+    assert!(
+        !worker
+            .state
+            .agent(agent)
+            .unwrap()
+            .compactions
+            .limit_notice_sent,
+        "raising limit above current count while muted must rearm the latch"
+    );
+    compact(&mut worker, agent, 2);
+    assert_eq!(notices(&worker, room).len(), 1, "no notice while muted");
+
+    // Re-enabling at count 3 must post the handover notice for 3.
+    worker
+        .command(BusCommand::SetMaxCompactionsPerAgentEnabled(true), &events)
+        .unwrap();
+    let posted = notices(&worker, room);
+    assert_eq!(posted.len(), 2);
+    assert!(posted[1].text.contains("reached 3 compactions"));
+    cleanup(worker, dir);
+}
+
+#[test]
 fn rearmed_notice_stays_rearmed_across_a_restart() {
     let (mut worker, agent, room, _, dir) = setup(true);
     compact(&mut worker, agent, 5);
