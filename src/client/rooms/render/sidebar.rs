@@ -1,5 +1,8 @@
 //! Sidebar status, labels, animation colors and frame assembly.
-use super::super::{agent_creation::CreationState, deletion::DeleteTarget};
+use super::super::{
+    agent_creation::{CreationState, DismissedAgentCreation},
+    deletion::DeleteTarget,
+};
 use super::super::{
     forms::{Form, Rename, RenameTarget},
     BusUi,
@@ -341,8 +344,13 @@ impl BusUi {
         let sidebar = view.sidebar;
         let sw = sidebar.width.saturating_sub(3);
         let rooms: Vec<_> = self.snapshot.state.rooms().collect();
-        let agents =
-            Self::sidebar_measure_agents(&self.snapshot.state, self.room, self.rename.as_ref(), sw);
+        let agents = Self::sidebar_measure_agents(
+            &self.snapshot.state,
+            self.room,
+            self.rename.as_ref(),
+            &self.dismissed_agent_creations,
+            sw,
+        );
         let work_rooms = rooms
             .iter()
             .filter(|room| room.kind == RoomKind::Work)
@@ -390,13 +398,17 @@ impl BusUi {
         state: &'a BusState,
         room: Option<RoomId>,
         rename: Option<&Rename>,
+        dismissed: &std::collections::BTreeMap<u64, DismissedAgentCreation>,
         sw: u16,
     ) -> Vec<SidebarAgent<'a>> {
         // Measure logical sidebar rows once; only visible rows become labels
         // and hit targets. Expanded paths supply both height and display lines.
         state
             .agents()
-            .filter(|a| Some(a.room_id) == room)
+            .filter(|a| {
+                Some(a.room_id) == room
+                    && !dismissed.values().any(|entry| entry.agent == Some(a.id))
+            })
             .map(|agent| {
                 let rename_error = rename
                     .filter(|r| r.target == RenameTarget::Agent(agent.id))

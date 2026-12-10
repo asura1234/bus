@@ -1311,3 +1311,205 @@ fn dismissing_launch_after_agent_added_before_roster_snapshot_deletes_acknowledg
         "acknowledged-first dismissal must retire once DeleteAgent settles"
     );
 }
+
+#[test]
+fn cancelling_deferred_same_name_replacement_after_old_roster_snapshot_uses_provisional_x_without_modal(
+) {
+    use crossterm::event::{MouseButton, MouseEventKind};
+
+    let (mut ui, room, _) = fixture();
+    let input = crate::messaging::coordinator::agents::AddAgent {
+        room,
+        name: "again".into(),
+        provider: Provider::ClaudeCode,
+        cwd: "/project".into(),
+        extra_args: String::new(),
+        consent_project_hooks: false,
+    };
+    ui.submit_agent_creation(
+        BusCommand::AddAgent(input.clone()),
+        room,
+        input.name.clone(),
+    );
+    let first_cmd = ui.creation_origins.back().unwrap().id;
+    ui.pending
+        .iter_mut()
+        .find(|pending| pending.id == first_cmd)
+        .unwrap()
+        .enqueued = true;
+
+    ui.dismiss_provisional_agent(first_cmd);
+    ui.submit_agent_creation(
+        BusCommand::AddAgent(input.clone()),
+        room,
+        input.name.clone(),
+    );
+    let replacement_id = *ui
+        .provisional_agents()
+        .next()
+        .expect("deferred replacement must be visible")
+        .0;
+
+    // The first dismissed launch finishes and its roster snapshot arrives while
+    // DeleteAgent(old_agent) is still pending.
+    let mut old_roster = (*ui.snapshot).clone();
+    let old_agent = old_roster
+        .state
+        .create_agent(room, "again", Provider::ClaudeCode, "/project".into(), None)
+        .unwrap();
+    old_roster.last_command_id = first_cmd;
+    ui.receive_event(BusEvent::AgentAdded {
+        agent: old_agent,
+        command_id: first_cmd,
+    });
+    ui.receive_event(BusEvent::CommandFinished {
+        command_id: first_cmd,
+        result: Ok(()),
+    });
+    ui.receive_snapshot(Arc::new(old_roster));
+    ui.settle();
+
+    let screen = room_screen(&mut ui, 120, 40);
+    assert!(
+        screen.contains("again") && screen.contains("Launching ×"),
+        "deferred replacement must keep its provisional Launching × row while old_agent deletes: {screen}"
+    );
+    assert!(
+        !ui.view
+            .hits
+            .iter()
+            .any(|hit| hit.action
+                == render::Action::Delete(deletion::DeleteTarget::Agent(old_agent))),
+        "dismissed auto-deleting roster agent must not hijack the sidebar ×"
+    );
+    let hit = ui
+        .view
+        .hits
+        .iter()
+        .find(|hit| hit.action == render::Action::DismissProvisionalAgent(replacement_id))
+        .expect("visible × must target the deferred replacement")
+        .rect;
+    mouse(
+        &mut ui,
+        MouseEventKind::Down(MouseButton::Left),
+        hit.x,
+        hit.y,
+    );
+    assert!(
+        ui.deletion.is_none(),
+        "cancelling the deferred replacement must not open a confirmation modal"
+    );
+    assert_eq!(ui.provisional_agents().count(), 0);
+
+    let delete_id = ui
+        .pending
+        .iter()
+        .find_map(|pending| {
+            matches!(pending.command, BusCommand::DeleteAgent(id) if id == old_agent)
+                .then_some(pending.id)
+        })
+        .expect("old_agent auto-delete must still be queued");
+    for pending in &mut ui.pending {
+        if matches!(pending.command, BusCommand::SelectRoom(_)) {
+            pending.result = Some(Ok(()));
+        }
+    }
+    let mut deleted = (*ui.snapshot).clone();
+    deleted.state.delete_agent(old_agent, 0).unwrap();
+    deleted.last_command_id = delete_id;
+    ui.receive_event(BusEvent::CommandFinished {
+        command_id: delete_id,
+        result: Ok(()),
+    });
+    ui.receive_snapshot(Arc::new(deleted));
+    ui.settle();
+
+    assert!(ui.dismissed_agent_creations.is_empty());
+    assert!(
+        !ui.pending
+            .iter()
+            .any(|pending| matches!(pending.command, BusCommand::AddAgent(_))),
+        "cancelled deferred replacement must never flush after old_agent deletes"
+    );
+}
+
+#[test]
+fn holding_agent_added_across_add_settlement_still_auto_deletes_dismissed_agent() {
+    let (mut ui, room, _) = fixture();
+    let input = crate::messaging::coordinator::agents::AddAgent {
+        room,
+        name: "held-ack".into(),
+        provider: Provider::ClaudeCode,
+        cwd: "/project".into(),
+        extra_args: String::new(),
+        consent_project_hooks: false,
+    };
+    ui.submit_agent_creation(
+        BusCommand::AddAgent(input.clone()),
+        room,
+        input.name.clone(),
+    );
+    let command_id = ui.creation_origins.back().unwrap().id;
+    ui.pending
+        .iter_mut()
+        .find(|pending| pending.id == command_id)
+        .unwrap()
+        .enqueued = true;
+
+    ui.dismiss_provisional_agent(command_id);
+    assert!(ui.dismissed_agent_creations.contains_key(&command_id));
+
+    // CommandFinished(Ok(())) and the roster snapshot settle BEFORE AgentAdded is released.
+    let mut roster = (*ui.snapshot).clone();
+    let agent = roster
+        .state
+        .create_agent(room, &input.name, input.provider, "/project".into(), None)
+        .unwrap();
+    roster.last_command_id = command_id;
+    ui.receive_event(BusEvent::CommandFinished {
+        command_id,
+        result: Ok(()),
+    });
+    ui.receive_snapshot(Arc::new(roster));
+    ui.settle();
+
+    assert!(
+        ui.dismissed_agent_creations.contains_key(&command_id),
+        "successful add settlement without SetupRequired must retain dismissal until AgentAdded arrives"
+    );
+
+    // Releasing the held AgentAdded must queue DeleteAgent and must not open the terminal.
+    ui.receive_event(BusEvent::AgentAdded { agent, command_id });
+    assert!(
+        ui.terminal.is_none(),
+        "released AgentAdded for a dismissed launch must not open its terminal"
+    );
+    let delete_id = ui
+        .pending
+        .iter()
+        .find_map(|pending| {
+            matches!(pending.command, BusCommand::DeleteAgent(id) if id == agent)
+                .then_some(pending.id)
+        })
+        .expect("released AgentAdded must queue DeleteAgent for the exact dismissed agent");
+
+    for pending in &mut ui.pending {
+        if matches!(pending.command, BusCommand::SelectRoom(_)) {
+            pending.result = Some(Ok(()));
+        }
+    }
+    let mut deleted = (*ui.snapshot).clone();
+    deleted.state.delete_agent(agent, 0).unwrap();
+    deleted.last_command_id = delete_id;
+    ui.receive_event(BusEvent::CommandFinished {
+        command_id: delete_id,
+        result: Ok(()),
+    });
+    ui.receive_snapshot(Arc::new(deleted));
+    ui.settle();
+
+    assert!(
+        ui.dismissed_agent_creations.is_empty(),
+        "dismissal must retire once the delayed DeleteAgent settles"
+    );
+}

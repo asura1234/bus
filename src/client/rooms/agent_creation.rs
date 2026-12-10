@@ -29,6 +29,7 @@ pub(super) struct DismissedAgentCreation {
     pub(super) agent: Option<AgentId>,
     pub(super) delete_command_id: Option<u64>,
     pub(super) add_settled: bool,
+    pub(super) setup_required: bool,
 }
 
 pub(super) enum CreationState {
@@ -38,6 +39,12 @@ pub(super) enum CreationState {
 }
 
 impl BusUi {
+    pub(super) fn is_dismissed_roster_agent(&self, agent: AgentId) -> bool {
+        self.dismissed_agent_creations
+            .values()
+            .any(|dismissed| dismissed.agent == Some(agent))
+    }
+
     /// Only the snapshot's roster entries can receive messages or open terminals.
     pub(super) fn provisional_agents(&self) -> impl Iterator<Item = (&u64, &AgentCreation)> {
         self.agent_creations.iter().filter(|(_, creation)| {
@@ -45,11 +52,12 @@ impl BusUi {
                 && creation
                     .roster_agent
                     .is_none_or(|id| self.snapshot.state.agent(id).is_none())
-                && !self
-                    .snapshot
-                    .state
-                    .agents()
-                    .any(|agent| agent.room_id == creation.room && agent.name == creation.name)
+                && (creation.deferred.is_some()
+                    || !self.snapshot.state.agents().any(|agent| {
+                        agent.room_id == creation.room
+                            && agent.name == creation.name
+                            && !self.is_dismissed_roster_agent(agent.id)
+                    }))
         })
     }
 
@@ -71,10 +79,7 @@ impl BusUi {
                     .agent_creations
                     .values()
                     .any(|creation| creation.roster_agent == Some(agent.id))
-                || self
-                    .dismissed_agent_creations
-                    .values()
-                    .any(|dismissed| dismissed.agent == Some(agent.id))
+                || self.is_dismissed_roster_agent(agent.id)
             {
                 return None;
             }
@@ -175,6 +180,14 @@ impl BusUi {
         orchestrator: Option<OrchestratorSpec>,
         notice: SetupNotice,
     ) {
+        if let Some(dismissed) = self.dismissed_agent_creations.get_mut(&command_id) {
+            dismissed.setup_required = true;
+            if dismissed.add_settled && dismissed.delete_command_id.is_none() {
+                self.dismissed_agent_creations.remove(&command_id);
+                self.flush_deferred_agent_creations();
+            }
+            return;
+        }
         let Some(creation) = self.agent_creations.get_mut(&command_id) else {
             return;
         };
@@ -254,6 +267,7 @@ impl BusUi {
                     agent: Some(agent),
                     delete_command_id: Some(delete_id),
                     add_settled,
+                    setup_required: false,
                 },
             );
             if self.terminal == Some(agent) {
@@ -268,6 +282,7 @@ impl BusUi {
                     agent: None,
                     delete_command_id: None,
                     add_settled: false,
+                    setup_required: false,
                 },
             );
         }
@@ -314,7 +329,11 @@ impl BusUi {
         }
     }
 
-    pub(super) fn settle_dismissed_agent_creation(&mut self, settled_id: u64) {
+    pub(super) fn settle_dismissed_agent_creation(
+        &mut self,
+        settled_id: u64,
+        result: &Result<(), String>,
+    ) {
         if let Some(dismissed) = self.dismissed_agent_creations.get_mut(&settled_id) {
             dismissed.add_settled = true;
         }
@@ -326,7 +345,12 @@ impl BusUi {
                     dismissed.add_settled || !pending.iter().any(|pending| pending.id == cmd_id);
                 return !add_done;
             }
-            !(cmd_id == settled_id && dismissed.delete_command_id.is_none())
+            if cmd_id == settled_id {
+                let confirmed_no_pending_ack =
+                    result.is_err() || dismissed.setup_required || dismissed.agent.is_some();
+                return !(dismissed.delete_command_id.is_none() && confirmed_no_pending_ack);
+            }
+            true
         });
         self.flush_deferred_agent_creations();
     }
@@ -362,7 +386,7 @@ impl BusUi {
     }
 
     pub(super) fn settle_agent_creation(&mut self, command_id: u64, result: &Result<(), String>) {
-        self.settle_dismissed_agent_creation(command_id);
+        self.settle_dismissed_agent_creation(command_id, result);
         let Some(creation) = self.agent_creations.get_mut(&command_id) else {
             return;
         };
