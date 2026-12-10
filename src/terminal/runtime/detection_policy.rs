@@ -709,8 +709,9 @@ mod tests {
 
     #[test]
     fn agy_zero_subagents_footer_does_not_force_working() {
-        let screen = include_str!("../../../tests/fixtures/agy-activity/working-with-subagent-1.txt")
-            .replace("1 subagent(s)", "0 subagent(s)");
+        let screen =
+            include_str!("../../../tests/fixtures/agy-activity/working-with-subagent-1.txt")
+                .replace("1 subagent(s)", "0 subagent(s)");
         let manifest =
             crate::agents::detect_agent_with_osc(Some(AgentKind::Antigravity), &screen, "", "");
         assert_ne!(manifest.state, AgentState::Working, "{screen}");

@@ -2321,11 +2321,8 @@ fn agy_subagent_tray_keeps_the_framed_composer_available() {
             "  ● [19:10:21] /tmp/work/with-slot.sh build running\n  ● Agent(",
             1,
         );
-        let combined_footer = combined_rows.replacen(
-            "subagent(s)",
-            "task(s) · /tasks · 3 subagent(s)",
-            1,
-        );
+        let combined_footer =
+            combined_rows.replacen("subagent(s)", "task(s) · /tasks · 3 subagent(s)", 1);
         for variant in [
             frame,
             status_only.as_str(),
@@ -2343,12 +2340,20 @@ fn agy_subagent_tray_keeps_the_framed_composer_available() {
             assert_eq!(input(agy, variant).as_deref(), Some(""), "{variant}");
 
             let pasted = variant.replacen("\n>\n", &format!("\n> {expected}\n"), 1);
-            assert_eq!(inspector.observe(&pasted), InputObservation::Pending, "{pasted}");
+            assert_eq!(
+                inspector.observe(&pasted),
+                InputObservation::Pending,
+                "{pasted}"
+            );
             assert!(inspector.submission_available(&pasted), "{pasted}");
             assert_eq!(input(agy, &pasted).as_deref(), Some(expected), "{pasted}");
 
             let draft = variant.replacen("\n>\n", "\n> developer draft\n", 1);
-            assert_eq!(inspector.observe(&draft), InputObservation::Other, "{draft}");
+            assert_eq!(
+                inspector.observe(&draft),
+                InputObservation::Other,
+                "{draft}"
+            );
             assert_eq!(
                 input(agy, &draft).as_deref(),
                 Some("developer draft"),
@@ -2359,13 +2364,12 @@ fn agy_subagent_tray_keeps_the_framed_composer_available() {
 
     // Status-only right-aligned subagent footers across execution modes and
     // combined task/subagent status orderings must also be accepted.
-    let framed_tray = include_str!(
-        "../../../../../tests/fixtures/agy-activity/working-with-subagent-3.txt"
-    )
-    .trim_end()
-    .rsplit_once('\n')
-    .unwrap()
-    .0;
+    let framed_tray =
+        include_str!("../../../../../tests/fixtures/agy-activity/working-with-subagent-3.txt")
+            .trim_end()
+            .rsplit_once('\n')
+            .unwrap()
+            .0;
     for footer in [
         "auto · Gemini 4 Neon · high · 3 subagent(s)",
         "plan · Gemini 4 Neon · high · 1 subagent(s)",
@@ -2374,7 +2378,11 @@ fn agy_subagent_tray_keeps_the_framed_composer_available() {
         "auto · Gemini 4 Neon · high · 1 task(s) · /tasks · 2 subagent(s)",
     ] {
         let screen = format!("{framed_tray}\n                                          {footer}\n");
-        assert_eq!(observe(agy, &screen, expected), InputObservation::Empty, "{footer}");
+        assert_eq!(
+            observe(agy, &screen, expected),
+            InputObservation::Empty,
+            "{footer}"
+        );
         assert_eq!(input(agy, &screen).as_deref(), Some(""), "{footer}");
     }
 

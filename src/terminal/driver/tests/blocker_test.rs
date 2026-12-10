@@ -911,9 +911,11 @@ async fn agy_subagent_tray_preserves_composer_bounds_and_suppresses_cancel_statu
         // typed inside the composer must stay excluded from control scans.
         let with_cancel = screen.replacen("? for shortcuts", "esc to cancel  ", 1);
         let padded_cancel = with_cancel.replacen("\n>\n", "\n\n> Please print [y/n]\n", 1);
-        let scrolled_up = padded_cancel
-            .replace("  ↓ 1 more\n", "")
-            .replacen("  ● Agent(", "  ↑ 1 more\n  ● Agent(", 1);
+        let scrolled_up = padded_cancel.replace("  ↓ 1 more\n", "").replacen(
+            "  ● Agent(",
+            "  ↑ 1 more\n  ● Agent(",
+            1,
+        );
         let combined = padded_cancel.replacen(
             "  ● Agent(",
             "  ● [19:10:21] /tmp/work/with-slot.sh build running\n  ● Agent(",

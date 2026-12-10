@@ -176,7 +176,10 @@ fn is_agy_footer(footer: &str) -> bool {
     };
     matches!(mode, "auto" | "plan" | "accept-edits" | "yolo")
         && details.split_once(" · ").is_some_and(|(model, status)| {
-            !model.is_empty() && status.split(" · ").all(|seg| is_agy_status_segment(seg.trim()))
+            !model.is_empty()
+                && status
+                    .split(" · ")
+                    .all(|seg| is_agy_status_segment(seg.trim()))
         })
 }
 
@@ -205,9 +208,9 @@ fn rows_from_styled(
         .filter(|row| !row.is_empty())
         .collect();
     let tray_matches_footer = (has_tasks || has_subagents)
-        && tray_rows.iter().any(|row| {
-            (has_tasks && is_task_row(row)) || (has_subagents && is_subagent_row(row))
-        })
+        && tray_rows
+            .iter()
+            .any(|row| (has_tasks && is_task_row(row)) || (has_subagents && is_subagent_row(row)))
         && tray_rows.iter().all(|row| {
             (has_tasks && is_task_row(row))
                 || (has_subagents && is_subagent_row(row))
