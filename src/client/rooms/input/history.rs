@@ -132,6 +132,8 @@ impl BusUi {
                     query: String::new(),
                     selected: 0,
                     live_draft,
+                    cache_key: None,
+                    matches: Vec::new(),
                 });
             }
             Some(search) => search.selected = search.selected.saturating_add(1),
@@ -145,27 +147,52 @@ impl BusUi {
         query: &str,
     ) -> Vec<String> {
         let query = query.to_lowercase();
-        let limit = query.is_empty().then_some(MAX_RECALL_PROMPTS);
-        self.room_prompt_entries(room, limit)
+        self.room_prompt_entries(room, None)
             .into_iter()
             .rev()
             .filter(|text| query.is_empty() || text.to_lowercase().contains(&query))
             .collect()
     }
 
-    pub(super) fn apply_search(&mut self, room: RoomId) {
-        let Some(search) = &self.history_search else {
+    pub(super) fn search_cache_key(
+        &self,
+        room: RoomId,
+        query: &str,
+    ) -> (RoomId, u64, usize, String) {
+        let recall_len = self.locals.get(&room).map_or(0, |local| local.recall.len());
+        (room, self.snapshot.revision, recall_len, query.to_owned())
+    }
+
+    pub(in crate::client::rooms) fn refresh_history_search_cache(&mut self, room: RoomId) {
+        let Some((query, cached)) = self
+            .history_search
+            .as_ref()
+            .map(|search| (search.query.clone(), search.cache_key.clone()))
+        else {
             return;
         };
-        let matches = self.filtered_history(room, &search.query);
-        if matches.is_empty() {
+        let key = self.search_cache_key(room, &query);
+        if cached.as_ref() == Some(&key) {
             return;
         }
-        let selected = search.selected % matches.len();
-        let text = matches[selected].clone();
+        let matches = self.filtered_history(room, &query);
         if let Some(search) = &mut self.history_search {
-            search.selected = selected;
+            search.matches = matches;
+            search.cache_key = Some(key);
         }
+    }
+
+    pub(super) fn apply_search(&mut self, room: RoomId) {
+        self.refresh_history_search_cache(room);
+        let Some(search) = &mut self.history_search else {
+            return;
+        };
+        if search.matches.is_empty() {
+            return;
+        }
+        let selected = search.selected % search.matches.len();
+        let text = search.matches[selected].clone();
+        search.selected = selected;
         if let Some(local) = self.locals.get_mut(&room) {
             local.text = Editor::new(text);
             local.history_index = None;

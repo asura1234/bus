@@ -51,12 +51,16 @@ impl BusUi {
             );
             return;
         };
-        let Some(local) = self.locals.get(&room.id) else {
+        let room_id = room.id;
+        self.refresh_history_search_cache(room_id);
+        let (Some(room), Some(local)) =
+            (self.snapshot.state.room(room_id), self.locals.get(&room_id))
+        else {
             return;
         };
         let width = main.width.saturating_sub(4);
         let files = self.draft_files(room);
-        let banner = self.composer_banner(room.id);
+        let banner = self.composer_banner(room_id);
         let recipients = self.recipient_layout(local, width.saturating_sub(TOOLBAR_LEFT_MARGIN));
         let layout = self.composer_layout(
             view,
@@ -216,7 +220,7 @@ impl BusUi {
     /// Dedicated inner banner line for Ctrl+T recall search or an active reply.
     fn composer_banner(&self, room: RoomId) -> String {
         if let Some(search) = self.history_search.as_ref() {
-            let total = self.filtered_history(room, &search.query).len().max(1);
+            let total = search.matches.len().max(1);
             return format!("search {}  {}/{total}", search.query, search.selected + 1);
         }
         self.locals

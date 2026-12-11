@@ -168,6 +168,10 @@ pub(super) struct HistorySearch {
     pub query: String,
     pub selected: usize,
     pub live_draft: String,
+    /// Cached match list for `(room, snapshot_revision, recall_len, query)` so
+    /// repaints and Ctrl+T cycling never rescan room history on unchanged state.
+    pub cache_key: Option<(RoomId, u64, usize, String)>,
+    pub matches: Vec<String>,
 }
 
 impl BusUi {
