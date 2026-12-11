@@ -833,6 +833,36 @@ fn coalesced_developer_and_peer_requests_keep_developer_phrase_context() {
     );
 }
 
+fn send_to(
+    state: &mut BusState,
+    room: RoomId,
+    worker: AgentId,
+    author: Author,
+    text: &str,
+    at: u64,
+) -> crate::messaging::model::RequestId {
+    let draft = crate::messaging::model::Draft {
+        text: text.into(),
+        files: vec![],
+        recipient_ids: [worker].into(),
+    };
+    state.submit_message_from(room, draft, author, at).unwrap()[0]
+}
+
+fn add_worker(state: &mut BusState, room: RoomId, name: &str) -> AgentId {
+    state
+        .create_agent(room, name, Provider::Codex, "/tmp".into(), None)
+        .unwrap()
+}
+
+fn reload_without_worker_events(state: &BusState) -> BusState {
+    let mut doc = serde_json::to_value(state).unwrap();
+    doc.as_object_mut().unwrap().remove("worker_events");
+    serde_json::from_value::<BusState>(doc)
+        .unwrap()
+        .with_history(std::sync::Arc::clone(state.history()))
+}
+
 #[test]
 fn unseen_archived_blocker_reaches_the_tui_and_feishu_once() {
     use crate::messaging::model::ARCHIVE_AFTER_MS;
@@ -849,8 +879,7 @@ fn unseen_archived_blocker_reaches_the_tui_and_feishu_once() {
         .unwrap();
     let now = ARCHIVE_AFTER_MS + 2;
     assert!(after.archive(now));
-    assert!(after.has_notice(room, alert));
-    assert!(after.live_notices(room).next().is_none());
+    assert!(after.has_notice(room, alert) && after.live_notices(room).next().is_none());
 
     let alerts = tui(&before, &after);
     after.prepare_feishu_alerts(&before, "session", "recipient", now);
@@ -862,109 +891,64 @@ fn unseen_archived_blocker_reaches_the_tui_and_feishu_once() {
 
 #[test]
 fn restart_notice_keeps_covering_open_work_for_fifteen_minutes() {
-    use crate::messaging::model::Draft;
     let (mut state, _, room, orch) = fixture();
-    let worker = state
-        .create_agent(room, "worker", Provider::Codex, "/tmp".into(), None)
-        .unwrap();
-    let id = state
-        .submit_message_from(
-            room,
-            Draft {
-                text: "active before restart".into(),
-                files: vec![],
-                recipient_ids: [worker].into(),
-            },
-            Author::Agent(orch),
-            1,
-        )
-        .unwrap()[0];
+    let worker = add_worker(&mut state, room, "worker");
+    let id = send_to(
+        &mut state,
+        room,
+        worker,
+        Author::Agent(orch),
+        "active before restart",
+        1,
+    );
     let notice = state
         .post_bus_notice(room, Some(orch), "Restarted old -> new".into(), 100)
         .unwrap();
-    let restart_request = state.requests_for_message(notice).next().unwrap().id;
-    state.finish_for_test(restart_request, "received", 101);
+    let restart_req = state.requests_for_message(notice).next().unwrap().id;
+    state.finish_for_test(restart_req, "received", 101);
     let now = 100 + 11 * 60 * 1000;
     assert!(state.restart_covers(state.request(id).unwrap(), now));
     assert!(state.archive(now));
-    assert!(state
-        .live_requests()
-        .all(|request| request.id != restart_request));
-    assert!(
-        state.restart_covers(state.request(id).unwrap(), now),
-        "a completed restart notice still covers this existing request at minute eleven"
-    );
-    let expired = 100 + 16 * 60 * 1000;
-    assert!(
-        !state.restart_covers(state.request(id).unwrap(), expired),
-        "restart grace must expire after fifteen minutes"
-    );
+    assert!(state.live_requests().all(|r| r.id != restart_req));
+    assert!(state.restart_covers(state.request(id).unwrap(), now));
+    assert!(!state.restart_covers(state.request(id).unwrap(), 100 + 16 * 60 * 1000));
 }
 
 #[test]
 fn upgrading_a_state_without_worker_events_recovers_a_retained_archived_failure() {
-    use crate::messaging::model::{Draft, ARCHIVE_AFTER_MS};
+    use crate::messaging::model::ARCHIVE_AFTER_MS;
     let (mut state, _, work, orch) = fixture();
-    let worker = state
-        .create_agent(work, "worker", Provider::Codex, "/tmp".into(), None)
-        .unwrap();
-    let source = state
-        .submit_message_from(
-            work,
-            Draft {
-                text: "check the build".into(),
-                files: vec![],
-                recipient_ids: [worker].into(),
-            },
-            Author::Agent(orch),
-            1,
-        )
-        .unwrap()[0];
+    let worker = add_worker(&mut state, work, "worker");
+    let source = send_to(
+        &mut state,
+        work,
+        worker,
+        Author::Agent(orch),
+        "check the build",
+        1,
+    );
     state
         .fail_missing_launch_directory(worker, "working directory missing".into(), 3)
         .unwrap();
     let at = ARCHIVE_AFTER_MS + 4;
     assert!(state.archive(at));
     let event = format!("ended:{}", source.0);
-    assert!(state.worker_events.contains_key(&event));
-    assert!(state.live_requests().all(|r| r.id != source));
-    let history = state.history().clone();
-    let mut saved = serde_json::to_value(&state).unwrap();
-    saved.as_object_mut().unwrap().remove("worker_events");
-    let restored: BusState = serde_json::from_value(saved).unwrap();
-    let mut restored = restored.with_history(history);
+    assert!(
+        state.worker_events.contains_key(&event) && state.live_requests().all(|r| r.id != source)
+    );
+    let mut restored = reload_without_worker_events(&state);
     restored.advance_routing_floor(at + 1);
     restored.retain_worker_outcomes(at + 1);
-    assert!(
-        restored.worker_events.contains_key(&event),
-        "recent retained failure present in history must be backfilled when upgrading"
-    );
+    assert!(restored.worker_events.contains_key(&event));
 }
 
 #[test]
 fn steady_worker_reconciliation_is_bounded_after_interrupted_work_archives() {
-    use crate::messaging::model::{Archived, Draft, History, PromptId, RequestId};
-    use std::sync::Arc;
-    fn send(state: &mut BusState, room: RoomId, worker: AgentId, text: &str, at: u64) -> RequestId {
-        state
-            .submit_message_from(
-                room,
-                Draft {
-                    text: text.into(),
-                    files: vec![],
-                    recipient_ids: [worker].into(),
-                },
-                Author::Developer,
-                at,
-            )
-            .unwrap()[0]
-    }
+    use crate::messaging::model::{Archived, History, PromptId, RequestId};
     fn elapsed(count: u64) -> std::time::Duration {
         let (mut state, _, room, _) = fixture();
-        let worker = state
-            .create_agent(room, "worker", Provider::Codex, "/tmp".into(), None)
-            .unwrap();
-        let id = send(&mut state, room, worker, "previous work", 1);
+        let worker = add_worker(&mut state, room, "worker");
+        let id = send_to(&mut state, room, worker, Author::Developer, "prev", 1);
         state.recover_idle_request(id, 2).unwrap();
         let mut template = state.requests.remove(&id).unwrap();
         template.failure_reason = Some("interrupted".into());
@@ -977,82 +961,49 @@ fn steady_worker_reconciliation_is_bounded_after_interrupted_work_archives() {
             history.insert(Archived::Request(Box::new(template.clone())));
         }
         state.next_id = 1002 + count * 2;
-        let mut state = state.with_history(Arc::new(history));
+        let mut state = state.with_history(std::sync::Arc::new(history));
         let now = 24 * 60 * 60 * 1000;
         state.advance_routing_floor(now);
-        assert!(state.live_requests().next().is_none());
-        assert!(!state.retain_worker_outcomes(now));
+        assert!(state.live_requests().next().is_none() && !state.retain_worker_outcomes(now));
         let start = std::time::Instant::now();
         for _ in 0..4 {
             assert!(!state.retain_worker_outcomes(now));
         }
-        let elapsed = start.elapsed();
-        assert!(
-            state.worker_events.is_empty(),
-            "deliberate stops should not generate worker events"
-        );
-        elapsed
+        assert!(state.worker_events.is_empty());
+        start.elapsed()
     }
-    let small = elapsed(500);
-    let large = elapsed(50_000);
+    let (small, large) = (elapsed(500), elapsed(50_000));
     assert!(
         large <= small.max(std::time::Duration::from_millis(2)) * 4,
-        "4 no-op reconciliations, no live work: 500 archived {small:?}, 50000 archived {large:?}"
+        "4 no-op reconciliations: 500={small:?}, 50000={large:?}"
     );
 }
 
 #[test]
 fn legacy_backfill_keeps_the_archived_evidence_for_a_superseded_request() {
-    use crate::messaging::model::{Draft, ARCHIVE_AFTER_MS};
-    use std::sync::Arc;
+    use crate::messaging::model::ARCHIVE_AFTER_MS;
     let (mut state, _, room, _) = fixture();
-    let worker = state
-        .create_agent(room, "worker", Provider::Codex, "/tmp".into(), None)
-        .unwrap();
-    let first = state
-        .submit_message_from(
-            room,
-            Draft {
-                text: "first".into(),
-                files: vec![],
-                recipient_ids: [worker].into(),
-            },
-            Author::Developer,
-            1,
-        )
-        .unwrap()[0];
+    let worker = add_worker(&mut state, room, "worker");
+    let first = send_to(&mut state, room, worker, Author::Developer, "first", 1);
     state.recover_idle_request(first, 2).unwrap();
-    let second = state
-        .submit_message_from(
-            room,
-            Draft {
-                text: "replacement".into(),
-                files: vec![],
-                recipient_ids: [worker].into(),
-            },
-            Author::Developer,
-            180_000,
-        )
-        .unwrap()[0];
+    let second = send_to(
+        &mut state,
+        room,
+        worker,
+        Author::Developer,
+        "replacement",
+        180_000,
+    );
     state.finish_for_test(second, "second answer", 185_000);
     let at = 190_000 + ARCHIVE_AFTER_MS;
     assert!(state.archive(at));
     let key = format!("ended:{}", first.0);
     let expected = state.worker_events[&key].text.clone();
-    assert!(
-        expected.contains("superseded"),
-        "fixture expected superseded: {expected}"
-    );
+    assert!(expected.contains("superseded"), "{expected}");
     assert!(state
         .live_requests()
         .all(|r| r.id != first && r.id != second));
-    let mut old_document = serde_json::to_value(&state).unwrap();
-    old_document
-        .as_object_mut()
-        .unwrap()
-        .remove("worker_events");
-    let reloaded: BusState = serde_json::from_value(old_document).unwrap();
-    let mut reloaded = reloaded.with_history(Arc::clone(state.history()));
+    let mut reloaded = reload_without_worker_events(&state);
     reloaded.advance_routing_floor(at + 1);
     reloaded.retain_worker_outcomes(at + 1);
     assert_eq!(reloaded.worker_events[&key].text, expected);
@@ -1060,42 +1011,16 @@ fn legacy_backfill_keeps_the_archived_evidence_for_a_superseded_request() {
 
 #[test]
 fn a_new_room_orchestrator_receives_a_retained_failure_while_other_outcomes_exist() {
-    use crate::messaging::model::{Draft, ARCHIVE_AFTER_MS};
+    use crate::messaging::model::ARCHIVE_AFTER_MS;
     let (mut state, master, first_room, _) = fixture();
-    let worker_a = state
-        .create_agent(first_room, "worker A", Provider::Codex, "/tmp".into(), None)
-        .unwrap();
-    let pending_a = state
-        .submit_message_from(
-            first_room,
-            Draft {
-                text: "A".into(),
-                files: vec![],
-                recipient_ids: [worker_a].into(),
-            },
-            Author::Developer,
-            2,
-        )
-        .unwrap()[0];
+    let worker_a = add_worker(&mut state, first_room, "worker A");
+    let pending_a = send_to(&mut state, first_room, worker_a, Author::Developer, "A", 2);
     state
         .fail_missing_launch_directory(worker_a, "missing".into(), 3)
         .unwrap();
     let room_b = state.create_room("second").unwrap();
-    let worker_b = state
-        .create_agent(room_b, "worker B", Provider::Codex, "/tmp".into(), None)
-        .unwrap();
-    let pending_b = state
-        .submit_message_from(
-            room_b,
-            Draft {
-                text: "B".into(),
-                files: vec![],
-                recipient_ids: [worker_b].into(),
-            },
-            Author::Developer,
-            4,
-        )
-        .unwrap()[0];
+    let worker_b = add_worker(&mut state, room_b, "worker B");
+    let pending_b = send_to(&mut state, room_b, worker_b, Author::Developer, "B", 4);
     state
         .fail_missing_launch_directory(worker_b, "missing".into(), 5)
         .unwrap();
@@ -1107,21 +1032,10 @@ fn a_new_room_orchestrator_receives_a_retained_failure_while_other_outcomes_exis
         .contains_key(&format!("ended:{}", pending_a.0)));
     assert!(!state.worker_events.contains_key(&key_b));
     assert!(state.live_requests().all(|r| r.id != pending_b));
-    let orch_b = state
-        .create_agent(
-            master,
-            "second master",
-            Provider::Codex,
-            "/tmp".into(),
-            None,
-        )
-        .unwrap();
+    let orch_b = add_worker(&mut state, master, "second master");
     state.bind_orchestrator(orch_b, room_b).unwrap();
     state.retain_worker_outcomes(now + 1);
-    assert!(
-        state.worker_events.contains_key(&key_b),
-        "the newly staffed room should receive its still-retained worker failure"
-    );
+    assert!(state.worker_events.contains_key(&key_b));
 }
 
 #[test]
