@@ -25,12 +25,31 @@ use crate::protocol::keys::host::RawInputEvent;
 use crate::protocol::wire::ClientMousePosition;
 use crate::protocol::wire::{
     ClientMessage, ClientPaneInputEvent, ClientShellSnapshot, ClientSurfaceSize, FrameData,
-    PaneSurfaceFrame,
+    PaneSurfaceFrame, MAX_INPUT_EVENT_BATCH, MAX_INPUT_PAYLOAD,
 };
 use crate::utils::config::Config;
 use crate::utils::theme::Palette;
 #[cfg(test)]
 use crossterm::event::KeyCode;
+
+fn pane_input_batch_fits(
+    existing: &[ClientPaneInputEvent],
+    incoming: &ClientPaneInputEvent,
+) -> bool {
+    let (mut expanded_events, mut payload_bytes) = {
+        let (events, paste, input) = incoming.wire_budget();
+        (events, paste.saturating_add(input))
+    };
+    for event in existing {
+        let (events, paste, input) = event.wire_budget();
+        expanded_events = expanded_events.saturating_add(events);
+        payload_bytes = payload_bytes.saturating_add(paste.saturating_add(input));
+        if expanded_events > MAX_INPUT_EVENT_BATCH || payload_bytes > MAX_INPUT_PAYLOAD {
+            return false;
+        }
+    }
+    expanded_events <= MAX_INPUT_EVENT_BATCH && payload_bytes <= MAX_INPUT_PAYLOAD
+}
 
 // Former shell descendants now live in sibling client components and share these helpers.
 pub(super) fn push_target_event(
@@ -44,7 +63,7 @@ pub(super) fn push_target_event(
         events,
     }) = outcome.requests.last_mut()
     {
-        if *pending_pane == pane_id {
+        if *pending_pane == pane_id && pane_input_batch_fits(events, &event) {
             events.push(event);
             return;
         }

@@ -123,6 +123,38 @@ pub enum ClientPaneInputEvent {
     Paste(String),
 }
 
+impl ClientPaneInputEvent {
+    /// Returns `(expanded_events, paste_bytes, input_bytes)` counted toward the
+    /// per-message server limits (`MAX_INPUT_EVENT_BATCH`, `MAX_INPUT_PAYLOAD`).
+    pub fn wire_budget(&self) -> (usize, usize, usize) {
+        let expanded_events = match self {
+            Self::Key { repeat_count, .. } => usize::from((*repeat_count).max(1)),
+            Self::Mouse {
+                kind: ClientMouseKind::ScrollUp | ClientMouseKind::ScrollDown,
+                lines,
+                ..
+            } => usize::from((*lines).max(1)),
+            Self::TextCommit(_) | Self::Mouse { .. } | Self::Paste(_) => 1,
+        };
+        match self {
+            Self::Key {
+                repeat_count,
+                generated_text,
+                ..
+            } => {
+                let input_bytes = generated_text.as_ref().map_or(0, |text| {
+                    text.len()
+                        .saturating_mul(usize::from((*repeat_count).max(1)))
+                });
+                (expanded_events, 0, input_bytes)
+            }
+            Self::TextCommit(text) => (expanded_events, 0, text.len()),
+            Self::Mouse { .. } => (expanded_events, 0, 0),
+            Self::Paste(text) => (expanded_events, text.len(), 0),
+        }
+    }
+}
+
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientKeySource {

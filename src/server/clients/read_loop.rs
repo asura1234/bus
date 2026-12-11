@@ -4,7 +4,7 @@ use super::handshake::client_shell_geometry_error;
 use crate::platform::ipc::LocalStream;
 use crate::protocol::wire::{
     self as protocol, ClientMessage, ClientPaneInputEvent, MAX_CLIPBOARD_IMAGE_PAYLOAD,
-    MAX_GRAPHICS_FRAME_SIZE,
+    MAX_GRAPHICS_FRAME_SIZE, MAX_INPUT_EVENT_BATCH, MAX_INPUT_PAYLOAD,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -47,11 +47,6 @@ pub(super) fn decode_endpoint_request(request: &str) -> serde_json::Result<Decod
     )
 }
 
-/// Maximum structured input events accepted in one client message.
-pub(super) const MAX_INPUT_EVENT_BATCH: usize = 4096;
-
-/// Maximum text and paste payload size (bytes) in one pane-input message.
-pub(super) const MAX_INPUT_PAYLOAD: usize = 1024 * 1024; // 1 MB
 #[derive(Debug, PartialEq)]
 pub(super) enum InputEventLimit {
     WithinLimits,
@@ -65,40 +60,10 @@ pub(super) fn pane_input_event_limit(events: &[ClientPaneInputEvent]) -> InputEv
     let mut paste_bytes = 0usize;
     let mut input_bytes = 0usize;
     for event in events {
-        expanded_events = expanded_events.saturating_add(match event {
-            ClientPaneInputEvent::Key { repeat_count, .. } => usize::from((*repeat_count).max(1)),
-            ClientPaneInputEvent::Mouse {
-                kind:
-                    crate::protocol::wire::ClientMouseKind::ScrollUp
-                    | crate::protocol::wire::ClientMouseKind::ScrollDown,
-                lines,
-                ..
-            } => usize::from((*lines).max(1)),
-            ClientPaneInputEvent::TextCommit(_)
-            | ClientPaneInputEvent::Mouse { .. }
-            | ClientPaneInputEvent::Paste(_) => 1,
-        });
-        match event {
-            ClientPaneInputEvent::Key {
-                repeat_count,
-                generated_text,
-                ..
-            } => {
-                if let Some(text) = generated_text {
-                    input_bytes = input_bytes.saturating_add(
-                        text.len()
-                            .saturating_mul(usize::from((*repeat_count).max(1))),
-                    );
-                }
-            }
-            ClientPaneInputEvent::TextCommit(text) => {
-                input_bytes = input_bytes.saturating_add(text.len());
-            }
-            ClientPaneInputEvent::Mouse { .. } => {}
-            ClientPaneInputEvent::Paste(text) => {
-                paste_bytes = paste_bytes.saturating_add(text.len());
-            }
-        }
+        let (event_count, event_paste_bytes, event_input_bytes) = event.wire_budget();
+        expanded_events = expanded_events.saturating_add(event_count);
+        paste_bytes = paste_bytes.saturating_add(event_paste_bytes);
+        input_bytes = input_bytes.saturating_add(event_input_bytes);
     }
 
     classify_input_event_size(expanded_events, paste_bytes, input_bytes)
