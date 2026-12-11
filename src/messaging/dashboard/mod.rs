@@ -11,6 +11,7 @@ mod clock;
 mod latency;
 mod launch_metrics;
 mod metrics;
+mod perf_metrics;
 mod service;
 
 const PAGE: &str = include_str!("page.html");
@@ -137,6 +138,16 @@ fn response_for(root: &Path, method: &str, path: &str) -> Response {
                 offset,
                 since_ms,
             )
+        }
+        "/perf-data" => {
+            let now = crate::utils::time::now_ms();
+            let since_ms = baseline::since_ms(root);
+            let payload = perf_metrics::snapshot(root, now, since_ms);
+            Response {
+                status: "200 OK",
+                content_type: "application/json; charset=utf-8",
+                body: serde_json::json!(payload).to_string().into_bytes(),
+            }
         }
         _ => Response::empty("404 Not Found"),
     }

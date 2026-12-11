@@ -310,3 +310,89 @@ fn dashboard_nonblocking_accept_survives_connection_errors() {
         assert_eq!(calls, 2, "service did not resume accepting after {detail}");
     }
 }
+
+#[test]
+fn perf_data_route_projects_percentiles_stalls_and_slow_inputs_read_only() {
+    let root = crate::utils::test_temp::unique_temp_path("dashboard-perf-data");
+    let perf = root.join("herdr-config/sessions/bus/perf");
+    std::fs::create_dir_all(&perf).unwrap();
+    let now = crate::utils::time::now_ms();
+    let mut e2e_buckets = vec![0u64; crate::utils::perf::histogram::BUCKET_COUNT];
+    e2e_buckets[1] = 10; // 1..2ms
+    e2e_buckets[5] = 8; // 12..16ms
+    e2e_buckets[10] = 2; // 75..100ms
+    let lines = [
+        json!({
+            "kind": "run_start", "ts_ms": now - 5_000, "role": "client", "pid": 42,
+            "profile": "debug", "build_sha": "deadbeef1234", "version": "0.9.0"
+        }),
+        json!({
+            "kind": "window", "ts_ms": now - 2_000, "role": "client", "pid": 42,
+            "cpu_pct": 44.5, "load1": 6.2, "cpus": 12, "sys_cpu_pct": 55.0,
+            "watchdog_lag_max_ms": 3.5,
+            "timers": {
+                "client.input.e2e_ms": {
+                    "n": 20, "avg_ms": 14.2, "max_ms": 88.0,
+                    "ge16ms": 2, "ge100ms": 0, "ge1s": 0, "buckets": e2e_buckets
+                },
+                "client.receive_snapshot": {
+                    "n": 4, "avg_ms": 120.0, "max_ms": 260.0,
+                    "ge16ms": 4, "ge100ms": 2, "ge1s": 0
+                }
+            }
+        }),
+        json!({
+            "kind": "stall", "state": "ended", "ts_ms": now - 1_500, "role": "client", "pid": 42,
+            "loop": "client.ui_loop", "stage": "receive_snapshot", "busy_ms": 310
+        }),
+        json!({
+            "kind": "slow_input", "ts_ms": now - 1_000, "role": "client", "pid": 42,
+            "e2e_ms": 88.0, "queue_ms": 72.0, "handle_ms": 1.0, "compose_ms": 10.0,
+            "present_ms": 1.0, "output_ms": 4.0, "cause": "ui_loop_blocked",
+            "last_slow_ui_stage": "receive_snapshot", "last_slow_ui_ms": 310.0,
+            "watchdog_lag_ms": 3.5, "load1": 6.2, "profile": "debug"
+        }),
+    ];
+    let body_text: String = lines.iter().map(|v| format!("{v}\n")).collect();
+    std::fs::write(perf.join("client.jsonl"), body_text).unwrap();
+
+    let resp = response_for(&root, "GET", "/perf-data");
+    assert_eq!(resp.status, "200 OK");
+    assert_eq!(resp.content_type, "application/json; charset=utf-8");
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(body["summary"]["profile"], "debug");
+    assert_eq!(body["summary"]["input"]["samples"], 20);
+    assert!(body["summary"]["input"]["e2e_p95_ms"].as_f64().unwrap() >= 75.0);
+    assert_eq!(body["summary"]["input"]["e2e_max_ms"], 88.0);
+    assert_eq!(body["summary"]["client_stalls"], 1);
+    assert_eq!(
+        body["summary"]["slow_inputs"][0]["cause"],
+        "ui_loop_blocked"
+    );
+    assert_eq!(
+        body["summary"]["slow_inputs"][0]["last_slow_ui_stage"],
+        "receive_snapshot"
+    );
+    assert!(body["summary"]["hints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|h| h.as_str().unwrap_or("").contains("debug build")));
+    // Verify newest-first ordering when > 25 slow_inputs exist.
+    let mut many = String::new();
+    for i in 0..28u64 {
+        let ev = json!({
+            "kind": "slow_input", "ts_ms": now - (28 - i) * 1000, "role": "client", "pid": 42,
+            "e2e_ms": 200.0 - (i as f64), "queue_ms": 100.0, "handle_ms": 1.0,
+            "compose_ms": 5.0, "present_ms": 1.0, "output_ms": 3.0, "cause": "ui_loop_blocked"
+        });
+        many.push_str(&format!("{ev}\n"));
+    }
+    std::fs::write(perf.join("client.jsonl"), many).unwrap();
+    let recent: Value =
+        serde_json::from_slice(&response_for(&root, "GET", "/perf-data").body).unwrap();
+    let list = recent["summary"]["slow_inputs"].as_array().unwrap();
+    assert_eq!(list.len(), 25);
+    assert_eq!(list[0]["ts_ms"].as_u64().unwrap(), now - 1000);
+    std::fs::remove_dir_all(root).unwrap();
+}

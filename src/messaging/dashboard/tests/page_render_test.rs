@@ -190,9 +190,10 @@ fn page_splits_delivery_launches_and_failures_across_three_tabs() {
     let messaging = page.find("id=\"messaging-view\"").unwrap();
     let agent = page.find("id=\"agent-view\"").unwrap();
     let errors = page.find("id=\"errors-view\"").unwrap();
+    let performance = page.find("id=\"performance-view\"").unwrap();
     let script = page.find("<script>").unwrap();
     assert!(page.find("id=\"dashboard-tabs\"").unwrap() < messaging);
-    assert!(messaging < agent && agent < errors && errors < script);
+    assert!(messaging < agent && agent < errors && errors < performance && performance < script);
     assert!(
         page.contains("id=\"messaging-view\" role=\"tabpanel\" aria-labelledby=\"tab-messaging\">")
     );
@@ -202,12 +203,23 @@ fn page_splits_delivery_launches_and_failures_across_three_tabs() {
     assert!(
         page.contains("id=\"errors-view\" role=\"tabpanel\" aria-labelledby=\"tab-errors\" hidden")
     );
-    assert_eq!(page.matches("role=\"tabpanel\"").count(), 3);
-    assert_eq!(page.matches("role=\"tab\"").count(), 3);
+    assert!(page.contains(
+        "id=\"performance-view\" role=\"tabpanel\" aria-labelledby=\"tab-performance\" hidden"
+    ));
+    assert_eq!(page.matches("role=\"tabpanel\"").count(), 4);
+    assert_eq!(page.matches("role=\"tab\"").count(), 4);
 
     let messaging_html = &page[messaging..agent];
     let agent_html = &page[agent..errors];
-    let errors_html = &page[errors..script];
+    let errors_html = &page[errors..performance];
+    let performance_html = &page[performance..script];
+    assert!(performance_html.contains("id=\"perf-cards\""));
+    assert!(performance_html.contains("id=\"perf-timers\""));
+    assert!(performance_html.contains("id=\"perf-stalls\""));
+    assert!(performance_html.contains("id=\"perf-slow-inputs\""));
+    assert!(page.contains("fetch('/perf-data'"));
+    assert!(page.contains("async function loadPerf()"));
+    assert!(!page.contains("Promise.all([fetch('/data'"));
     assert!(messaging_html.contains("id=\"cards\""));
     assert!(messaging_html.contains("aria-label=\"Provider delivery\""));
     assert!(messaging_html.contains("aria-label=\"Room delivery\""));
@@ -308,8 +320,8 @@ fn errors_tab_tracks_bus_caused_failures_by_hour() {
     assert!(page.contains(
         "<th>Rank</th><th>Reason</th><th>Responsibility</th><th>Count</th><th>Share</th><th>Stages</th>"
     ));
-    assert_eq!(page.matches("role=\"tabpanel\"").count(), 3);
-    assert_eq!(page.matches("role=\"tab\"").count(), 3);
+    assert_eq!(page.matches("role=\"tabpanel\"").count(), 4);
+    assert_eq!(page.matches("role=\"tab\"").count(), 4);
     assert!(!page.contains("<select"));
     assert!(!page.contains("how many failed"));
 }
