@@ -676,3 +676,138 @@ fn push_target_event_splits_pane_batches_at_server_event_count_limit() {
         .collect::<Vec<_>>();
     assert_eq!(counts, vec![MAX_INPUT_EVENT_BATCH, 5]);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn first_key_after_spaced_typing_precedes_a_new_server_frame() {
+    let (keys, mut stdin) = crate::utils::perf::queue::channel(2);
+    let (updates, mut server) = crate::utils::perf::queue::channel(2);
+    let (mut deferred, mut open, mut fairness) = (None, true, StdinFairness::default());
+    let future = Instant::now() + Duration::from_secs(60);
+
+    for byte in b"schedule" {
+        keys.try_send(ClientLoopEvent::StdinInput(vec![*byte]))
+            .unwrap();
+        let typed = next_stdin_or_select(
+            &mut deferred,
+            &mut stdin,
+            &mut open,
+            &mut server,
+            future,
+            &mut fairness,
+        )
+        .await;
+        assert!(matches!(typed, ClientLoopEvent::StdinInput(bytes) if bytes == [*byte]));
+
+        // Both queues remain empty through the normal idle timer interval.
+        let idle_deadline = Instant::now() + Duration::from_millis(20);
+        let idle = next_stdin_or_select(
+            &mut deferred,
+            &mut stdin,
+            &mut open,
+            &mut server,
+            idle_deadline,
+            &mut fairness,
+        )
+        .await;
+        assert!(matches!(idle, ClientLoopEvent::Timer));
+    }
+
+    keys.try_send(ClientLoopEvent::StdinInput(b"k".to_vec()))
+        .unwrap();
+    updates.try_send(server_title_update()).unwrap();
+    let next = next_stdin_or_select(
+        &mut deferred,
+        &mut stdin,
+        &mut open,
+        &mut server,
+        future,
+        &mut fairness,
+    )
+    .await;
+    assert_eq!(
+        perf::event_stage(&next),
+        "stdin_input",
+        "first key after spaced typing"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn first_key_after_uncontested_typing_precedes_a_newly_due_timer() {
+    let (keys, mut stdin) = crate::utils::perf::queue::channel(2);
+    let (_updates, mut server) = crate::utils::perf::queue::channel(2);
+    let (mut deferred, mut open, mut fairness) = (None, true, StdinFairness::default());
+    let deadline = Instant::now() + Duration::from_millis(50);
+
+    for byte in b"schedule" {
+        keys.try_send(ClientLoopEvent::StdinInput(vec![*byte]))
+            .unwrap();
+        let typed = next_stdin_or_select(
+            &mut deferred,
+            &mut stdin,
+            &mut open,
+            &mut server,
+            deadline,
+            &mut fairness,
+        )
+        .await;
+        assert!(matches!(typed, ClientLoopEvent::StdinInput(bytes) if bytes == [*byte]));
+    }
+
+    tokio::time::sleep_until(deadline.into()).await;
+    keys.try_send(ClientLoopEvent::StdinInput(b"k".to_vec()))
+        .unwrap();
+    let next = next_stdin_or_select(
+        &mut deferred,
+        &mut stdin,
+        &mut open,
+        &mut server,
+        deadline,
+        &mut fairness,
+    )
+    .await;
+    assert_eq!(
+        perf::event_stage(&next),
+        "stdin_input",
+        "first key when timer only just became due"
+    );
+}
+
+#[test]
+fn push_target_event_resets_batch_tracking_across_interleaved_non_pane_request() {
+    use crate::protocol::wire::ClientPaneInputEvent;
+
+    let mut outcome = shell::ClientShellInput::default();
+    shell::push_target_event(
+        shell::ClientInputTarget::Pane("pane-1".into()),
+        ClientPaneInputEvent::Paste("a".repeat(600 * 1024)),
+        &mut outcome,
+    );
+    outcome
+        .requests
+        .push(ClientMessage::ClientShellFocus { focused: true });
+    shell::push_target_event(
+        shell::ClientInputTarget::Pane("pane-1".into()),
+        ClientPaneInputEvent::Paste("b".repeat(600 * 1024)),
+        &mut outcome,
+    );
+    shell::push_target_event(
+        shell::ClientInputTarget::Pane("pane-1".into()),
+        ClientPaneInputEvent::TextCommit("c".into()),
+        &mut outcome,
+    );
+    assert_eq!(outcome.requests.len(), 3);
+    assert!(matches!(
+        &outcome.requests[0],
+        ClientMessage::ClientShellPaneInput { events, .. } if events.len() == 1
+    ));
+    assert!(matches!(
+        &outcome.requests[1],
+        ClientMessage::ClientShellFocus { focused: true }
+    ));
+    assert!(matches!(
+        &outcome.requests[2],
+        ClientMessage::ClientShellPaneInput { events, .. } if events.len() == 2
+    ));
+}
