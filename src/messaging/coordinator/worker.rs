@@ -545,15 +545,21 @@ impl Worker {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
             self.retry_storage(std::time::Instant::now(), &events);
-            if let Err(error) = self.pump_feishu(&events, io::now_ms()) {
-                self.error = Some(error);
+            busy.stage("feishu");
+            {
+                let _feishu = perf::FEISHU_PUMP.start();
+                if let Err(error) = self.pump_feishu(&events, io::now_ms()) {
+                    self.error = Some(error);
+                }
             }
             self.finish_native_submissions(false);
+            busy.stage("callbacks");
             if let Err(error) = self.consume_woken_callbacks() {
                 self.error = Some(error);
             }
             let can_poll = collect_delivery_commands(&commands, &mut pending_commands);
             if can_poll && observed_native && self.storage_pause.is_none() {
+                busy.stage("submit_eligible");
                 if let Err(error) = self.submit_eligible_while(|| {
                     collect_delivery_commands(&commands, &mut pending_commands)
                 }) {
