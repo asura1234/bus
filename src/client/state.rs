@@ -86,7 +86,33 @@ impl ClientState {
             .patch(&patch.rows, patch.cursor, self.draw_host_cursor)
     }
 
-    pub(super) fn present_frame(&mut self, mut frame_data: FrameData) {
+    pub(super) fn present_frame(&mut self, frame_data: FrameData) {
+        let pending = self
+            .shell
+            .as_mut()
+            .and_then(|shell| shell.pending_input_trace.take())
+            .map(|mut trace| {
+                trace.present_queued_at = std::time::Instant::now();
+                trace
+            });
+        self.present_frame_with_input_trace(frame_data, pending);
+    }
+
+    pub(super) fn present_frame_with_input_trace(
+        &mut self,
+        mut frame_data: FrameData,
+        input_trace: Option<super::perf::InputTrace>,
+    ) {
+        let input_trace = match (
+            self.shell
+                .as_mut()
+                .and_then(|shell| shell.pending_input_trace.take()),
+            input_trace,
+        ) {
+            (Some(older), Some(newer)) => Some(super::perf::InputTrace::coalesce(older, newer)),
+            (Some(older), None) => Some(older),
+            (None, newer) => newer,
+        };
         super::perf::UI_LOOP.relabel("present");
         let _present = super::perf::PRESENT.start();
         super::perf::OVERLAY.note_frame();
@@ -105,10 +131,12 @@ impl ClientState {
                 shell.bus_graphics_erased();
             }
         }
-        if let Err(error) =
-            self.output
-                .frame(frame_data, self.repaint_pending, self.draw_host_cursor)
-        {
+        if let Err(error) = self.output.frame_with_input_trace(
+            frame_data,
+            self.repaint_pending,
+            self.draw_host_cursor,
+            input_trace,
+        ) {
             warn!(%error, "failed to queue frame");
             self.request_repaint();
         } else {

@@ -155,6 +155,17 @@ pub(super) fn finish_client_shell_input(
     connection: &mut endpoint::ServerConnection,
     endpoint_commands: &mut endpoint_commands::EndpointCommands,
 ) -> Result<bool, ClientError> {
+    finish_client_shell_input_traced(state, outcome, frame, None, connection, endpoint_commands)
+}
+
+pub(super) fn finish_client_shell_input_traced(
+    state: &mut ClientState,
+    outcome: shell::ClientShellInput,
+    frame: Option<FrameData>,
+    input_trace: Option<crate::client::perf::InputTrace>,
+    connection: &mut endpoint::ServerConnection,
+    endpoint_commands: &mut endpoint_commands::EndpointCommands,
+) -> Result<bool, ClientError> {
     if outcome.detach {
         // Only Bus quits a shell client, and quitting Bus ends the whole session
         // like `bus stop`: Bus state is already saved, the server saves the rest.
@@ -217,7 +228,7 @@ pub(super) fn finish_client_shell_input(
         }
     }
     if let Some(frame) = frame {
-        state.present_frame(frame);
+        state.present_frame_with_input_trace(frame, input_trace);
     }
     Ok(false)
 }

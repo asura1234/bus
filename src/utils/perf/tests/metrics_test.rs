@@ -214,3 +214,49 @@ fn slow_timers_warn_once_per_second_with_what_where_how_long_and_system_context(
     }
     assert_eq!(TIMER.take().map(|window| window.over_100ms), Some(2));
 }
+
+#[test]
+fn concurrent_timer_drains_preserve_all_histogram_buckets() {
+    static TIMER: Timer = Timer::new("test.timer.concurrent_buckets");
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let producer_done = done.clone();
+    let producer = std::thread::spawn(move || {
+        for _ in 0..20_000 {
+            TIMER.record_quiet(Duration::from_millis(12));
+        }
+        producer_done.store(true, std::sync::atomic::Ordering::Release);
+    });
+    let mut total_count = 0u64;
+    let mut total_buckets = 0u64;
+    loop {
+        if let Some(win) = TIMER.take() {
+            total_count += win.count;
+            total_buckets += win.buckets.iter().copied().sum::<u64>();
+        }
+        if done.load(std::sync::atomic::Ordering::Acquire) {
+            break;
+        }
+    }
+    producer.join().unwrap();
+    if let Some(win) = TIMER.take() {
+        total_count += win.count;
+        total_buckets += win.buckets.iter().copied().sum::<u64>();
+    }
+    assert_eq!(total_count, 20_000);
+    assert_eq!(total_buckets, 20_000);
+}
+
+#[test]
+fn loop_watch_last_slow_attributes_slowest_stage_not_final_relabel() {
+    static WATCH: LoopWatch = LoopWatch::new("test.loop.slow_stage_peak");
+    {
+        let _guard = WATCH.enter("timer");
+        WATCH.relabel("receive_snapshot");
+        std::thread::sleep(Duration::from_millis(25));
+        WATCH.relabel("compose");
+        WATCH.relabel("present");
+    }
+    let (stage, ms) = WATCH.last_slow(Duration::from_secs(5)).expect("slow stage");
+    assert_eq!(stage, "receive_snapshot");
+    assert!(ms >= 20.0, "expected >=20ms, got {ms}");
+}

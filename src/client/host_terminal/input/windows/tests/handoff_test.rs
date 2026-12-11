@@ -62,7 +62,11 @@ fn windows_input_handoff_keeps_input_while_the_client_queue_is_full() {
         text,
     ];
     assert_eq!(
-        handoff.pending,
+        handoff
+            .pending
+            .iter()
+            .map(|(events, _)| events.clone())
+            .collect::<VecDeque<_>>(),
         expected
             .iter()
             .cloned()
@@ -74,7 +78,7 @@ fn windows_input_handoff_keeps_input_while_the_client_queue_is_full() {
     let mut delivered = Vec::new();
     while !handoff.pending.is_empty() {
         assert!(handoff.try_flush(&event_tx));
-        let Ok(ClientLoopEvent::StdinEvents(events)) = event_rx.try_recv() else {
+        let Ok(ClientLoopEvent::StdinEvents { events, .. }) = event_rx.try_recv() else {
             panic!("expected retained Windows input events");
         };
         assert_eq!(events.len(), 1, "logical input batches must stay separate");

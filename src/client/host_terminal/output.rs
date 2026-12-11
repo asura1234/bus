@@ -88,13 +88,24 @@ impl TerminalOutput {
         self.latest = None;
     }
 
+    #[cfg(test)]
     pub(in crate::client) fn frame(
         &mut self,
         frame: FrameData,
         repaint: bool,
         drawn_cursor: bool,
     ) -> io::Result<()> {
-        self.submit(frame, repaint, drawn_cursor, None)
+        self.submit(frame, repaint, drawn_cursor, None, None)
+    }
+
+    pub(in crate::client) fn frame_with_input_trace(
+        &mut self,
+        frame: FrameData,
+        repaint: bool,
+        drawn_cursor: bool,
+        input_trace: Option<crate::client::perf::InputTrace>,
+    ) -> io::Result<()> {
+        self.submit(frame, repaint, drawn_cursor, None, input_trace)
     }
 
     fn submit(
@@ -103,6 +114,7 @@ impl TerminalOutput {
         repaint: bool,
         drawn_cursor: bool,
         patch: Option<Patch>,
+        input_trace: Option<crate::client::perf::InputTrace>,
     ) -> io::Result<()> {
         self.handle.check_frame(&frame)?;
         let mut latest = frame.clone();
@@ -116,6 +128,7 @@ impl TerminalOutput {
             sequence: self.sequence,
             epoch: self.handle.frame_epoch(),
             patch,
+            input_trace,
         }))?;
         self.latest = Some(latest);
         self.invalidate = false;
@@ -153,6 +166,7 @@ impl TerminalOutput {
                 rows: rows.to_vec(),
                 cursor,
             }),
+            None,
         )?;
         Ok(true)
     }
@@ -290,6 +304,9 @@ fn write_command(
             {
                 let _flush = metrics.frame.flush.start();
                 writer.flush()?;
+            }
+            if let Some(trace) = request.input_trace {
+                crate::client::perf::complete_input_trace(trace, std::time::Instant::now());
             }
             if !is_current() {
                 encoder.invalidate();

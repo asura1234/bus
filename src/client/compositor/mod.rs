@@ -292,6 +292,8 @@ pub(in crate::client) struct ClientSelectionAutoscroll {
 pub(crate) struct ClientShellState {
     /// Model changes accumulate while a host-output transaction is in flight.
     pub(in crate::client) compose_deferred: bool,
+    /// Retained oldest keystroke trace when composition was deferred by busy output.
+    pub(in crate::client) pending_input_trace: Option<crate::client::perf::InputTrace>,
     resized_surface_pending: bool,
     pub(in crate::client) editor_pending: bool,
     pub(in crate::client) bus: Option<crate::client::rooms::BusUi>,
@@ -346,6 +348,7 @@ impl ClientShellState {
         let local_config_diagnostic = config.startup_config_diagnostic.take();
         Self {
             compose_deferred: false,
+            pending_input_trace: None,
             resized_surface_pending: false,
             editor_pending: false,
             bus: None,

@@ -541,6 +541,8 @@ impl BusUi {
     }
 
     pub fn receive_snapshot(&mut self, snapshot: Arc<BusSnapshot>) {
+        crate::client::perf::UI_LOOP.relabel("receive_snapshot");
+        let _receive_snapshot = crate::client::perf::RECEIVE_SNAPSHOT.start();
         crate::messaging::diagnostics::replies(
             &self.snapshot.state,
             &snapshot.state,

@@ -7,6 +7,38 @@ use std::sync::{Arc, Mutex};
 // Text comparisons are bounded separately from full metadata classification.
 const FAST_REFRESH: std::time::Duration = std::time::Duration::from_millis(50);
 const PARSE_INTERVAL: std::time::Duration = super::detection_policy::TICK_IDENTIFIED;
+pub(super) static DETECTION_SCAN: crate::utils::perf::Timer =
+    crate::utils::perf::Timer::new("server.detection.scan");
+
+/// Resolve the command marker against native wire evidence, or its strict
+/// styled-header fallback. `None` means the remaining screen is a viewer.
+pub(super) fn classify_kimi_command_screen(
+    terminal: &crate::terminal::emulator::PaneTerminal,
+    home: Option<&std::path::Path>,
+    cache: &mut crate::agents::providers::kimi::wire::MainTurnCache,
+    content: &str,
+    screen_detection: crate::agents::AgentDetection,
+) -> Option<crate::agents::AgentDetection> {
+    if !crate::agents::manifest::kimi_running_command_is_winner(content) {
+        return Some(screen_detection);
+    }
+    let turn = crate::agents::providers::kimi::activity::refresh_running_command_turn(home, cache);
+    let has_command_suffix =
+        crate::agents::providers::kimi::activity::running_command_has_command_suffix(content);
+    let ansi = turn.is_none().then(|| terminal.visible_ansi());
+    let line_is_bold = ansi
+        .as_deref()
+        .and_then(crate::agents::providers::kimi::activity::running_command_line_is_bold);
+    if crate::agents::providers::kimi::activity::running_command_text_is_live(
+        turn,
+        line_is_bold,
+        has_command_suffix,
+    ) {
+        return Some(screen_detection);
+    }
+    let adjusted = crate::agents::manifest::kimi_screen_without_running_command(content);
+    (!adjusted.skip_state_update).then_some(adjusted)
+}
 
 pub(super) struct ScreenDetectionCache {
     content_seq: Arc<AtomicU64>,

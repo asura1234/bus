@@ -22,11 +22,13 @@ pub(in crate::client::host_terminal::input) fn raw_console_reader_loop(
     while !should_quit.load(Ordering::Acquire) {
         match windows_console_input_items(handle, &mut mapper) {
             WindowsInputItems::Items(items) => {
-                process_platform_input_items(items, &mut pump, &mut handoff);
+                let read_at = std::time::Instant::now();
+                process_platform_input_items(items, read_at, &mut pump, &mut handoff);
             }
             WindowsInputItems::Idle => {
-                process_platform_input_items(mapper.idle(), &mut pump, &mut handoff);
-                handoff.push(pump.idle());
+                let read_at = std::time::Instant::now();
+                process_platform_input_items(mapper.idle(), read_at, &mut pump, &mut handoff);
+                handoff.push_at(pump.idle(), read_at);
             }
             WindowsInputItems::Closed => return,
         }
@@ -39,11 +41,12 @@ pub(in crate::client::host_terminal::input) fn raw_console_reader_loop(
 #[cfg(windows)]
 fn process_platform_input_items(
     items: Vec<PlatformInputItem>,
+    read_at: std::time::Instant,
     pump: &mut WindowsInputPump,
     handoff: &mut WindowsInputHandoff,
 ) {
     for item in items {
-        handoff.push(pump.process(item));
+        handoff.push_at(pump.process(item), read_at);
     }
 }
 
@@ -81,13 +84,25 @@ enum WindowsInputItems {
 #[cfg(windows)]
 #[derive(Default)]
 pub(super) struct WindowsInputHandoff {
-    pub(super) pending: VecDeque<Vec<crate::protocol::wire::ClientInputEvent>>,
+    pub(super) pending: VecDeque<(
+        Vec<crate::protocol::wire::ClientInputEvent>,
+        std::time::Instant,
+    )>,
     backpressured: bool,
 }
 
 #[cfg(windows)]
 impl WindowsInputHandoff {
+    #[cfg(test)]
     pub(super) fn push(&mut self, events: Vec<crate::protocol::wire::ClientInputEvent>) {
+        self.push_at(events, std::time::Instant::now());
+    }
+
+    pub(super) fn push_at(
+        &mut self,
+        events: Vec<crate::protocol::wire::ClientInputEvent>,
+        read_at: std::time::Instant,
+    ) {
         if events.is_empty() {
             return;
         }
@@ -95,9 +110,9 @@ impl WindowsInputHandoff {
             tracing::info!(?events, "windows input trace: client input events");
         }
         if self.backpressured {
-            self.push_backpressured(events);
+            self.push_backpressured(events, read_at);
         } else {
-            self.pending.push_back(events);
+            self.pending.push_back((events, read_at));
         }
     }
 
@@ -114,17 +129,17 @@ impl WindowsInputHandoff {
             }
             match event_tx.try_reserve() {
                 Ok(permit) => {
-                    let Some(events) = self.pending.pop_front() else {
+                    let Some((events, read_at)) = self.pending.pop_front() else {
                         continue;
                     };
-                    permit.send(ClientLoopEvent::StdinEvents(events));
+                    permit.send(ClientLoopEvent::StdinEvents { events, read_at });
                 }
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     if !self.backpressured {
                         self.backpressured = true;
                         let pending = std::mem::take(&mut self.pending);
-                        for events in pending {
-                            self.push_backpressured(events);
+                        for (events, read_at) in pending {
+                            self.push_backpressured(events, read_at);
                         }
                     }
                     return true;
@@ -134,16 +149,21 @@ impl WindowsInputHandoff {
         }
     }
 
-    fn push_backpressured(&mut self, events: Vec<crate::protocol::wire::ClientInputEvent>) {
-        if let Some(previous) = self.pending.back_mut() {
+    fn push_backpressured(
+        &mut self,
+        events: Vec<crate::protocol::wire::ClientInputEvent>,
+        read_at: std::time::Instant,
+    ) {
+        if let Some((previous, prev_read_at)) = self.pending.back_mut() {
             if let ([previous_event], [next_event]) = (previous.as_slice(), events.as_slice()) {
                 if windows_mouse_motion_can_replace(previous_event, next_event) {
                     *previous = events;
+                    *prev_read_at = (*prev_read_at).min(read_at);
                     return;
                 }
             }
         }
-        self.pending.push_back(events);
+        self.pending.push_back((events, read_at));
     }
 }
 

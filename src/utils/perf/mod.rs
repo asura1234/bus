@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+pub(crate) mod histogram;
 pub(crate) mod machine;
 pub(crate) mod operation;
 pub(crate) mod queue;
@@ -18,7 +19,7 @@ mod writer;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) use recorder::ThreadUsage;
-pub(crate) use recorder::{exit, start, PerfHooks, PerfOptions, ProcessUsage};
+pub(crate) use recorder::{append_event, exit, start, PerfHooks, PerfOptions, ProcessUsage};
 
 /// An operation this slow blocks a 60 Hz UI for several frames.
 pub(crate) const SLOW_OP: Duration = Duration::from_millis(100);
@@ -35,6 +36,7 @@ pub(crate) struct Timer {
     over_16ms: AtomicU64,
     over_100ms: AtomicU64,
     over_1s: AtomicU64,
+    histogram: histogram::AtomicHistogram,
     last_warn_us: AtomicU64,
     suppressed: AtomicU64,
 }
@@ -47,6 +49,7 @@ pub(crate) struct TimerWindow {
     pub(crate) over_16ms: u64,
     pub(crate) over_100ms: u64,
     pub(crate) over_1s: u64,
+    pub(crate) buckets: [u64; histogram::BUCKET_COUNT],
 }
 
 impl Timer {
@@ -60,6 +63,7 @@ impl Timer {
             over_16ms: AtomicU64::new(0),
             over_100ms: AtomicU64::new(0),
             over_1s: AtomicU64::new(0),
+            histogram: histogram::AtomicHistogram::new(),
             last_warn_us: AtomicU64::new(0),
             suppressed: AtomicU64::new(0),
         }
@@ -68,6 +72,12 @@ impl Timer {
     /// Records one duration; one at [`SLOW_OP`] or longer also logs a WARN.
     pub(crate) fn record(&'static self, elapsed: Duration) {
         self.record_op(elapsed, "");
+    }
+
+    /// Numeric-only recording without emitting a WARN log.
+    pub(crate) fn record_quiet(&'static self, elapsed: Duration) {
+        self.register();
+        self.record_unregistered(elapsed);
     }
 
     fn register(&'static self) {
@@ -79,7 +89,6 @@ impl Timer {
 
     fn record_unregistered(&self, elapsed: Duration) {
         let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
-        self.count.fetch_add(1, Ordering::Relaxed);
         self.total_us.fetch_add(us, Ordering::Relaxed);
         self.max_us.fetch_max(us, Ordering::Relaxed);
         if us >= 16_000 {
@@ -91,6 +100,8 @@ impl Timer {
         if us >= 1_000_000 {
             self.over_1s.fetch_add(1, Ordering::Relaxed);
         }
+        self.histogram.record_us(us);
+        self.count.fetch_add(1, Ordering::Release);
     }
 
     /// Records one operation and logs a WARN naming it when it took
@@ -152,7 +163,12 @@ impl Timer {
     }
 
     pub(crate) fn take(&self) -> Option<TimerWindow> {
-        let count = self.count.swap(0, Ordering::Relaxed);
+        let count = self.count.swap(0, Ordering::Acquire);
+        let buckets = self.histogram.take();
+        let bucket_sum: u64 = buckets.iter().copied().sum();
+        if count == 0 && bucket_sum == 0 {
+            return None;
+        }
         let window = TimerWindow {
             count,
             total_us: self.total_us.swap(0, Ordering::Relaxed),
@@ -160,8 +176,9 @@ impl Timer {
             over_16ms: self.over_16ms.swap(0, Ordering::Relaxed),
             over_100ms: self.over_100ms.swap(0, Ordering::Relaxed),
             over_1s: self.over_1s.swap(0, Ordering::Relaxed),
+            buckets,
         };
-        (count > 0).then_some(window)
+        Some(window)
     }
 }
 
@@ -278,6 +295,13 @@ pub(crate) struct LoopWatch {
     reported_stage: Mutex<&'static str>,
     /// The stage the watchdog last reported for the ongoing stall.
     latest_stage: Mutex<&'static str>,
+    /// Tracks stage intervals within the active iteration so `last_slow` names the slowest stage.
+    stage_since_us: AtomicU64,
+    iter_peak: Mutex<(&'static str, u64)>,
+    /// Stage and duration of the most recent slow stage/iteration (`>= 16 ms`) for causal attribution.
+    last_slow_us: AtomicU64,
+    last_slow_at_us: AtomicU64,
+    last_slow_stage: Mutex<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -309,6 +333,11 @@ impl LoopWatch {
             reported_busy_us: AtomicU64::new(0),
             reported_stage: Mutex::new(""),
             latest_stage: Mutex::new(""),
+            stage_since_us: AtomicU64::new(0),
+            iter_peak: Mutex::new(("", 0)),
+            last_slow_us: AtomicU64::new(0),
+            last_slow_at_us: AtomicU64::new(0),
+            last_slow_stage: Mutex::new(""),
         }
     }
 
@@ -318,8 +347,14 @@ impl LoopWatch {
         {
             global().add_watch(self);
         }
-        self.set_stage(stage);
         let started = now_us();
+        if let Ok(mut current) = self.stage.lock() {
+            *current = stage;
+        }
+        if let Ok(mut peak) = self.iter_peak.lock() {
+            *peak = (stage, 0);
+        }
+        self.stage_since_us.store(started, Ordering::Release);
         self.busy_since.store(started, Ordering::Release);
         LoopGuard {
             watch: self,
@@ -334,13 +369,44 @@ impl LoopWatch {
     }
 
     fn set_stage(&self, stage: &'static str) {
-        if let Ok(mut current) = self.stage.lock() {
+        let now = now_us();
+        let prev_since = self.stage_since_us.swap(now, Ordering::AcqRel);
+        let prev_stage = if let Ok(mut current) = self.stage.lock() {
+            let prev = *current;
             *current = stage;
+            prev
+        } else {
+            return;
+        };
+        if prev_since != 0 && !prev_stage.is_empty() && self.busy_since.load(Ordering::Acquire) != 0
+        {
+            let dur = now.saturating_sub(prev_since);
+            if let Ok(mut peak) = self.iter_peak.lock() {
+                if dur > peak.1 {
+                    *peak = (prev_stage, dur);
+                }
+            }
         }
     }
 
     fn stage(&self) -> &'static str {
         self.stage.lock().map_or("", |stage| *stage)
+    }
+
+    /// Returns the most recent slow iteration `(stage, duration_ms)` completed
+    /// within `max_age` (used by `slow_input` causal attribution).
+    pub(crate) fn last_slow(&self, max_age: Duration) -> Option<(&'static str, f64)> {
+        let at = self.last_slow_at_us.load(Ordering::Acquire);
+        if at == 0 {
+            return None;
+        }
+        let max_age_us = u64::try_from(max_age.as_micros()).unwrap_or(u64::MAX);
+        if now_us().saturating_sub(at) > max_age_us {
+            return None;
+        }
+        let us = self.last_slow_us.load(Ordering::Acquire);
+        let stage = self.last_slow_stage.lock().map_or("", |stage| *stage);
+        Some((stage, (us / 100) as f64 / 10.0))
     }
 
     pub(crate) fn iterations(&self) -> &Timer {
@@ -435,8 +501,34 @@ impl Drop for LoopGuard {
     fn drop(&mut self) {
         let elapsed = self.started_at.elapsed();
         let watch = self.watch;
+        let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        let ended_at = now_us();
+        let final_since = watch.stage_since_us.swap(0, Ordering::AcqRel);
+        if us >= 16_000 {
+            let final_stage = watch.stage();
+            let final_dur = if final_since != 0 {
+                ended_at.saturating_sub(final_since)
+            } else {
+                us
+            };
+            let (slow_stage, slow_us) = watch
+                .iter_peak
+                .lock()
+                .map(|peak| {
+                    if final_dur >= peak.1 {
+                        (final_stage, final_dur)
+                    } else {
+                        *peak
+                    }
+                })
+                .unwrap_or((final_stage, us));
+            if let Ok(mut last_stage) = watch.last_slow_stage.lock() {
+                *last_stage = slow_stage;
+            }
+            watch.last_slow_us.store(slow_us, Ordering::Release);
+            watch.last_slow_at_us.store(ended_at, Ordering::Release);
+        }
         if watch.reported.load(Ordering::Acquire) == self.started {
-            let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
             watch.reported_busy_us.store(us, Ordering::Release);
         }
         watch.busy_since.store(0, Ordering::Release);
@@ -536,6 +628,16 @@ static CONTEXT: [AtomicU64; 4] = [
     AtomicU64::new(0),
     AtomicU64::new(0),
 ];
+static LAST_WATCHDOG_LAG_US: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn publish_watchdog_lag_us(us: u64) {
+    LAST_WATCHDOG_LAG_US.store(us, Ordering::Relaxed);
+}
+
+pub(crate) fn last_watchdog_lag_ms() -> f64 {
+    let us = LAST_WATCHDOG_LAG_US.load(Ordering::Relaxed);
+    (us / 100) as f64 / 10.0
+}
 
 pub(crate) fn publish_context(sample: ContextSample) {
     let values = [
