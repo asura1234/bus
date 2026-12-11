@@ -18,11 +18,18 @@ pub(super) struct DraftInput {
     working_started: Option<Instant>,
     completed_turn: Option<(Instant, Instant)>,
     claude_prompt: Option<ClaudePrompt>,
+    mouse_paste_press: [Option<MousePastePress>; 2],
     #[cfg(test)]
     pub(super) test_recovery_directory: Option<std::path::PathBuf>,
     // Shared with the runtime launch window. AtomicBool's Default is false,
     // which would hide the placeholder, so this Default starts it true.
     launch_window: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Copy)]
+struct MousePastePress {
+    position: (u16, u16),
+    moved: bool,
 }
 
 enum ClaudePrompt {
@@ -40,6 +47,7 @@ impl Default for DraftInput {
             working_started: None,
             completed_turn: None,
             claude_prompt: None,
+            mouse_paste_press: [None; 2],
             #[cfg(test)]
             test_recovery_directory: None,
             launch_window: Arc::new(AtomicBool::new(true)),
@@ -169,6 +177,59 @@ impl DraftInput {
         state.working_started = None;
         state.completed_turn = None;
         state.claude_prompt = None;
+        state.mouse_paste_press = [None; 2];
+    }
+
+    /// Track a forwarded middle/right-button mouse gesture to decide whether a
+    /// release can commit a native clipboard paste (returns `true`) or was
+    /// canceled by dragging away from the press cell (returns `false`).
+    pub(super) fn observe_mouse_paste_gesture(
+        state: &SharedDraftInput,
+        kind: crossterm::event::MouseEventKind,
+        cell: (u16, u16),
+    ) -> bool {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let slot_index = |button| match button {
+            MouseButton::Middle => Some(0),
+            MouseButton::Right => Some(1),
+            MouseButton::Left => None,
+        };
+        let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
+        match kind {
+            MouseEventKind::Down(button) => {
+                if let Some(slot) = slot_index(button) {
+                    state.mouse_paste_press[slot] = Some(MousePastePress {
+                        position: cell,
+                        moved: false,
+                    });
+                }
+                false
+            }
+            MouseEventKind::Drag(button) => {
+                if let Some(slot) = slot_index(button) {
+                    if let Some(press) = state.mouse_paste_press[slot].as_mut() {
+                        press.moved |= press.position != cell;
+                    }
+                }
+                false
+            }
+            MouseEventKind::Moved => {
+                for press in state.mouse_paste_press.iter_mut().flatten() {
+                    press.moved |= press.position != cell;
+                }
+                false
+            }
+            MouseEventKind::Up(button) => {
+                let Some(slot) = slot_index(button) else {
+                    return false;
+                };
+                match state.mouse_paste_press[slot].take() {
+                    Some(press) => !press.moved && press.position == cell,
+                    None => true,
+                }
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn observe_turn(

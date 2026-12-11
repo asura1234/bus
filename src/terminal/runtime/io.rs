@@ -309,6 +309,14 @@ impl TerminalRuntime {
         self.io.try_send_bytes(bytes)
     }
 
+    pub(crate) fn observe_mouse_paste_gesture(
+        &self,
+        kind: crossterm::event::MouseEventKind,
+        cell: (u16, u16),
+    ) -> bool {
+        super::draft_input::DraftInput::observe_mouse_paste_gesture(&self.draft_input, kind, cell)
+    }
+
     pub fn queue_user_input_submission(
         &self,
         text: Bytes,

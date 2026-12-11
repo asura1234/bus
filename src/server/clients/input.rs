@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 
 use crate::protocol::wire::ClientPaneInputEvent;
 
@@ -164,6 +164,10 @@ fn apply_client_pane_mouse_input(
 ) -> Result<(), String> {
     let kind = kind.to_crossterm();
     let modifiers = KeyModifiers::from_bits_truncate(modifiers);
+    let cell = match position {
+        crate::protocol::wire::ClientMousePosition::Cell { column, row }
+        | crate::protocol::wire::ClientMousePosition::Pixels { column, row, .. } => (*column, *row),
+    };
     let position = match position {
         crate::protocol::wire::ClientMousePosition::Cell { column, row } => {
             crate::protocol::keys::mouse::Position::Cell {
@@ -201,21 +205,13 @@ fn apply_client_pane_mouse_input(
         if kind != MouseEventKind::Moved {
             runtime.scroll_reset();
         }
-        // Middle/right clicks can trigger native clipboard paste inside
-        // providers (e.g. Claude on Linux/Windows), modifying the composer.
-        let non_editing_mouse = matches!(
-            kind,
-            MouseEventKind::ScrollLeft
-                | MouseEventKind::ScrollRight
-                | MouseEventKind::Moved
-                | MouseEventKind::Down(MouseButton::Left)
-                | MouseEventKind::Up(MouseButton::Left)
-                | MouseEventKind::Drag(MouseButton::Left)
-        );
-        let send_result = if non_editing_mouse {
-            runtime.try_send_non_typing_bytes(Bytes::from(bytes))
-        } else {
+        // Middle/right clicks can trigger native clipboard paste on release
+        // inside providers (e.g. Claude on Linux/Windows), whereas dragging
+        // away before release cancels the paste without touching the composer.
+        let send_result = if runtime.observe_mouse_paste_gesture(kind, cell) {
             runtime.try_send_bytes(Bytes::from(bytes))
+        } else {
+            runtime.try_send_non_typing_bytes(Bytes::from(bytes))
         };
         send_result.map_err(|err| format!("targeted pane mouse input failed: {err}"))?;
     }

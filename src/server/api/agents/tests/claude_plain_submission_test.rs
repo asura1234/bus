@@ -1362,3 +1362,134 @@ async fn assert_mouse_edited_draft_stashed(gesture: crate::protocol::wire::Clien
     assert_eq!(reply["result"]["type"], "agent_prompted");
     assert!(reply["result"].get("discarded_aborted_payload").is_none());
 }
+
+#[tokio::test]
+async fn claude_replays_returned_prompt_after_cancelled_middle_button_paste() {
+    let _env = IsolatedDraftEnv::new();
+    let kind = AgentKind::Claude;
+    let first = "[Bus message 71611 from you (room 0)]\nstatus on doc update?";
+    let second = "[Bus message 71616 from you (room 0)]\nstatus on doc update?";
+    let (mut app, mut lead_method, mut writes) = provider_fixture(kind, true, "");
+    let mut follow_method = lead_method.clone();
+    let pane = app.state.workspaces[0].tabs[0].root_pane;
+    // Enable SGR mouse reporting as Claude Code does when its pane is viewed.
+    app.lookup_runtime_sender(0, pane)
+        .unwrap()
+        .test_process_pty_bytes(b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h");
+
+    let Method::AgentPromptIfIdle(lead_params) = &mut lead_method else {
+        unreachable!();
+    };
+    lead_params.text = first.into();
+    let lead_response = start(&mut app, lead_method);
+    assert_eq!(
+        next_write(&mut writes).await,
+        Bytes::from(format!("\x1b[200~{first}\x1b[201~"))
+    );
+    redraw(&app, kind, &first.replace('\n', "\r\n"));
+    assert_eq!(next_write(&mut writes).await.as_ref(), b"\r");
+    redraw(&app, kind, "");
+    assert!(lead_response
+        .recv_timeout(WAIT)
+        .unwrap()
+        .contains("agent_prompted"));
+
+    // Claude cancels native middle-button paste if the release is away from the press.
+    use crate::protocol::wire::{
+        ClientMouseButton, ClientMouseKind, ClientMousePosition, ClientPaneInputEvent,
+    };
+    let event = |kind, column, row| ClientPaneInputEvent::Mouse {
+        kind,
+        position: ClientMousePosition::Cell { column, row },
+        geometry: None,
+        modifiers: 0,
+        lines: 1,
+    };
+    let button = ClientMouseButton::Middle;
+    crate::server::clients::input::apply_client_pane_input_events(
+        app.lookup_runtime_sender(0, pane).unwrap(),
+        &[
+            event(ClientMouseKind::Down(button), 4, 4),
+            event(ClientMouseKind::Drag(button), 20, 6),
+            event(ClientMouseKind::Up(button), 20, 6),
+        ],
+    )
+    .unwrap();
+    let down = next_write(&mut writes).await;
+    let drag = next_write(&mut writes).await;
+    let up = next_write(&mut writes).await;
+    assert!(
+        down.starts_with(b"\x1b[<1;") && down.ends_with(b"M"),
+        "{down:?}"
+    );
+    assert!(
+        drag.starts_with(b"\x1b[<33;") && drag.ends_with(b"M"),
+        "{drag:?}"
+    );
+    assert!(up.starts_with(b"\x1b[<1;") && up.ends_with(b"m"), "{up:?}");
+    assert_ne!(&down[4..down.len() - 1], &up[4..up.len() - 1]);
+
+    let agent = app.agent_info(0, pane).unwrap();
+    let stop = Method::AgentSendKeys(crate::protocol::api::schema::AgentSendKeysParams {
+        target: agent.pane_id,
+        keys: vec!["esc".into()],
+        expected_terminal_id: Some(agent.terminal_id),
+        expected_activity: None,
+        native_interrupt: None,
+    });
+    let stop_response = app.handle_api_request(Request {
+        id: "stop".into(),
+        method: stop,
+    });
+    assert!(stop_response.contains("\"type\":\"ok\""), "{stop_response}");
+    assert_eq!(next_write(&mut writes).await.as_ref(), b"\x1b");
+
+    // Claude stops the turn and returns message 71611 verbatim into the composer.
+    redraw(&app, kind, &first.replace('\n', "\r\n"));
+
+    let Method::AgentPromptIfIdle(follow_params) = &mut follow_method else {
+        unreachable!();
+    };
+    follow_params.text = second.into();
+    follow_params.discard_aborted_payload =
+        Some(crate::protocol::api::schema::AbortedPayloadAction::Replay {
+            replay: first.into(),
+        });
+    let follow_response = start(&mut app, follow_method);
+
+    let first_action = next_write(&mut writes).await;
+    match first_action.as_ref() {
+        b"\x01" => {
+            redraw(&app, kind, &first.replace('\n', "\r\n"));
+            assert_eq!(next_write(&mut writes).await.as_ref(), b"\x0b");
+            redraw(&app, kind, "");
+        }
+        b"\x13" => {
+            app.lookup_runtime_sender(0, pane).unwrap().test_process_pty_bytes(
+                "\x1b[2J\x1b[H› stashed\r\n────────────────────────\r\n❯ \r\n────────────────────────\r\n".as_bytes(),
+            );
+        }
+        _ => panic!("unexpected native action {first_action:?}"),
+    }
+    let expected_combined = format!("{first}\n\n{second}");
+    assert_eq!(
+        (first_action, next_write(&mut writes).await),
+        (
+            Bytes::from_static(b"\x01"),
+            Bytes::from(format!("\x1b[200~{expected_combined}\x1b[201~"))
+        ),
+        "a cancelled mouse paste must leave the returned Bus prompt eligible for replay"
+    );
+    redraw(&app, kind, &expected_combined.replace('\n', "\r\n"));
+    assert_eq!(next_write(&mut writes).await.as_ref(), b"\r");
+    redraw(&app, kind, "");
+
+    let reply: serde_json::Value =
+        serde_json::from_str(&follow_response.recv_timeout(WAIT).unwrap()).unwrap();
+    assert_eq!(reply["result"]["type"], "agent_prompted", "{reply}");
+    assert_eq!(
+        reply["result"]["discarded_aborted_payload"], true,
+        "{reply}"
+    );
+    assert!(writes.try_recv().is_err());
+}
