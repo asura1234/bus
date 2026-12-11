@@ -86,7 +86,7 @@ pub(super) async fn run_client_loop(
     let _output_route = driver.state.output.route();
     let mut client_timer = timer::ClientLoopTimer::new();
     let mut stdin_open = true;
-    let mut consecutive_stdin = 0usize;
+    let mut fairness = StdinFairness::default();
     let mut deferred_stdin: Option<ClientLoopEvent> = None;
     while !should_quit.load(Ordering::Acquire) {
         let timer_delay = driver
@@ -106,7 +106,7 @@ pub(super) async fn run_client_loop(
             &mut stdin_open,
             &mut event_rx,
             timer_deadline,
-            &mut consecutive_stdin,
+            &mut fairness,
         )
         .await;
 
@@ -128,29 +128,81 @@ pub(super) async fn run_client_loop(
     Ok(())
 }
 
+/// Tracks non-stdin starvation independently for `event_rx` (server/control)
+/// and the client timer so sustained stdin + server traffic can starve neither.
+#[derive(Default)]
+struct StdinFairness {
+    turns_since_event: usize,
+    turns_since_timer: usize,
+}
+
+impl StdinFairness {
+    const MAX_TURNS_WITHOUT_NON_STDIN: usize = 8;
+
+    fn poll_due_non_stdin(
+        &mut self,
+        event_rx: &mut crate::utils::perf::queue::Receiver<ClientLoopEvent>,
+        timer_deadline: std::time::Instant,
+    ) -> Option<ClientLoopEvent> {
+        let timer_due = self.turns_since_timer >= Self::MAX_TURNS_WITHOUT_NON_STDIN
+            && std::time::Instant::now() >= timer_deadline;
+        let event_due = self.turns_since_event >= Self::MAX_TURNS_WITHOUT_NON_STDIN;
+        // Prefer whichever overdue non-stdin source has waited longer so both
+        // server events and overdue timers progress with bounded cadence.
+        if timer_due && (!event_due || self.turns_since_timer >= self.turns_since_event) {
+            self.turns_since_timer = 0;
+            self.turns_since_event += 1;
+            return Some(ClientLoopEvent::Timer);
+        }
+        if event_due {
+            if let Ok(non_stdin) = event_rx.try_recv() {
+                self.turns_since_event = 0;
+                self.turns_since_timer += 1;
+                return Some(non_stdin);
+            }
+        }
+        if timer_due {
+            self.turns_since_timer = 0;
+            self.turns_since_event += 1;
+            return Some(ClientLoopEvent::Timer);
+        }
+        None
+    }
+
+    fn note_event(&mut self, event: &ClientLoopEvent) {
+        if matches!(event, ClientLoopEvent::Timer) {
+            self.turns_since_timer = 0;
+            self.turns_since_event += 1;
+        } else if is_stdin_event(event) {
+            self.turns_since_event += 1;
+            self.turns_since_timer += 1;
+        } else {
+            self.turns_since_event = 0;
+            self.turns_since_timer += 1;
+        }
+    }
+}
+
 async fn next_stdin_or_select(
     deferred_stdin: &mut Option<ClientLoopEvent>,
     stdin_rx: &mut crate::utils::perf::queue::Receiver<ClientLoopEvent>,
     stdin_open: &mut bool,
     event_rx: &mut crate::utils::perf::queue::Receiver<ClientLoopEvent>,
     timer_deadline: std::time::Instant,
-    consecutive_stdin: &mut usize,
+    fairness: &mut StdinFairness,
 ) -> ClientLoopEvent {
-    const MAX_CONSECUTIVE_STDIN_TURNS: usize = 8;
-    if *consecutive_stdin < MAX_CONSECUTIVE_STDIN_TURNS {
-        if let Some(queued) = deferred_stdin.take() {
-            *consecutive_stdin += 1;
-            return queued;
-        }
+    if let Some(due) = fairness.poll_due_non_stdin(event_rx, timer_deadline) {
+        return due;
     }
-    let selected = select_next_client_event(
-        stdin_rx,
-        stdin_open,
-        event_rx,
-        timer_deadline,
-        consecutive_stdin,
-    )
-    .await;
+    // Always drain a deferred stdin event (e.g. PixelMouse preserved during a
+    // previous burst) before reading newer stdin frames so ordering is exact
+    // and the deferred slot is never overwritten.
+    if let Some(queued) = deferred_stdin.take() {
+        fairness.note_event(&queued);
+        return queued;
+    }
+    let selected =
+        select_next_client_event(stdin_rx, stdin_open, event_rx, timer_deadline, fairness).await;
     if is_stdin_event(&selected) {
         coalesce_stdin_burst(selected, stdin_rx, deferred_stdin)
     } else {
@@ -163,18 +215,10 @@ async fn select_next_client_event(
     stdin_open: &mut bool,
     event_rx: &mut crate::utils::perf::queue::Receiver<ClientLoopEvent>,
     timer_deadline: std::time::Instant,
-    consecutive_stdin: &mut usize,
+    fairness: &mut StdinFairness,
 ) -> ClientLoopEvent {
-    const MAX_CONSECUTIVE_STDIN_TURNS: usize = 8;
-    if *consecutive_stdin >= MAX_CONSECUTIVE_STDIN_TURNS {
-        if let Ok(non_stdin) = event_rx.try_recv() {
-            *consecutive_stdin = 0;
-            return non_stdin;
-        }
-        if std::time::Instant::now() >= timer_deadline {
-            *consecutive_stdin = 0;
-            return ClientLoopEvent::Timer;
-        }
+    if let Some(due) = fairness.poll_due_non_stdin(event_rx, timer_deadline) {
+        return due;
     }
     let event = tokio::select! {
         biased;
@@ -188,11 +232,7 @@ async fn select_next_client_event(
         _ = tokio::time::sleep_until(timer_deadline.into()) => ClientLoopEvent::Timer,
         ev = event_rx.recv() => ev.unwrap_or(ClientLoopEvent::Timer),
     };
-    if is_stdin_event(&event) {
-        *consecutive_stdin += 1;
-    } else {
-        *consecutive_stdin = 0;
-    }
+    fairness.note_event(&event);
     event
 }
 
