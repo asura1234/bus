@@ -2299,3 +2299,199 @@ fn agy_task_tray_alone_or_live_permission_has_no_submittable_composer() {
         assert!(!inspector.submission_available(frame));
     }
 }
+
+#[test]
+fn agy_subagent_tray_keeps_the_framed_composer_available() {
+    use crate::terminal::runtime::SubmissionInspector;
+
+    let agy = AgentKind::Antigravity;
+    let expected = "steer subagents";
+    for frame in [
+        include_str!("../../../../../tests/fixtures/agy-activity/working-with-subagent-1.txt"),
+        include_str!("../../../../../tests/fixtures/agy-activity/working-with-subagent-3.txt"),
+        include_str!(
+            "../../../../../tests/fixtures/agy-activity/working-with-subagent-5-overflow.txt"
+        ),
+    ] {
+        let status_only = frame.replacen("? for shortcuts", "               ", 1);
+        let cancel_footer = frame.replacen("? for shortcuts", "esc to cancel  ", 1);
+        let scrolled_up = frame.replace("  ↓ 1 more\n", "  ↑ 1 more\n");
+        let combined_rows = frame.replacen(
+            "  ● Agent(",
+            "  ● [19:10:21] /tmp/work/with-slot.sh build running\n  ● Agent(",
+            1,
+        );
+        let combined_footer =
+            combined_rows.replacen("subagent(s)", "task(s) · /tasks · 3 subagent(s)", 1);
+        for variant in [
+            frame,
+            status_only.as_str(),
+            cancel_footer.as_str(),
+            scrolled_up.as_str(),
+            combined_footer.as_str(),
+        ] {
+            let inspector = observer(agy, expected.into());
+            assert_eq!(
+                inspector.observe_with_cursor(variant, Some((2, 1))),
+                InputObservation::Empty,
+                "{variant}"
+            );
+            assert!(inspector.submission_available(variant), "{variant}");
+            assert_eq!(input(agy, variant).as_deref(), Some(""), "{variant}");
+
+            let pasted = variant.replacen("\n>\n", &format!("\n> {expected}\n"), 1);
+            assert_eq!(
+                inspector.observe(&pasted),
+                InputObservation::Pending,
+                "{pasted}"
+            );
+            assert!(inspector.submission_available(&pasted), "{pasted}");
+            assert_eq!(input(agy, &pasted).as_deref(), Some(expected), "{pasted}");
+
+            let draft = variant.replacen("\n>\n", "\n> developer draft\n", 1);
+            assert_eq!(
+                inspector.observe(&draft),
+                InputObservation::Other,
+                "{draft}"
+            );
+            assert_eq!(
+                input(agy, &draft).as_deref(),
+                Some("developer draft"),
+                "{draft}"
+            );
+        }
+    }
+
+    // Status-only right-aligned subagent footers across execution modes and
+    // combined task/subagent status orderings must also be accepted.
+    let framed_tray =
+        include_str!("../../../../../tests/fixtures/agy-activity/working-with-subagent-3.txt")
+            .trim_end()
+            .rsplit_once('\n')
+            .unwrap()
+            .0;
+    for footer in [
+        "auto · Gemini 4 Neon · high · 3 subagent(s)",
+        "plan · Gemini 4 Neon · high · 1 subagent(s)",
+        "accept-edits · Gemini 4 Neon · high · 5 subagent(s)",
+        "yolo · Gemini 4 Neon · high · 2 subagent(s) · 1 task(s) · /tasks",
+        "auto · Gemini 4 Neon · high · 1 task(s) · /tasks · 2 subagent(s)",
+    ] {
+        let screen = format!("{framed_tray}\n                                          {footer}\n");
+        assert_eq!(
+            observe(agy, &screen, expected),
+            InputObservation::Empty,
+            "{footer}"
+        );
+        assert_eq!(input(agy, &screen).as_deref(), Some(""), "{footer}");
+    }
+
+    // Reject unknown modes or tray-only frames with no composer above the tray.
+    let bad_mode = format!(
+        "{framed_tray}\n                                          custom · Gemini 4 Neon · high · 3 subagent(s)\n"
+    );
+    assert_eq!(input(agy, &bad_mode), None);
+
+    let rule = "─".repeat(105);
+    let tray_only = format!(
+        "⠋ Running...\n{rule}\n  ● Agent(research: Fresh-Eyes Reviewer) · Gemini 4 Neon  Verifying... · 7m10s\n{rule}\n? for shortcuts                                               auto · Gemini 4 Neon · high · 1 subagent(s)\n"
+    );
+    assert_eq!(input(agy, &tray_only), None);
+    assert_ne!(observe(agy, &tray_only, expected), InputObservation::Empty);
+}
+
+#[test]
+fn agy_subagent_boundary_idle_reply_and_draft_can_mention_subagents() {
+    use crate::agents::{detect_agent_with_osc, AgentState};
+
+    let agy = AgentKind::Antigravity;
+    let rule = "─".repeat(60);
+    let footer = "? for shortcuts             auto · Gemini 4 Neon · high";
+    let idle_state = |history: &str, draft: &str| {
+        let screen = format!("{history}\n{rule}\n> {draft}\n{rule}\n{footer}\n");
+        let detection = detect_agent_with_osc(Some(agy), &screen, "", "");
+        (detection.state, detection.visible_idle)
+    };
+    let idle = (AgentState::Idle, true);
+    assert_eq!(idle_state("Finished", ""), idle);
+    assert_eq!(
+        [
+            idle_state("Finished · 1 subagent(s)", ""),
+            idle_state("Finished", "What does · 1 subagent(s) mean?"),
+            idle_state("Finished", "What does · 2 task(s) mean?"),
+        ],
+        [idle, idle, idle],
+    );
+}
+
+#[test]
+fn agy_subagent_boundary_tray_previews_remain_display_text() {
+    let agy = AgentKind::Antigravity;
+    let fixture =
+        include_str!("../../../../../tests/fixtures/agy-activity/working-with-subagent-1.txt");
+    let preview = fixture.replace(
+        "Verifying test fixtures confirms rob...",
+        "Checking [y/n] answers...",
+    );
+    let task_preview = include_str!("fixtures/agy_working_with_task_tray.txt")
+        .replace("build running", "prompt [y/n] running");
+    let overflow = include_str!(
+        "../../../../../tests/fixtures/agy-activity/working-with-subagent-5-overflow.txt"
+    )
+    .replace("  ↓ 1 more\n", "")
+    .replacen("  ● Agent(", "  ↑ 1 more\n  ● Agent(", 1)
+    .replace("Android and Local Export Verifier", "Code Review");
+    let read = |screen: &str| {
+        (
+            crate::terminal::driver::has_blocking_input_controls(screen, true),
+            observe(agy, screen, "next"),
+            input(agy, screen),
+        )
+    };
+    let empty = || (false, InputObservation::Empty, Some(String::new()));
+    assert_eq!(read(fixture), empty());
+    assert_eq!(
+        [read(&preview), read(&task_preview), read(&overflow)],
+        [empty(), empty(), empty()]
+    );
+}
+
+#[test]
+fn agy_subagent_boundary_status_only_footer_preserves_padded_draft() {
+    let agy = AgentKind::Antigravity;
+    let fixture =
+        include_str!("../../../../../tests/fixtures/agy-activity/working-with-subagent-1.txt");
+    let draft = "Please print [y/n]";
+    let padded = fixture.replace("\n>\n", &format!("\n\n> {draft}\n"));
+    let status_only = padded.replace("? for shortcuts", "               ");
+    let read = |screen: &str| {
+        (
+            crate::terminal::driver::has_blocking_input_controls(screen, true),
+            observe(agy, screen, draft),
+            input(agy, screen),
+        )
+    };
+    let expected = (false, InputObservation::Pending, Some(draft.to_owned()));
+    assert_eq!(read(&padded), expected);
+    assert_eq!(read(&status_only), expected);
+}
+
+#[test]
+fn agy_subagent_boundary_status_only_tray_follows_a_finished_trust_dialog() {
+    use crate::agents::AgentState::{Blocked, Working};
+
+    let agy = AgentKind::Antigravity;
+    let trust = include_str!("../../../../../tests/fixtures/agy-activity/folder-trust.txt");
+    let tray =
+        include_str!("../../../../../tests/fixtures/agy-activity/working-with-subagent-1.txt");
+    let read = |screen: &str| {
+        let detection = crate::agents::detect_agent_with_osc(Some(agy), screen, "", "");
+        (detection.state, input(agy, screen))
+    };
+
+    assert_eq!(read(&format!("{tray}\n{trust}")), (Blocked, None));
+    let live_tray = format!("{trust}\n{tray}");
+    assert_eq!(read(&live_tray), (Working, Some(String::new())));
+    let status_only = live_tray.replace("? for shortcuts", "               ");
+    assert_eq!(read(&status_only), (Working, Some(String::new())));
+}

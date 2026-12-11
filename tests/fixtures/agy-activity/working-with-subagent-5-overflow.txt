@@ -1,0 +1,10 @@
+─────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+─────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ● Agent(research: Android and Local Export Verifier) · Gemini 4 Neon  Inspecting output prob... · 4m39s
+  ● Agent(research: Wire Readiness and iOS Verifier) · Gemini 4 Neon  Worker closures guarante... · 4m40s
+  ● Agent(research: UI Gestures Filmstrip Waveform Verifier)  Extremely short clips can produc... · 4m40s
+  ● Agent(research: Facade Host and Export Verifier) · Gemini 4 Neon  Codebase facts, interfac... · 4m40s
+  ↓ 1 more
+─────────────────────────────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                               auto · Gemini 4 Neon · high · 5 subagent(s)

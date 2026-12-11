@@ -102,6 +102,54 @@ fn is_task_row(row: &str) -> bool {
             })
 }
 
+fn is_subagent_row(row: &str) -> bool {
+    row.strip_prefix("● Agent(")
+        .and_then(|rest| rest.split_once(')'))
+        .is_some_and(|(name, _)| !name.trim().is_empty())
+}
+
+fn is_tray_overflow_row(row: &str) -> bool {
+    let Some(rest) = row.strip_prefix("↓ ").or_else(|| row.strip_prefix("↑ ")) else {
+        return false;
+    };
+    let Some(count) = rest.strip_suffix(" more") else {
+        return false;
+    };
+    count.parse::<usize>().ok().is_some_and(|n| n > 0)
+}
+
+fn is_positive_count_label(segment: &str, suffix: &str) -> bool {
+    segment
+        .strip_suffix(suffix)
+        .and_then(|count| count.parse::<usize>().ok())
+        .is_some_and(|count| count > 0)
+}
+
+fn footer_has_task_tray(footer: &str) -> bool {
+    let mut has_count = false;
+    let mut has_tasks_cmd = false;
+    for segment in footer.split(" · ") {
+        let segment = segment.trim();
+        has_count |= is_positive_count_label(segment, " task(s)");
+        has_tasks_cmd |= segment == "/tasks";
+    }
+    has_count && has_tasks_cmd
+}
+
+fn footer_has_subagent_tray(footer: &str) -> bool {
+    footer
+        .split(" · ")
+        .any(|segment| is_positive_count_label(segment.trim(), " subagent(s)"))
+}
+
+fn is_agy_status_segment(segment: &str) -> bool {
+    matches!(
+        segment,
+        "minimal" | "low" | "medium" | "high" | "max" | "/tasks"
+    ) || is_positive_count_label(segment, " task(s)")
+        || is_positive_count_label(segment, " subagent(s)")
+}
+
 fn is_mode_placeholder(text: &str) -> bool {
     [
         "Auto mode: edits & safe commands auto-approved",
@@ -129,10 +177,9 @@ fn is_agy_footer(footer: &str) -> bool {
     matches!(mode, "auto" | "plan" | "accept-edits" | "yolo")
         && details.split_once(" · ").is_some_and(|(model, status)| {
             !model.is_empty()
-                && (matches!(
-                    status,
-                    "minimal" | "low" | "medium" | "high" | "max" | "/tasks"
-                ) || status.ends_with(" · /tasks"))
+                && status
+                    .split(" · ")
+                    .all(|seg| is_agy_status_segment(seg.trim()))
         })
 }
 
@@ -149,18 +196,27 @@ fn rows_from_styled(
     if !is_agy_footer(&footer) {
         return None;
     }
-    // The background task tray sits between the composer and status bar.
-    // Step over it only when both the footer and the enclosed rows identify it.
+    // The background task / subagent tray sits between the composer and status
+    // bar. Step over it only when both the footer and the enclosed rows identify it.
     let previous = preceding_rule(plain_lines, last_rule)?;
     let tray = &plain_lines[previous + 1..last_rule];
-    let mut task_rows = tray
+    let has_tasks = footer_has_task_tray(&footer);
+    let has_subagents = footer_has_subagent_tray(&footer);
+    let tray_rows: Vec<&str> = tray
         .iter()
         .map(|row| row.trim())
-        .filter(|row| !row.is_empty());
-    let bottom = if footer.ends_with(" task(s) · /tasks")
-        && task_rows.next().is_some_and(is_task_row)
-        && task_rows.all(is_task_row)
-    {
+        .filter(|row| !row.is_empty())
+        .collect();
+    let tray_matches_footer = (has_tasks || has_subagents)
+        && tray_rows
+            .iter()
+            .any(|row| (has_tasks && is_task_row(row)) || (has_subagents && is_subagent_row(row)))
+        && tray_rows.iter().all(|row| {
+            (has_tasks && is_task_row(row))
+                || (has_subagents && is_subagent_row(row))
+                || is_tray_overflow_row(row)
+        });
+    let bottom = if tray_matches_footer {
         previous
     } else {
         last_rule

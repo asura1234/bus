@@ -896,3 +896,125 @@ async fn agy_working_composer_status_bar_esc_to_cancel_with_model_summary_is_not
         "AGY working composer status bar became a dialog blocker:\n{screen}"
     );
 }
+
+#[test]
+fn agy_tray_only_subagent_preview_remains_display_text() {
+    let fixture =
+        include_str!("../../../../tests/fixtures/agy-activity/working-with-subagent-1.txt");
+    let (_, tray) = fixture.split_once("\n>\n").unwrap();
+    let screen = format!("⠋ Running...\n{tray}");
+    let preview = screen.replace(
+        "Verifying test fixtures confirms rob...",
+        "Checking [y/n] answers...",
+    );
+    let status_only = preview.replacen("? for shortcuts", "               ", 1);
+    let cancel_footer = preview.replacen("? for shortcuts", "esc to cancel  ", 1);
+    let task_preview = include_str!(
+        "../../../server/api/agents/tests/fixtures/agy_working_with_task_tray_no_composer.txt"
+    )
+    .replace("build running", "prompt [y/n] running");
+    let trust = include_str!("../../../../tests/fixtures/agy-activity/folder-trust.txt");
+    let dialog = format!("{preview}\n{trust}");
+    let footer_control = format!("{} · [y/n]\n", cancel_footer.trim_end());
+
+    for non_blocking in [
+        screen.as_str(),
+        preview.as_str(),
+        status_only.as_str(),
+        cancel_footer.as_str(),
+        task_preview.as_str(),
+    ] {
+        assert!(
+            !has_blocking_input_controls(non_blocking, true),
+            "{non_blocking}"
+        );
+    }
+    assert!(has_blocking_input_controls(&dialog, true), "{dialog}");
+    assert!(
+        has_blocking_input_controls(&footer_control, true),
+        "{footer_control}"
+    );
+}
+
+#[tokio::test]
+async fn agy_subagent_tray_preserves_composer_bounds_and_suppresses_cancel_status_bar() {
+    for screen in [
+        include_str!("../../../../tests/fixtures/agy-activity/working-with-subagent-1.txt"),
+        include_str!("../../../../tests/fixtures/agy-activity/working-with-subagent-3.txt"),
+        include_str!(
+            "../../../../tests/fixtures/agy-activity/working-with-subagent-5-overflow.txt"
+        ),
+    ] {
+        // With `esc to cancel` footer and padded composer above the subagent tray,
+        // the status bar must not register as a blocker, and literal control text
+        // typed inside the composer must stay excluded from control scans.
+        let with_cancel = screen.replacen("? for shortcuts", "esc to cancel  ", 1);
+        let padded_cancel = with_cancel.replacen("\n>\n", "\n\n> Please print [y/n]\n", 1);
+        let scrolled_up = padded_cancel.replace("  ↓ 1 more\n", "").replacen(
+            "  ● Agent(",
+            "  ↑ 1 more\n  ● Agent(",
+            1,
+        );
+        let combined = padded_cancel.replacen(
+            "  ● Agent(",
+            "  ● [19:10:21] /tmp/work/with-slot.sh build running\n  ● Agent(",
+            1,
+        );
+        for variant in [
+            screen,
+            with_cancel.as_str(),
+            padded_cancel.as_str(),
+            scrolled_up.as_str(),
+            combined.as_str(),
+        ] {
+            let grid = captured_grid(variant);
+            assert!(
+                !has_input_controls(&grid.text()),
+                "AGY subagent tray frame became an input control:\n{variant}"
+            );
+            assert!(
+                blocker(&grid, true).is_none(),
+                "AGY subagent tray frame became a dialog blocker:\n{variant}"
+            );
+        }
+
+        // Real input controls on the status row below the subagent tray MUST still block.
+        let with_control = format!("{} · [y/n]\n", with_cancel.trim_end());
+        let grid = captured_grid(&with_control);
+        assert!(
+            has_input_controls(&grid.text()),
+            "Input control below AGY subagent tray was missed:\n{with_control}"
+        );
+        assert!(
+            blocker(&grid, true).is_some(),
+            "Blocker below AGY subagent tray was missed:\n{with_control}"
+        );
+    }
+
+    // Preview text inside a live subagent tray containing `[y/n]` must not
+    // register as a dialog blocker, while a real dialog below the tray still blocks.
+    let single =
+        include_str!("../../../../tests/fixtures/agy-activity/working-with-subagent-1.txt");
+    let preview_hint = single.replace(
+        "Verifying test fixtures confirms rob...",
+        "Checking [y/n] answers...",
+    );
+    let status_only_preview = preview_hint.replacen("? for shortcuts", "               ", 1);
+    for variant in [preview_hint.as_str(), status_only_preview.as_str()] {
+        let grid = captured_grid(variant);
+        assert!(
+            !has_input_controls(&grid.text()),
+            "Subagent tray preview text became an input control:\n{variant}"
+        );
+        assert!(
+            blocker(&grid, true).is_none(),
+            "Subagent tray preview text became a dialog blocker:\n{variant}"
+        );
+    }
+
+    let trust = include_str!("../../../../tests/fixtures/agy-activity/folder-trust.txt");
+    let dialog_below = format!("{preview_hint}\n{trust}");
+    let grid = captured_grid(&dialog_below);
+    assert!(has_input_controls(&grid.text()));
+    assert!(blocker(&grid, true).is_some());
+}

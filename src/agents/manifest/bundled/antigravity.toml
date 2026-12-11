@@ -1,23 +1,24 @@
 id = "agy"
-version = "2026.11.18.2"
+version = "2026.12.11.1"
 min_engine_version = 2
-updated_at = "2026-11-18T00:00:00Z"
+updated_at = "2026-12-11T00:00:00Z"
 aliases = ["antigravity", "antigravity-cli"]
 
 [[rules]]
 id = "workspace_trust_or_permission_blocked"
 state = "blocked"
 priority = 1050
-region = "bottom_non_empty_lines(12)"
+region = "after_last_horizontal_rule"
 visible_blocker = true
 any = [
   { contains = ["do you trust the contents of this project?"] },
   { contains = ["grant requested permission?"] },
   { contains = ["↑/↓ navigate · enter confirm"] },
   { contains = ["↑/↓ navigate · enter select"] },
+  { contains = ["↑/↓ navigate · tab amend"] },
 ]
 not = [
-  { contains = ["? for shortcuts"] },
+  { regex = ['(?im)^\s*\? for shortcuts[^\n]*(?:\n\s*)*\z'] },
 ]
 
 [[rules]]
@@ -55,9 +56,9 @@ line_regex = ['^\s*[\u2800-\u28FF]+\s+\p{Alphabetic}+\w*ing\b']
 id = "background_tasks_working"
 state = "working"
 priority = 960
-region = "bottom_non_empty_lines(5)"
+region = "after_last_horizontal_rule"
 visible_working = true
-line_regex = ['(?i)·\s*[1-9][0-9]*\s+task']
+line_regex = ['(?i)·\s*[1-9][0-9]*\s+(?:task|subagent)']
 
 [[rules]]
 id = "live_prompt_box"

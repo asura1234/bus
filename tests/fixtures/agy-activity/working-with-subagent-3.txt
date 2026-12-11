@@ -1,0 +1,8 @@
+─────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+─────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ● Agent(research: Preview PiP Subtitle Researcher) · Gemini 4 Neon  New subtitle creation as... · 5m29s
+  ● Agent(research: Clip Editing Core Researcher) · Gemini 4 Neon  Transition resizing manages... · 5m29s
+  ● Agent(research: Timeline Nav Snap Shortcuts Researcher) · Gemini 4 Neon  Menu-level accele... · 5m29s
+─────────────────────────────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                               auto · Gemini 4 Neon · high · 3 subagent(s)

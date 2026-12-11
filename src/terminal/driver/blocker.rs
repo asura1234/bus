@@ -1,4 +1,7 @@
 //! Input-control evidence outside editable widgets, never answer policy.
+use super::agy_tray::{
+    agy_footer_index, agy_tray_and_footer, is_agy_status_footer, standalone_agy_tray_and_footer,
+};
 use super::Grid;
 use sha2::{Digest, Sha256};
 use std::ops::Range;
@@ -153,10 +156,8 @@ pub(crate) fn editable_composer_region(rows: &[String]) -> Option<Range<usize>> 
         let agy_padded_top = start >= 2
             && plain(&rows[start - 1]).is_empty()
             && border(plain(&rows[start - 2]))
-            && agy_footer_index(rows, start, end + 1).is_some_and(|index| {
-                let lower = plain(&rows[index]).to_ascii_lowercase();
-                lower.starts_with("? for shortcuts") || lower.starts_with("esc to cancel")
-            });
+            && agy_footer_index(rows, start, end + 1)
+                .is_some_and(|index| is_agy_status_footer(plain(&rows[index])));
         let framed = start > 0
             && (border(plain(&rows[start - 1])) || agy_padded_top)
             && border(plain(&rows[end]));
@@ -166,42 +167,19 @@ pub(crate) fn editable_composer_region(rows: &[String]) -> Option<Range<usize>> 
     Some(start..end.saturating_add(1))
 }
 
-fn agy_task_row(row: &str) -> bool {
-    row.strip_prefix("● [")
-        .and_then(|rest| rest.split_once("] "))
-        .is_some_and(|(time, _)| {
-            time.len() == 8
-                && time.bytes().enumerate().all(|(column, byte)| {
-                    if matches!(column, 2 | 5) {
-                        byte == b':'
-                    } else {
-                        byte.is_ascii_digit()
-                    }
-                })
-        })
-}
-
-fn agy_footer_index(
-    rows: &[String],
-    composer_start: usize,
-    after_composer: usize,
-) -> Option<usize> {
-    let mut below = rows
-        .iter()
-        .enumerate()
-        .skip(after_composer)
-        .map(|(index, row)| (index, plain(row)))
-        .filter(|(_, row)| !row.is_empty());
-    let (index, row) = below.next()?;
-    if !plain(&rows[composer_start]).starts_with('>') || !agy_task_row(row) {
-        return Some(index);
+fn clear_agy_status_cancel_footer(rows: &mut [String], footer_idx: usize) {
+    let lower = plain(&rows[footer_idx]).to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("esc to cancel") {
+        let status_only = rest.is_empty()
+            || (rest.starts_with("  ")
+                && !rest.contains("enter")
+                && !rest.contains('↵')
+                && !rest.contains('⏎')
+                && !rest.split('·').any(|field| keyboard_hint(field).is_some()));
+        if status_only {
+            rows[footer_idx].clear();
+        }
     }
-    // The background task tray has its own closing rule above the status bar.
-    let (_, rule) = below.find(|(_, row)| !agy_task_row(row))?;
-    if !rule.chars().all(|ch| ch == '─') {
-        return None;
-    }
-    below.next().map(|(index, _)| index)
 }
 
 fn outside_composer(mut rows: Vec<String>) -> Vec<String> {
@@ -226,23 +204,32 @@ fn outside_composer(mut rows: Vec<String>) -> Vec<String> {
             row.clear();
         }
         // AGY keeps its framed composer open while working. Its status bar
-        // can follow either the composer rule or the background task tray.
+        // can follow either the composer rule or the background task/subagent
+        // tray; blank recognized tray preview text while leaving the status
+        // bar and any dialog below it eligible for control scanning.
         if closing_border {
-            if let Some(footer_idx) = agy_footer_index(&rows, region.start, region.end) {
+            if let Some((tray_rows, footer_idx)) =
+                agy_tray_and_footer(&rows, region.start, region.end)
+            {
                 let lower = plain(&rows[footer_idx]).to_ascii_lowercase();
-                if let Some(rest) = lower.strip_prefix("esc to cancel") {
-                    let status_only = rest.is_empty()
-                        || (rest.starts_with("  ")
-                            && !rest.contains("enter")
-                            && !rest.contains('↵')
-                            && !rest.contains('⏎')
-                            && !rest.split('·').any(|field| keyboard_hint(field).is_some()));
-                    if status_only {
-                        rows[footer_idx].clear();
+                if let Some(tray) = tray_rows {
+                    if is_agy_status_footer(&lower) {
+                        for row in &mut rows[tray] {
+                            row.clear();
+                        }
                     }
                 }
+                clear_agy_status_cancel_footer(&mut rows, footer_idx);
             }
         }
+    } else if let Some((tray, footer_idx)) = standalone_agy_tray_and_footer(&rows) {
+        // AGY can render a running background task/subagent tray without a
+        // visible composer above it. Exclude tray display rows while keeping
+        // the status row and any dialog below it eligible for control scanning.
+        for row in &mut rows[tray] {
+            row.clear();
+        }
+        clear_agy_status_cancel_footer(&mut rows, footer_idx);
     }
     rows
 }
@@ -267,7 +254,7 @@ fn hide_codex_tool_output(rows: &mut [String]) {
     }
 }
 
-fn plain(row: &str) -> &str {
+pub(super) fn plain(row: &str) -> &str {
     row.trim().trim_matches(['│', '┃', '║']).trim()
 }
 
