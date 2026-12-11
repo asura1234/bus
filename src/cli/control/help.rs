@@ -271,6 +271,60 @@ pub(crate) fn command_tree(dev: bool) -> Command {
             Command::new("perf")
                 .about("Summarize recorded performance; reads files only")
                 .long_about(details::PERF)
+                .subcommand(
+                    Command::new("summary")
+                        .about("1-screen performance triage: keystroke SLA, top timers, threads, and hints")
+                        .long_about("Print a concise 1-screen triage report from perf/*.jsonl: build profile and host load, interactive keystroke-to-render percentiles and stage split, top timers by ms/s budget, top thread groups, stalls, and auto-diagnosis hints. Reads files only; defaults to the last 15 minutes.")
+                        .arg(
+                            Arg::new("since")
+                                .long("since")
+                                .help("Look back this duration, e.g. 15m or 2h; default 15m"),
+                        )
+                        .arg(
+                            Arg::new("all")
+                                .long("all")
+                                .conflicts_with("since")
+                                .action(clap::ArgAction::SetTrue)
+                                .help("Read all recorded performance history [default: false]"),
+                        )
+                        .after_help("Example: bus perf summary --since 15m"),
+                )
+                .subcommand(
+                    Command::new("input")
+                        .about("Inspect worst slow_input (>=50ms) keystroke-to-render events")
+                        .long_about("List the worst slow_input (>=50 ms) keystroke-to-render events from perf/client.jsonl with queue, handle, compose, present, and output timings plus causal attribution. Reads files only; defaults to the last 15 minutes.")
+                        .arg(
+                            Arg::new("since")
+                                .long("since")
+                                .help("Look back this duration, e.g. 15m or 2h; default 15m"),
+                        )
+                        .arg(
+                            Arg::new("all")
+                                .long("all")
+                                .conflicts_with("since")
+                                .action(clap::ArgAction::SetTrue)
+                                .help("Read all recorded performance history [default: false]"),
+                        )
+                        .after_help("Example: bus perf input --since 15m"),
+                )
+                .subcommand(
+                    Command::new("stalls")
+                        .about("Group stalls by (role, loop, stage) and extract top bus:: stack frames")
+                        .long_about("Group recorded loop stalls by (role, loop, stage) with count, p50, p95, and max duration, and extract the top bus:: call frames from any captured stall-*.txt stack dumps. Reads files only; defaults to the last 30 minutes.")
+                        .arg(
+                            Arg::new("since")
+                                .long("since")
+                                .help("Look back this duration, e.g. 30m or 2h; default 30m"),
+                        )
+                        .arg(
+                            Arg::new("all")
+                                .long("all")
+                                .conflicts_with("since")
+                                .action(clap::ArgAction::SetTrue)
+                                .help("Read all recorded performance history [default: false]"),
+                        )
+                        .after_help("Example: bus perf stalls --since 30m"),
+                )
                 .arg(
                     Arg::new("since")
                         .long("since")
@@ -283,7 +337,7 @@ pub(crate) fn command_tree(dev: bool) -> Command {
                         .action(clap::ArgAction::SetTrue)
                         .help("Read all recorded performance history [default: false]"),
                 )
-                .after_help("Example: bus perf --since 2h"),
+                .after_help("Example: bus perf summary --since 15m\n         bus perf input --since 15m\n         bus perf stalls --since 30m"),
         );
     if dev {
         command.subcommand(restart_command()).subcommand(
