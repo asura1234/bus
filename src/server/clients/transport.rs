@@ -11,7 +11,7 @@ use super::handshake::{
 #[cfg(test)]
 use super::read_loop::{
     client_read_loop, decode_endpoint_request, pane_input_event_limit, DecodedEndpointRequest,
-    InputEventLimit, MAX_INPUT_EVENT_BATCH, MAX_INPUT_PAYLOAD,
+    InputEventLimit,
 };
 #[cfg(test)]
 use super::writer::{
@@ -28,6 +28,8 @@ use crate::protocol::wire::handshake::{
 use crate::protocol::wire::{
     self as protocol, ClientMessage, ClientPaneInputEvent, ServerMessage, MAX_FRAME_SIZE,
 };
+#[cfg(test)]
+use crate::protocol::wire::{MAX_INPUT_EVENT_BATCH, MAX_INPUT_PAYLOAD};
 #[cfg(all(test, not(windows)))]
 use interprocess::local_socket::traits::Stream as _;
 #[cfg(test)]

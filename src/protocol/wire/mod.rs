@@ -52,7 +52,8 @@ pub use surface::{
     SurfaceGraphicsScene, SurfaceGraphicsSource, SurfaceGraphicsTarget, SurfaceRect,
 };
 pub use version::{
-    MAX_CLIPBOARD_IMAGE_PAYLOAD, MAX_FRAME_SIZE, MAX_GRAPHICS_FRAME_SIZE, PROTOCOL_VERSION,
+    MAX_CLIPBOARD_IMAGE_PAYLOAD, MAX_FRAME_SIZE, MAX_GRAPHICS_FRAME_SIZE, MAX_INPUT_EVENT_BATCH,
+    MAX_INPUT_PAYLOAD, PROTOCOL_VERSION,
 };
 
 #[cfg(test)]

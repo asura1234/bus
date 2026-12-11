@@ -61,7 +61,7 @@ fn push_host_theme_update(
 }
 
 impl ClientShellState {
-    #[cfg(any(unix, test))]
+    #[cfg(test)]
     pub(crate) fn handle_input_bytes(&mut self, data: &[u8]) -> ClientShellInput {
         self.handle_raw_events(crate::protocol::keys::host::parse_raw_input_bytes_sync(
             data,

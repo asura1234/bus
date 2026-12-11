@@ -70,12 +70,11 @@ pub(super) async fn run_client_loop(
         cell_height_px: initial_cell_height_px,
         pixel_geometry_exact: initial_pixel_geometry_exact,
     };
-    // Windows console draining remains independent of server-frame backpressure.
+    // Stdin stays on its own high-priority channel so keyboard input precedes
+    // server frames and overdue timer ticks, with bounded fairness yields during
+    // sustained typing so timers and server disconnects cannot starve.
     let (event_tx, mut event_rx) = crate::utils::perf::queue::channel::<ClientLoopEvent>(256);
-    #[cfg(windows)]
     let (stdin_tx, mut stdin_rx) = crate::utils::perf::queue::channel::<ClientLoopEvent>(256);
-    #[cfg(unix)]
-    let stdin_tx = event_tx.clone();
     let mut driver = start_client_loop(
         initial,
         geometry,
@@ -87,8 +86,9 @@ pub(super) async fn run_client_loop(
     )?;
     let _output_route = driver.state.output.route();
     let mut client_timer = timer::ClientLoopTimer::new();
-    #[cfg(windows)]
     let mut stdin_open = true;
+    let mut fairness = StdinFairness::default();
+    let mut deferred_stdin: Option<ClientLoopEvent> = None;
     while !should_quit.load(Ordering::Acquire) {
         let timer_delay = driver
             .state
@@ -101,36 +101,21 @@ pub(super) async fn run_client_loop(
         if let Some(settle) = driver.resize_settle_deadline {
             timer_deadline = timer_deadline.min(settle);
         }
-        let event = {
-            #[cfg(windows)]
-            {
-                tokio::select! {
-                    _ = tokio::time::sleep_until(timer_deadline.into()) => ClientLoopEvent::Timer,
-                    ev = stdin_rx.recv(), if stdin_open => match ev {
-                        Some(event) => event,
-                        None => {
-                            stdin_open = false;
-                            ClientLoopEvent::Timer
-                        }
-                    },
-                    ev = event_rx.recv() => ev.unwrap_or(ClientLoopEvent::Timer),
-                }
-            }
-            #[cfg(unix)]
-            {
-                tokio::select! {
-                    biased;
-                    _ = tokio::time::sleep_until(timer_deadline.into()) => ClientLoopEvent::Timer,
-                    ev = event_rx.recv() => ev.unwrap_or(ClientLoopEvent::Timer),
-                }
-            }
-        };
+        let event = next_stdin_or_select(
+            &mut deferred_stdin,
+            &mut stdin_rx,
+            &mut stdin_open,
+            &mut event_rx,
+            timer_deadline,
+            &mut fairness,
+        )
+        .await;
 
         let now = std::time::Instant::now();
         if matches!(event, ClientLoopEvent::Timer) {
             perf::TIMER_LAG.record(now.saturating_duration_since(timer_deadline));
         }
-        perf::EVENT_QUEUE.observe(event_rx.len() as u64);
+        perf::EVENT_QUEUE.observe((event_rx.len() + stdin_rx.len()) as u64);
         let _busy = perf::UI_LOOP.enter(perf::event_stage(&event));
         match driver.handle_event(event, now, &mut client_timer) {
             Ok(true) => return Ok(()),
@@ -142,6 +127,195 @@ pub(super) async fn run_client_loop(
     let _ = write_to_server(&mut driver.write_stream, &ClientMessage::Detach);
     let _ = crate::client::host_terminal::output::stdout().flush();
     Ok(())
+}
+
+/// Tracks competing stdin turns independently for `event_rx` (server/control)
+/// and the client timer so non-stdin traffic and idle typing pauses never delay
+/// the first key of a burst, while sustained stdin cannot starve ready timers
+/// or server events.
+#[derive(Default)]
+struct StdinFairness {
+    stdin_turns_since_event: usize,
+    stdin_turns_since_timer: usize,
+}
+
+impl StdinFairness {
+    const MAX_STDIN_TURNS_WITHOUT_NON_STDIN: usize = 8;
+
+    fn poll_due_non_stdin(
+        &mut self,
+        event_rx: &mut crate::utils::perf::queue::Receiver<ClientLoopEvent>,
+        timer_deadline: std::time::Instant,
+    ) -> Option<ClientLoopEvent> {
+        let timer_due = self.stdin_turns_since_timer >= Self::MAX_STDIN_TURNS_WITHOUT_NON_STDIN
+            && std::time::Instant::now() >= timer_deadline;
+        let event_due = self.stdin_turns_since_event >= Self::MAX_STDIN_TURNS_WITHOUT_NON_STDIN;
+        // Prefer whichever overdue non-stdin source has waited through more
+        // competing stdin turns so both server events and overdue timers
+        // progress with bounded cadence under sustained typing.
+        if timer_due && (!event_due || self.stdin_turns_since_timer >= self.stdin_turns_since_event)
+        {
+            self.stdin_turns_since_timer = 0;
+            return Some(ClientLoopEvent::Timer);
+        }
+        if event_due {
+            if let Ok(non_stdin) = event_rx.try_recv() {
+                self.stdin_turns_since_event = 0;
+                return Some(non_stdin);
+            }
+        }
+        if timer_due {
+            self.stdin_turns_since_timer = 0;
+            return Some(ClientLoopEvent::Timer);
+        }
+        None
+    }
+
+    fn note_event(&mut self, event: &ClientLoopEvent, event_pending: bool, timer_overdue: bool) {
+        if matches!(event, ClientLoopEvent::Timer) {
+            self.stdin_turns_since_timer = 0;
+            if !event_pending {
+                self.stdin_turns_since_event = 0;
+            }
+        } else if is_stdin_event(event) {
+            if event_pending {
+                self.stdin_turns_since_event += 1;
+            } else {
+                self.stdin_turns_since_event = 0;
+            }
+            if timer_overdue {
+                self.stdin_turns_since_timer += 1;
+            } else {
+                self.stdin_turns_since_timer = 0;
+            }
+        } else {
+            self.stdin_turns_since_event = 0;
+            if !timer_overdue {
+                self.stdin_turns_since_timer = 0;
+            }
+        }
+    }
+}
+
+async fn next_stdin_or_select(
+    deferred_stdin: &mut Option<ClientLoopEvent>,
+    stdin_rx: &mut crate::utils::perf::queue::Receiver<ClientLoopEvent>,
+    stdin_open: &mut bool,
+    event_rx: &mut crate::utils::perf::queue::Receiver<ClientLoopEvent>,
+    timer_deadline: std::time::Instant,
+    fairness: &mut StdinFairness,
+) -> ClientLoopEvent {
+    if let Some(due) = fairness.poll_due_non_stdin(event_rx, timer_deadline) {
+        return due;
+    }
+    // Always drain a deferred stdin event (e.g. PixelMouse preserved during a
+    // previous burst) before reading newer stdin frames so ordering is exact
+    // and the deferred slot is never overwritten.
+    if let Some(queued) = deferred_stdin.take() {
+        fairness.note_event(
+            &queued,
+            event_rx.len() > 0,
+            std::time::Instant::now() >= timer_deadline,
+        );
+        return queued;
+    }
+    let selected =
+        select_next_client_event(stdin_rx, stdin_open, event_rx, timer_deadline, fairness).await;
+    if is_stdin_event(&selected) {
+        coalesce_stdin_burst(selected, stdin_rx, deferred_stdin)
+    } else {
+        selected
+    }
+}
+
+async fn select_next_client_event(
+    stdin_rx: &mut crate::utils::perf::queue::Receiver<ClientLoopEvent>,
+    stdin_open: &mut bool,
+    event_rx: &mut crate::utils::perf::queue::Receiver<ClientLoopEvent>,
+    timer_deadline: std::time::Instant,
+    fairness: &mut StdinFairness,
+) -> ClientLoopEvent {
+    if let Some(due) = fairness.poll_due_non_stdin(event_rx, timer_deadline) {
+        return due;
+    }
+    let event = tokio::select! {
+        biased;
+        ev = stdin_rx.recv(), if *stdin_open => match ev {
+            Some(event) => event,
+            None => {
+                *stdin_open = false;
+                ClientLoopEvent::Timer
+            }
+        },
+        _ = tokio::time::sleep_until(timer_deadline.into()) => ClientLoopEvent::Timer,
+        ev = event_rx.recv() => ev.unwrap_or(ClientLoopEvent::Timer),
+    };
+    fairness.note_event(
+        &event,
+        event_rx.len() > 0,
+        std::time::Instant::now() >= timer_deadline,
+    );
+    event
+}
+
+fn is_stdin_event(event: &ClientLoopEvent) -> bool {
+    match event {
+        #[cfg(unix)]
+        ClientLoopEvent::StdinInput(_)
+        | ClientLoopEvent::StdinInputFrames(_)
+        | ClientLoopEvent::PixelMouse(_, _) => true,
+        #[cfg(windows)]
+        ClientLoopEvent::StdinEvents(_) => true,
+        _ => false,
+    }
+}
+
+/// Coalesces immediately-ready consecutive stdin events into one batch so a
+/// fast typing burst composes a single frame instead of one frame per byte.
+/// On Unix, each already-framed byte chunk stays separate so a timed-out
+/// Escape frame never merges with the next key into an Alt shortcut.
+fn coalesce_stdin_burst(
+    first: ClientLoopEvent,
+    stdin_rx: &mut crate::utils::perf::queue::Receiver<ClientLoopEvent>,
+    deferred: &mut Option<ClientLoopEvent>,
+) -> ClientLoopEvent {
+    const MAX_COALESCED_CHUNKS: usize = 64;
+    match first {
+        #[cfg(unix)]
+        ClientLoopEvent::StdinInput(first_chunk) => {
+            let mut frames = vec![first_chunk];
+            for _ in 0..MAX_COALESCED_CHUNKS {
+                match stdin_rx.try_recv() {
+                    Ok(ClientLoopEvent::StdinInput(more)) => frames.push(more),
+                    Ok(other) => {
+                        *deferred = Some(other);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if frames.len() == 1 {
+                ClientLoopEvent::StdinInput(frames.pop().unwrap_or_default())
+            } else {
+                ClientLoopEvent::StdinInputFrames(frames)
+            }
+        }
+        #[cfg(windows)]
+        ClientLoopEvent::StdinEvents(mut events) => {
+            for _ in 0..MAX_COALESCED_CHUNKS {
+                match stdin_rx.try_recv() {
+                    Ok(ClientLoopEvent::StdinEvents(more)) => events.extend(more),
+                    Ok(other) => {
+                        *deferred = Some(other);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            ClientLoopEvent::StdinEvents(events)
+        }
+        other => other,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -368,13 +542,28 @@ impl ClientLoopDriver {
         match event {
             #[cfg(unix)]
             ClientLoopEvent::StdinInput(data) => {
+                let events = crate::protocol::keys::host::parse_raw_input_bytes_sync(&data);
                 if self.state.shell.is_some() && self.will_query_host_cell_size {
-                    let events = crate::protocol::keys::host::parse_raw_input_bytes_sync(&data);
                     if let Some((width_px, height_px)) = reported_cell_size_from_events(&events) {
                         store_reported_cell_size(&self.reported_cell_size, width_px, height_px);
                     }
                 }
-                return self.apply_shell_input(|shell| shell.handle_input_bytes(&data));
+                return self.apply_shell_input(|shell| shell.handle_raw_events(events));
+            }
+            #[cfg(unix)]
+            ClientLoopEvent::StdinInputFrames(frames) => {
+                let mut events = Vec::new();
+                for frame in &frames {
+                    events.extend(crate::protocol::keys::host::parse_raw_input_bytes_sync(
+                        frame,
+                    ));
+                }
+                if self.state.shell.is_some() && self.will_query_host_cell_size {
+                    if let Some((width_px, height_px)) = reported_cell_size_from_events(&events) {
+                        store_reported_cell_size(&self.reported_cell_size, width_px, height_px);
+                    }
+                }
+                return self.apply_shell_input(|shell| shell.handle_raw_events(events));
             }
             #[cfg(unix)]
             ClientLoopEvent::PixelMouse(data, geometry) => {

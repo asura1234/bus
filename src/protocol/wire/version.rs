@@ -12,3 +12,9 @@ pub const MAX_GRAPHICS_FRAME_SIZE: usize = 32 * 1024 * 1024;
 
 /// Maximum clipboard image payload size for remote paste bridging.
 pub const MAX_CLIPBOARD_IMAGE_PAYLOAD: usize = 16 * 1024 * 1024;
+
+/// Maximum structured input events accepted in one client pane-input message.
+pub const MAX_INPUT_EVENT_BATCH: usize = 4096;
+
+/// Maximum text and paste payload size (bytes) in one client pane-input message.
+pub const MAX_INPUT_PAYLOAD: usize = 1024 * 1024; // 1 MB
