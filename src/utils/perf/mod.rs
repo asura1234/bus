@@ -13,8 +13,10 @@ pub(crate) mod histogram;
 pub(crate) mod machine;
 pub(crate) mod operation;
 pub(crate) mod queue;
+pub(crate) mod reader;
 mod recorder;
 mod retention;
+pub(crate) mod summary;
 mod writer;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
