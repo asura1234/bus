@@ -135,9 +135,22 @@ impl Drop for PerfRecorder {
 struct Running {
     stop: mpsc::Sender<Instant>,
     done: mpsc::Receiver<()>,
+    events: mpsc::SyncSender<Value>,
 }
 
 static RUNNING: std::sync::Mutex<Option<Running>> = std::sync::Mutex::new(None);
+
+/// Appends a structured custom perf record (such as `kind: "slow_input"`) to the
+/// process's perf JSONL asynchronously without blocking the caller.
+///
+/// Drops silently if recording is off or the bounded event channel is full.
+pub(crate) fn append_event(record: Value) {
+    if let Ok(running) = RUNNING.lock() {
+        if let Some(running) = running.as_ref() {
+            let _ = running.events.try_send(record);
+        }
+    }
+}
 
 /// Stops the watchdog and drains the queued records, all within one deadline
 /// of [`DRAIN_DEADLINE`]. A watchdog or writer still blocked then (a stuck log
@@ -183,15 +196,20 @@ pub(crate) fn start(
     };
     let (stop, stop_rx) = mpsc::channel();
     let (done_tx, done) = mpsc::channel();
+    let (events_tx, events_rx) = mpsc::sync_channel(64);
     std::thread::Builder::new()
         .name("bus-perf".into())
         .spawn(move || {
-            recorder.run(global(), &stop_rx);
+            recorder.run(global(), &stop_rx, &events_rx);
             let _ = done_tx.send(());
         })
         .ok()?;
     if let Ok(mut running) = RUNNING.lock() {
-        *running = Some(Running { stop, done });
+        *running = Some(Running {
+            stop,
+            done,
+            events: events_tx,
+        });
     }
     Some(PerfRecorder(()))
 }
@@ -218,6 +236,7 @@ pub(super) struct Recorder {
     machine: super::machine::Sampler,
     capture_levels: BTreeMap<&'static str, (u64, u64)>,
     capture_suppressed: BTreeMap<&'static str, (u64, &'static str)>,
+    last_window_at: Option<Instant>,
 }
 
 impl Recorder {
@@ -254,12 +273,18 @@ impl Recorder {
             machine: super::machine::Sampler::spawn(hooks.machine),
             capture_levels: BTreeMap::new(),
             capture_suppressed: BTreeMap::new(),
+            last_window_at: None,
         })
     }
 
     /// Watches and samples until `stop` brings the drain deadline, then drains
     /// the writer until it.
-    fn run(mut self, registry: &Registry, stop: &mpsc::Receiver<Instant>) {
+    fn run(
+        mut self,
+        registry: &Registry,
+        stop: &mpsc::Receiver<Instant>,
+        events: &mpsc::Receiver<Value>,
+    ) {
         self.prune_captures();
         let mut record = self.base("run_start");
         record.insert("build_sha".into(), json!(env!("BUS_BUILD_SHA")));
@@ -270,8 +295,14 @@ impl Recorder {
         self.append(&Value::Object(record));
         let mut next_window = Instant::now() + self.options.window;
         loop {
+            while let Ok(custom) = events.try_recv() {
+                self.append_custom(custom);
+            }
             match stop.try_recv() {
                 Ok(deadline) => {
+                    while let Ok(custom) = events.try_recv() {
+                        self.append_custom(custom);
+                    }
                     self.out.shutdown_until(deadline);
                     return;
                 }
@@ -289,6 +320,19 @@ impl Recorder {
                 next_window = now + self.options.window;
             }
         }
+    }
+
+    fn append_custom(&mut self, mut custom: Value) {
+        if let Some(map) = custom.as_object_mut() {
+            map.entry("ts").or_insert_with(|| json!(timestamp()));
+            map.entry("ts_ms")
+                .or_insert_with(|| json!(crate::utils::time::now_ms()));
+            map.entry("role").or_insert_with(|| json!(self.role));
+            map.entry("pid").or_insert_with(|| json!(self.pid));
+            map.entry("profile")
+                .or_insert_with(|| json!(env!("BUS_BUILD_PROFILE")));
+        }
+        self.append(&custom);
     }
 
     /// A late wake-up means this process, or the whole machine, was not getting CPU.
@@ -328,6 +372,11 @@ impl Recorder {
         registry: &Registry,
     ) -> Value {
         let mut record = self.base("window");
+        let window_dur = self.last_window_at.map_or(self.options.window, |prev| {
+            now.saturating_duration_since(prev)
+        });
+        self.last_window_at = Some(now);
+        record.insert("window_ms".into(), json!(round_ms(window_dur.as_micros())));
         if let Some(message) = super::operation::snapshot() {
             record.insert("active_message".into(), message);
         }
@@ -344,6 +393,8 @@ impl Recorder {
             self.last_thread_cpu.clear();
         }
         if let Some(lag) = self.wake_lag_max.take() {
+            let lag_us = u64::try_from(lag.as_micros()).unwrap_or(u64::MAX);
+            super::publish_watchdog_lag_us(lag_us);
             record.insert(
                 "watchdog_lag_max_ms".into(),
                 json!(round_ms(lag.as_micros())),
@@ -532,14 +583,25 @@ fn log_stall(event: &StallEvent) {
 }
 
 fn timer_json(window: TimerWindow) -> Value {
-    json!({
-        "n": window.count,
-        "avg_ms": round_ms(u128::from(window.total_us / window.count.max(1))),
-        "max_ms": round_ms(u128::from(window.max_us)),
-        "ge16ms": window.over_16ms,
-        "ge100ms": window.over_100ms,
-        "ge1s": window.over_1s,
-    })
+    let max_ms = round_ms(u128::from(window.max_us));
+    let mut obj = Map::new();
+    obj.insert("n".into(), json!(window.count));
+    obj.insert("total_us".into(), json!(window.total_us));
+    obj.insert(
+        "avg_ms".into(),
+        json!(round_ms(u128::from(window.total_us / window.count.max(1)))),
+    );
+    obj.insert("max_ms".into(), json!(max_ms));
+    obj.insert("ge16ms".into(), json!(window.over_16ms));
+    obj.insert("ge100ms".into(), json!(window.over_100ms));
+    obj.insert("ge1s".into(), json!(window.over_1s));
+    if let Some((p50, p95, p99)) = super::histogram::percentiles_ms(&window.buckets, Some(max_ms)) {
+        obj.insert("p50_ms".into(), json!(p50));
+        obj.insert("p95_ms".into(), json!(p95));
+        obj.insert("p99_ms".into(), json!(p99));
+    }
+    obj.insert("buckets".into(), json!(window.buckets.as_slice()));
+    Value::Object(obj)
 }
 
 /// Microseconds to milliseconds with one decimal.
