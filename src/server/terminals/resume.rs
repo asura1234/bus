@@ -140,6 +140,7 @@ pub(in crate::server) struct PreparingResume {
     candidate: PendingAgentResumeCandidate,
     facts: NativeResumeFacts,
     context: NativeResumeContext,
+    rebuilt_from_launch_id: Option<String>,
     result: oneshot::Receiver<Result<PreparedResume, String>>,
 }
 
@@ -269,25 +270,7 @@ impl App {
         let facts = terminal_resume_facts(&self.state.terminals[&candidate.terminal_id]);
         match native_resume_context(&facts, &candidate.cwd) {
             Ok(Some(context)) => {
-                let (sender, result) = oneshot::channel();
-                let worker_context = context.clone();
-                let worker_facts = facts.clone();
-                let plan = candidate.plan.clone();
-                let wake = self.render_notify.clone();
-                tokio::task::spawn_blocking(move || {
-                    let _ =
-                        sender.send(prepare_native_resume(worker_context, &worker_facts, &plan));
-                    wake.notify_one();
-                });
-                self.agent_resumes_in_flight.insert(
-                    candidate.terminal_id.clone(),
-                    AgentResumeInFlight::Preparing(Box::new(PreparingResume {
-                        candidate,
-                        facts,
-                        context,
-                        result,
-                    })),
-                );
+                self.spawn_resume_preparation(candidate, facts, context, None);
                 false
             }
             Ok(None) => {
@@ -296,6 +279,34 @@ impl App {
             }
             Err(reason) => self.start_prepared_agent_resume(candidate, Err(reason)),
         }
+    }
+
+    fn spawn_resume_preparation(
+        &mut self,
+        candidate: PendingAgentResumeCandidate,
+        facts: NativeResumeFacts,
+        context: NativeResumeContext,
+        rebuilt_from_launch_id: Option<String>,
+    ) {
+        let (sender, result) = oneshot::channel();
+        let worker_context = context.clone();
+        let worker_facts = facts.clone();
+        let plan = candidate.plan.clone();
+        let wake = self.render_notify.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = sender.send(prepare_native_resume(worker_context, &worker_facts, &plan));
+            wake.notify_one();
+        });
+        self.agent_resumes_in_flight.insert(
+            candidate.terminal_id.clone(),
+            AgentResumeInFlight::Preparing(Box::new(PreparingResume {
+                candidate,
+                facts,
+                context,
+                rebuilt_from_launch_id,
+                result,
+            })),
+        );
     }
 
     fn finish_prepared_agent_resumes(&mut self) -> bool {
@@ -327,6 +338,7 @@ impl App {
                 candidate,
                 facts,
                 context,
+                rebuilt_from_launch_id,
                 ..
             } = *job;
             // The loop still owns every PTY and applies the result only to the
@@ -343,10 +355,22 @@ impl App {
             {
                 continue;
             }
-            let result = result.and_then(|prepared| {
-                revalidate_or_rebuild_agy_resume(&context, &facts, &candidate.plan, prepared)
-            });
-            changed |= self.start_prepared_agent_resume(candidate, result);
+            match revalidate_prepared_resume(
+                &context,
+                &facts,
+                &candidate.plan,
+                result,
+                rebuilt_from_launch_id.as_deref(),
+            ) {
+                RevalidateOutcome::RebuildAgy { launch_id } => {
+                    // Offload the single AGY late-UUID rebuild onto the blocking
+                    // pool so Git project discovery never stalls the server loop.
+                    self.spawn_resume_preparation(candidate, facts, context, Some(launch_id));
+                }
+                RevalidateOutcome::Ready(result) => {
+                    changed |= self.start_prepared_agent_resume(candidate, result);
+                }
+            }
         }
         changed
     }
@@ -800,12 +824,30 @@ fn env_value<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
         .map(|(_, value)| value.as_str())
 }
 
-fn revalidate_or_rebuild_agy_resume(
+enum RevalidateOutcome {
+    RebuildAgy { launch_id: String },
+    Ready(Result<PreparedResume, String>),
+}
+
+fn revalidate_prepared_resume(
     context: &NativeResumeContext,
     facts: &NativeResumeFacts,
     plan: &AgentResumePlan,
-    prepared: PreparedResume,
-) -> Result<PreparedResume, String> {
+    result: Result<PreparedResume, String>,
+    rebuilt_from_launch_id: Option<&str>,
+) -> RevalidateOutcome {
+    let prepared = match result {
+        Ok(prepared) => prepared,
+        Err(error) => return RevalidateOutcome::Ready(Err(error)),
+    };
+    if let Some(expected_launch) = rebuilt_from_launch_id {
+        let same_launch = env_value(&prepared.inputs.1, "BUS_LAUNCH_ID") == Some(expected_launch);
+        if prepared.session.is_none() || !same_launch {
+            return RevalidateOutcome::Ready(Err(
+                "Bus resume owner changed during preparation".into()
+            ));
+        }
+    }
     match resume::revalidate(
         context,
         facts,
@@ -815,36 +857,23 @@ fn revalidate_or_rebuild_agy_resume(
         prepared.claude_evidence_stamp,
         &prepared.inputs.1,
     ) {
-        Ok(()) => Ok(prepared),
+        Ok(()) => RevalidateOutcome::Ready(Ok(prepared)),
         Err(_)
-            if facts.session.is_none()
+            if rebuilt_from_launch_id.is_none()
+                && facts.session.is_none()
                 && facts.managed_agent.as_deref() == Some("agy")
                 && prepared.session.is_none() =>
         {
-            // A retired AGY SessionStart can be committed to state.json after
-            // `prepare_native_resume` ran and before `revalidate`. Rebuild once
-            // for the same launch so the replacement resumes that verified UUID
-            // instead of suspending the agent.
-            let rebuilt = prepare_native_resume(context.clone(), facts, plan)?;
-            let same_launch =
-                env_value(&prepared.inputs.1, "BUS_LAUNCH_ID").is_some_and(|before| {
-                    env_value(&rebuilt.inputs.1, "BUS_LAUNCH_ID") == Some(before)
-                });
-            if rebuilt.session.is_none() || !same_launch {
-                return Err("Bus resume owner changed during preparation".into());
+            match env_value(&prepared.inputs.1, "BUS_LAUNCH_ID") {
+                Some(launch_id) => RevalidateOutcome::RebuildAgy {
+                    launch_id: launch_id.to_owned(),
+                },
+                None => RevalidateOutcome::Ready(Err(
+                    "Bus resume owner changed during preparation".into(),
+                )),
             }
-            resume::revalidate(
-                context,
-                facts,
-                plan,
-                rebuilt.session.as_ref(),
-                rebuilt.discard_session.as_deref(),
-                rebuilt.claude_evidence_stamp,
-                &rebuilt.inputs.1,
-            )?;
-            Ok(rebuilt)
         }
-        Err(error) => Err(error),
+        Err(error) => RevalidateOutcome::Ready(Err(error)),
     }
 }
 

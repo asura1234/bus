@@ -1800,8 +1800,32 @@ async fn agy_revalidate_rebuilds_once_when_first_uuid_binds_during_prepare() {
     // Coordinator binds the retired SessionStart into state.json before revalidation.
     let _ = super::agy_resume_fixture_for_test(&root, "agy-overlap", Some(BOUND_SESSION));
 
-    let rebuilt =
-        super::revalidate_or_rebuild_agy_resume(&context, &facts, &plan, prepared).unwrap();
+    // First revalidation requests an off-loop rebuild on the blocking pool for
+    // the same launch ID instead of running Git project discovery synchronously.
+    let rebuild_launch =
+        match super::revalidate_prepared_resume(&context, &facts, &plan, Ok(prepared), None) {
+            super::RevalidateOutcome::RebuildAgy { launch_id } => launch_id,
+            super::RevalidateOutcome::Ready(_) => {
+                panic!("late-bound AGY UUID must schedule an async rebuild")
+            }
+        };
+    assert_eq!(rebuild_launch, "agy-overlap");
+
+    // Second pass runs with the rebuilt result from the blocking pool and succeeds.
+    let rebuilt_candidate = super::prepare_native_resume(context.clone(), &facts, &plan);
+    let rebuilt = match super::revalidate_prepared_resume(
+        &context,
+        &facts,
+        &plan,
+        rebuilt_candidate,
+        Some(&rebuild_launch),
+    ) {
+        super::RevalidateOutcome::Ready(Ok(rebuilt)) => rebuilt,
+        super::RevalidateOutcome::Ready(Err(err)) => panic!("rebuilt resume failed: {err}"),
+        super::RevalidateOutcome::RebuildAgy { .. } => {
+            panic!("AGY rebuild must be bounded to one retry")
+        }
+    };
     assert_eq!(
         rebuilt
             .session
@@ -1819,15 +1843,36 @@ async fn agy_revalidate_rebuilds_once_when_first_uuid_binds_during_prepare() {
         rebuilt.inputs.0
     );
 
-    // A launch-ID change (different owner/launch) still fails closed.
+    // A launch-ID change (different owner/launch) on the rebuilt pass fails closed.
     let _ = super::agy_resume_fixture_for_test(&root, "agy-different-launch", Some(BOUND_SESSION));
-    let prepared_mismatch =
-        super::prepare_launch_id_only_resume_for_test(&plan, "agy-overlap").unwrap();
-    let err =
-        match super::revalidate_or_rebuild_agy_resume(&context, &facts, &plan, prepared_mismatch) {
-            Ok(_) => panic!("mismatched launch ID must fail closed"),
-            Err(err) => err,
-        };
+    let mismatched_rebuilt = super::prepare_native_resume(context.clone(), &facts, &plan);
+    let err = match super::revalidate_prepared_resume(
+        &context,
+        &facts,
+        &plan,
+        mismatched_rebuilt,
+        Some("agy-overlap"),
+    ) {
+        super::RevalidateOutcome::Ready(Err(err)) => err,
+        _ => panic!("mismatched launch ID must fail closed"),
+    };
+    assert!(
+        err.contains("Bus resume owner changed during preparation"),
+        "{err}"
+    );
+
+    // A bare (still-sessionless) rebuilt result also fails closed instead of looping.
+    let bare_rebuilt = super::prepare_launch_id_only_resume_for_test(&plan, "agy-overlap");
+    let err = match super::revalidate_prepared_resume(
+        &context,
+        &facts,
+        &plan,
+        bare_rebuilt,
+        Some("agy-overlap"),
+    ) {
+        super::RevalidateOutcome::Ready(Err(err)) => err,
+        _ => panic!("sessionless rebuilt pass must fail closed"),
+    };
     assert!(
         err.contains("Bus resume owner changed during preparation"),
         "{err}"
