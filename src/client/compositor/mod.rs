@@ -32,25 +32,6 @@ use crate::utils::theme::Palette;
 #[cfg(test)]
 use crossterm::event::KeyCode;
 
-fn pane_input_batch_fits(
-    existing: &[ClientPaneInputEvent],
-    incoming: &ClientPaneInputEvent,
-) -> bool {
-    let (mut expanded_events, mut payload_bytes) = {
-        let (events, paste, input) = incoming.wire_budget();
-        (events, paste.saturating_add(input))
-    };
-    for event in existing {
-        let (events, paste, input) = event.wire_budget();
-        expanded_events = expanded_events.saturating_add(events);
-        payload_bytes = payload_bytes.saturating_add(paste.saturating_add(input));
-        if expanded_events > MAX_INPUT_EVENT_BATCH || payload_bytes > MAX_INPUT_PAYLOAD {
-            return false;
-        }
-    }
-    expanded_events <= MAX_INPUT_EVENT_BATCH && payload_bytes <= MAX_INPUT_PAYLOAD
-}
-
 // Former shell descendants now live in sibling client components and share these helpers.
 pub(super) fn push_target_event(
     target: ClientInputTarget,
@@ -58,20 +39,37 @@ pub(super) fn push_target_event(
     outcome: &mut ClientShellInput,
 ) {
     let ClientInputTarget::Pane(pane_id) = target;
-    if let Some(ClientMessage::ClientShellPaneInput {
-        pane_id: pending_pane,
-        events,
-    }) = outcome.requests.last_mut()
+    let (event_count, paste_bytes, input_bytes) = event.wire_budget();
+    let event_payload = paste_bytes.saturating_add(input_bytes);
+    let last_index = outcome.requests.len().checked_sub(1);
+    if let (
+        Some(idx),
+        Some(ClientMessage::ClientShellPaneInput {
+            pane_id: pending_pane,
+            events,
+        }),
+    ) = (last_index, outcome.requests.last_mut())
     {
-        if *pending_pane == pane_id && pane_input_batch_fits(events, &event) {
-            events.push(event);
-            return;
+        if *pending_pane == pane_id {
+            if let Some((tracked_idx, used_events, used_payload)) = outcome.last_pane_batch {
+                if tracked_idx == idx {
+                    let next_events = used_events.saturating_add(event_count);
+                    let next_payload = used_payload.saturating_add(event_payload);
+                    if next_events <= MAX_INPUT_EVENT_BATCH && next_payload <= MAX_INPUT_PAYLOAD {
+                        events.push(event);
+                        outcome.last_pane_batch = Some((idx, next_events, next_payload));
+                        return;
+                    }
+                }
+            }
         }
     }
+    let new_idx = outcome.requests.len();
     outcome.requests.push(ClientMessage::ClientShellPaneInput {
         pane_id,
         events: vec![event],
     });
+    outcome.last_pane_batch = Some((new_idx, event_count, event_payload));
 }
 
 pub(super) fn contains(rect: Rect, point: (u16, u16)) -> bool {
@@ -223,6 +221,10 @@ pub(crate) struct ClientShellInput {
     pub query_host_theme: bool,
     pub requests: Vec<ClientMessage>,
     pub actions: Vec<ClientShellAction>,
+    /// Running `(request_index, expanded_events, payload_bytes)` for the
+    /// trailing `ClientShellPaneInput` message so `push_target_event` checks
+    /// server wire limits in O(1).
+    pub(super) last_pane_batch: Option<(usize, usize, usize)>,
 }
 
 #[derive(Debug)]
