@@ -58,7 +58,6 @@ pub(crate) fn bucket_index_us(us: u64) -> usize {
 }
 
 /// Adds `src` bucket counts into `dst` (multi-window merge).
-#[cfg(test)]
 pub(crate) fn merge_buckets(dst: &mut [u64; BUCKET_COUNT], src: &[u64; BUCKET_COUNT]) {
     for (d, s) in dst.iter_mut().zip(src.iter()) {
         *d = d.saturating_add(*s);
@@ -66,7 +65,6 @@ pub(crate) fn merge_buckets(dst: &mut [u64; BUCKET_COUNT], src: &[u64; BUCKET_CO
 }
 
 /// Parses a JSON array of bucket counts (accepts exact length `BUCKET_COUNT`).
-#[cfg(test)]
 pub(crate) fn parse_buckets(value: &serde_json::Value) -> Option<[u64; BUCKET_COUNT]> {
     let items = value.as_array()?;
     if items.len() != BUCKET_COUNT {
@@ -141,7 +139,6 @@ pub(crate) fn percentiles_ms(
 
 /// Counts samples in buckets whose lower bound is `>= threshold_ms`.
 /// Only exact when `threshold_ms` is a bucket boundary (e.g. `50`).
-#[cfg(test)]
 pub(crate) fn count_at_or_above_ms(buckets: &[u64; BUCKET_COUNT], threshold_ms: u64) -> u64 {
     let start = bucket_index_us(threshold_ms.saturating_mul(1_000));
     buckets[start..].iter().copied().sum()
