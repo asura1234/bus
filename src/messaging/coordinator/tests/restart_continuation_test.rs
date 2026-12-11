@@ -672,3 +672,44 @@ fn restart_epoch_failed_notice_logs_only_durable_canonical_reason() {
         assert!(!rows[0].contains("queued_stalled"), "{log}");
     }
 }
+
+#[test]
+fn restarted_claude_interrupt_member_records_resumed_provider_start() {
+    let mut f = Fixture::new(Provider::ClaudeCode);
+    observe_epoch(&mut f, 1);
+    let original = running(&mut f, "original task", "turn-original");
+    let original_start = f.request(original).latency.provider_started_at_ms;
+    assert!(original_start.is_some());
+    let sent = f.worker.control_response_with_events(
+        &crate::messaging::control::Request {
+            id: "replace-before-restart".into(),
+            method: "message.send".into(),
+            params: json!({"room": f.room.0.to_string(), "to": ["builder"], "text": "updated task"}),
+        },
+        None,
+    );
+    assert!(sent.ok, "{sent:?}");
+    let replacement = RequestId(sent.result["request_ids"][0].as_u64().unwrap());
+    f.deliver();
+    let text = f.typed().last().unwrap().0.clone();
+    f.started("turn-replacement", &text);
+    f.consume();
+    f.status(RuntimeStatus::Working);
+    assert_eq!(f.request(original).group, Some(replacement));
+    assert_eq!(
+        f.request(original).latency.provider_started_at_ms,
+        original_start
+    );
+
+    epoch_reopen(&mut f, true, 2);
+    f.worker.tick().unwrap();
+    let notice = f.typed().last().unwrap().0.clone();
+    assert!(notice.contains("Bus restarted"));
+    f.started("turn-resumed", &notice);
+    f.consume();
+    let member = f.request(original);
+    assert_eq!(member.provider_turn_id.as_deref(), Some("turn-resumed"));
+    let resumed_start = f.request(replacement).latency.provider_started_at_ms;
+    assert!(resumed_start.is_some());
+    assert_eq!(member.latency.provider_started_at_ms, resumed_start);
+}

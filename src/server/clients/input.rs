@@ -59,7 +59,7 @@ fn apply_scroll(
                 ));
             };
             runtime
-                .try_send_bytes(Bytes::from(bytes))
+                .try_send_non_typing_bytes(Bytes::from(bytes))
                 .map_err(|err| format!("pane mouse wheel input failed: {err}"))?;
         }
         Some(crate::terminal::runtime::WheelRouting::AlternateScroll) => {
@@ -67,6 +67,8 @@ fn apply_scroll(
             let Some(bytes) = runtime.encode_alternate_scroll(wheel_kind) else {
                 return Ok(());
             };
+            // Alternate-scroll turns wheel events into Up/Down arrow keys,
+            // which can recall composer history and replace the draft.
             runtime
                 .try_send_bytes(Bytes::from(bytes))
                 .map_err(|err| format!("pane alternate scroll input failed: {err}"))?;
@@ -162,6 +164,10 @@ fn apply_client_pane_mouse_input(
 ) -> Result<(), String> {
     let kind = kind.to_crossterm();
     let modifiers = KeyModifiers::from_bits_truncate(modifiers);
+    let cell = match position {
+        crate::protocol::wire::ClientMousePosition::Cell { column, row }
+        | crate::protocol::wire::ClientMousePosition::Pixels { column, row, .. } => (*column, *row),
+    };
     let position = match position {
         crate::protocol::wire::ClientMousePosition::Cell { column, row } => {
             crate::protocol::keys::mouse::Position::Cell {
@@ -199,9 +205,15 @@ fn apply_client_pane_mouse_input(
         if kind != MouseEventKind::Moved {
             runtime.scroll_reset();
         }
-        runtime
-            .try_send_bytes(Bytes::from(bytes))
-            .map_err(|err| format!("targeted pane mouse input failed: {err}"))?;
+        // Middle/right clicks can trigger native clipboard paste on release
+        // inside providers (e.g. Claude on Linux/Windows), whereas dragging
+        // away before release cancels the paste without touching the composer.
+        let send_result = if runtime.observe_mouse_paste_gesture(kind, cell) {
+            runtime.try_send_bytes(Bytes::from(bytes))
+        } else {
+            runtime.try_send_non_typing_bytes(Bytes::from(bytes))
+        };
+        send_result.map_err(|err| format!("targeted pane mouse input failed: {err}"))?;
     }
     Ok(())
 }
