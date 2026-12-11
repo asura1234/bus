@@ -12,14 +12,12 @@ use {
 
 /// Ephemeral per-process cache of rooms whose archived worker outcomes have
 /// already been reconciled while staffed, plus any temporarily restart-suppressed
-/// request IDs awaiting the end of their 15-minute restart grace window.
-/// Always compares equal so it never perturbs `BusState` equality (e.g. disk
-/// recovery comparing reloaded state against `durable_state`).
+/// request IDs ordered by `(retry_after_ms, request_id)` for O(1) pre-deadline checks.
+/// Always compares equal so it never perturbs `BusState` equality.
 #[derive(Clone, Debug, Default)]
 pub(super) struct ReconciledArchiveRooms {
-    pub(super) rooms: BTreeSet<RoomId>,
-    /// Requests temporarily suppressed by a restart grace window: `(request_id, retry_after_ms)`.
-    pub(super) restart_deferred: BTreeMap<RequestId, u64>,
+    pub(super) rooms: Arc<BTreeSet<RoomId>>,
+    pub(super) restart_deferred: Arc<BTreeSet<(u64, RequestId)>>,
 }
 
 impl PartialEq for ReconciledArchiveRooms {
@@ -32,8 +30,8 @@ impl Eq for ReconciledArchiveRooms {}
 
 impl ReconciledArchiveRooms {
     pub(super) fn absorb(&mut self, other: &Self) {
-        self.rooms = other.rooms.clone();
-        self.restart_deferred = other.restart_deferred.clone();
+        self.rooms = Arc::clone(&other.rooms);
+        self.restart_deferred = Arc::clone(&other.restart_deferred);
     }
 }
 

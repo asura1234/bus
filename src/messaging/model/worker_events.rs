@@ -107,22 +107,36 @@ impl BusState {
             })
             .map(|room| room.id)
             .collect();
-        self.reconciled_archive_rooms
+        if self
+            .reconciled_archive_rooms
             .rooms
-            .retain(|room| staffed_rooms.contains(room));
+            .iter()
+            .any(|room| !staffed_rooms.contains(room))
+        {
+            std::sync::Arc::make_mut(&mut self.reconciled_archive_rooms.rooms)
+                .retain(|room| staffed_rooms.contains(room));
+        }
         let newly_staffed: Vec<RoomId> = staffed_rooms
             .into_iter()
             .filter(|room| !self.reconciled_archive_rooms.rooms.contains(room))
             .collect();
-        let due_deferred: Vec<RequestId> = self
+        let mut due_deferred = Vec::new();
+        if self
             .reconciled_archive_rooms
             .restart_deferred
-            .iter()
-            .filter(|(_, retry_after)| now_ms > **retry_after)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in &due_deferred {
-            self.reconciled_archive_rooms.restart_deferred.remove(id);
+            .first()
+            .is_some_and(|(retry_after, _)| now_ms > *retry_after)
+        {
+            let deferred =
+                std::sync::Arc::make_mut(&mut self.reconciled_archive_rooms.restart_deferred);
+            while deferred
+                .first()
+                .is_some_and(|(retry_after, _)| now_ms > *retry_after)
+            {
+                if let Some((_, id)) = deferred.pop_first() {
+                    due_deferred.push(id);
+                }
+            }
         }
         let archived_backfill = newly_staffed.iter().flat_map(|room| {
             self.history
@@ -157,7 +171,10 @@ impl BusState {
             })
             .cloned()
             .collect();
-        self.reconciled_archive_rooms.rooms.extend(newly_staffed);
+        if !newly_staffed.is_empty() {
+            std::sync::Arc::make_mut(&mut self.reconciled_archive_rooms.rooms)
+                .extend(newly_staffed);
+        }
         let before = self.worker_events.len();
         for request in requests {
             // Whoever interrupted or deleted the agent ended these requests on purpose;
@@ -174,9 +191,14 @@ impl BusState {
                 && self.named_abandon_reason(&request) == "reply_not_captured"
             {
                 if let Some(until) = self.restart_coverage_until(&request, now_ms) {
-                    self.reconciled_archive_rooms
-                        .restart_deferred
-                        .insert(request.id, until);
+                    let group = reply_key(&request);
+                    let target = if self.request(group).is_some() {
+                        group
+                    } else {
+                        request.id
+                    };
+                    std::sync::Arc::make_mut(&mut self.reconciled_archive_rooms.restart_deferred)
+                        .insert((until, target));
                 }
             }
             let outcome = self.outcome_to_post(&request, now_ms, expected_end);
@@ -224,16 +246,27 @@ impl BusState {
                 })
             })
             .collect();
-        let drop_keys: Vec<(String, Option<RequestId>)> = pending
+        let drop_keys: Vec<(String, RequestId, Option<RequestId>)> = pending
             .into_iter()
             .filter(|(_, group, notice)| self.quiet_outcome_now_suppressed(*group, *notice, now_ms))
-            .map(|(key, _, notice)| (key, notice))
             .collect();
         let changed = !drop_keys.is_empty();
         let mut notices = std::collections::BTreeSet::new();
-        for (key, notice) in drop_keys {
+        for (key, group, notice) in drop_keys {
             self.worker_events.remove(&key);
             notices.extend(notice);
+            // If an undelivered `reply_not_captured` outcome was withdrawn due
+            // to an active restart grace window, schedule its archived source
+            // for re-evaluation once the grace expires.
+            if let Some(request) = self.request(group).filter(|r| {
+                r.phase == RequestPhase::Abandoned
+                    && self.named_abandon_reason(r) == "reply_not_captured"
+            }) {
+                if let Some(until) = self.restart_coverage_until(request, now_ms) {
+                    std::sync::Arc::make_mut(&mut self.reconciled_archive_rooms.restart_deferred)
+                        .insert((until, group));
+                }
+            }
         }
         self.refresh_withdrawn(notices, now_ms)?;
         Ok(changed)
