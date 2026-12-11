@@ -130,8 +130,9 @@ pub(super) async fn run_client_loop(
 }
 
 /// Tracks competing stdin turns independently for `event_rx` (server/control)
-/// and the client timer so non-stdin traffic never delays the first key of a
-/// fresh burst, while sustained stdin cannot starve timers or disconnects.
+/// and the client timer so non-stdin traffic and idle typing pauses never delay
+/// the first key of a burst, while sustained stdin cannot starve ready timers
+/// or server events.
 #[derive(Default)]
 struct StdinFairness {
     stdin_turns_since_event: usize,
@@ -150,8 +151,8 @@ impl StdinFairness {
             && std::time::Instant::now() >= timer_deadline;
         let event_due = self.stdin_turns_since_event >= Self::MAX_STDIN_TURNS_WITHOUT_NON_STDIN;
         // Prefer whichever overdue non-stdin source has waited through more
-        // stdin turns so both server events and overdue timers progress with
-        // bounded cadence under sustained typing.
+        // competing stdin turns so both server events and overdue timers
+        // progress with bounded cadence under sustained typing.
         if timer_due && (!event_due || self.stdin_turns_since_timer >= self.stdin_turns_since_event)
         {
             self.stdin_turns_since_timer = 0;
@@ -170,14 +171,28 @@ impl StdinFairness {
         None
     }
 
-    fn note_event(&mut self, event: &ClientLoopEvent) {
+    fn note_event(&mut self, event: &ClientLoopEvent, event_pending: bool, timer_overdue: bool) {
         if matches!(event, ClientLoopEvent::Timer) {
             self.stdin_turns_since_timer = 0;
+            if !event_pending {
+                self.stdin_turns_since_event = 0;
+            }
         } else if is_stdin_event(event) {
-            self.stdin_turns_since_event += 1;
-            self.stdin_turns_since_timer += 1;
+            if event_pending {
+                self.stdin_turns_since_event += 1;
+            } else {
+                self.stdin_turns_since_event = 0;
+            }
+            if timer_overdue {
+                self.stdin_turns_since_timer += 1;
+            } else {
+                self.stdin_turns_since_timer = 0;
+            }
         } else {
             self.stdin_turns_since_event = 0;
+            if !timer_overdue {
+                self.stdin_turns_since_timer = 0;
+            }
         }
     }
 }
@@ -197,7 +212,11 @@ async fn next_stdin_or_select(
     // previous burst) before reading newer stdin frames so ordering is exact
     // and the deferred slot is never overwritten.
     if let Some(queued) = deferred_stdin.take() {
-        fairness.note_event(&queued);
+        fairness.note_event(
+            &queued,
+            event_rx.len() > 0,
+            std::time::Instant::now() >= timer_deadline,
+        );
         return queued;
     }
     let selected =
@@ -231,7 +250,11 @@ async fn select_next_client_event(
         _ = tokio::time::sleep_until(timer_deadline.into()) => ClientLoopEvent::Timer,
         ev = event_rx.recv() => ev.unwrap_or(ClientLoopEvent::Timer),
     };
-    fairness.note_event(&event);
+    fairness.note_event(
+        &event,
+        event_rx.len() > 0,
+        std::time::Instant::now() >= timer_deadline,
+    );
     event
 }
 
