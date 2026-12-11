@@ -70,8 +70,9 @@ pub(super) async fn run_client_loop(
         cell_height_px: initial_cell_height_px,
         pixel_geometry_exact: initial_pixel_geometry_exact,
     };
-    // Stdin stays on its own high-priority channel so keyboard input is never
-    // blocked behind server frames or overdue timer ticks.
+    // Stdin stays on its own high-priority channel so keyboard input precedes
+    // server frames and overdue timer ticks, with bounded fairness yields during
+    // sustained typing so timers and server disconnects cannot starve.
     let (event_tx, mut event_rx) = crate::utils::perf::queue::channel::<ClientLoopEvent>(256);
     let (stdin_tx, mut stdin_rx) = crate::utils::perf::queue::channel::<ClientLoopEvent>(256);
     let mut driver = start_client_loop(
@@ -128,42 +129,42 @@ pub(super) async fn run_client_loop(
     Ok(())
 }
 
-/// Tracks non-stdin starvation independently for `event_rx` (server/control)
-/// and the client timer so sustained stdin + server traffic can starve neither.
+/// Tracks competing stdin turns independently for `event_rx` (server/control)
+/// and the client timer so non-stdin traffic never delays the first key of a
+/// fresh burst, while sustained stdin cannot starve timers or disconnects.
 #[derive(Default)]
 struct StdinFairness {
-    turns_since_event: usize,
-    turns_since_timer: usize,
+    stdin_turns_since_event: usize,
+    stdin_turns_since_timer: usize,
 }
 
 impl StdinFairness {
-    const MAX_TURNS_WITHOUT_NON_STDIN: usize = 8;
+    const MAX_STDIN_TURNS_WITHOUT_NON_STDIN: usize = 8;
 
     fn poll_due_non_stdin(
         &mut self,
         event_rx: &mut crate::utils::perf::queue::Receiver<ClientLoopEvent>,
         timer_deadline: std::time::Instant,
     ) -> Option<ClientLoopEvent> {
-        let timer_due = self.turns_since_timer >= Self::MAX_TURNS_WITHOUT_NON_STDIN
+        let timer_due = self.stdin_turns_since_timer >= Self::MAX_STDIN_TURNS_WITHOUT_NON_STDIN
             && std::time::Instant::now() >= timer_deadline;
-        let event_due = self.turns_since_event >= Self::MAX_TURNS_WITHOUT_NON_STDIN;
-        // Prefer whichever overdue non-stdin source has waited longer so both
-        // server events and overdue timers progress with bounded cadence.
-        if timer_due && (!event_due || self.turns_since_timer >= self.turns_since_event) {
-            self.turns_since_timer = 0;
-            self.turns_since_event += 1;
+        let event_due = self.stdin_turns_since_event >= Self::MAX_STDIN_TURNS_WITHOUT_NON_STDIN;
+        // Prefer whichever overdue non-stdin source has waited through more
+        // stdin turns so both server events and overdue timers progress with
+        // bounded cadence under sustained typing.
+        if timer_due && (!event_due || self.stdin_turns_since_timer >= self.stdin_turns_since_event)
+        {
+            self.stdin_turns_since_timer = 0;
             return Some(ClientLoopEvent::Timer);
         }
         if event_due {
             if let Ok(non_stdin) = event_rx.try_recv() {
-                self.turns_since_event = 0;
-                self.turns_since_timer += 1;
+                self.stdin_turns_since_event = 0;
                 return Some(non_stdin);
             }
         }
         if timer_due {
-            self.turns_since_timer = 0;
-            self.turns_since_event += 1;
+            self.stdin_turns_since_timer = 0;
             return Some(ClientLoopEvent::Timer);
         }
         None
@@ -171,14 +172,12 @@ impl StdinFairness {
 
     fn note_event(&mut self, event: &ClientLoopEvent) {
         if matches!(event, ClientLoopEvent::Timer) {
-            self.turns_since_timer = 0;
-            self.turns_since_event += 1;
+            self.stdin_turns_since_timer = 0;
         } else if is_stdin_event(event) {
-            self.turns_since_event += 1;
-            self.turns_since_timer += 1;
+            self.stdin_turns_since_event += 1;
+            self.stdin_turns_since_timer += 1;
         } else {
-            self.turns_since_event = 0;
-            self.turns_since_timer += 1;
+            self.stdin_turns_since_event = 0;
         }
     }
 }
