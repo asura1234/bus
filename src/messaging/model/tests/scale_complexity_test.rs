@@ -25,7 +25,7 @@ fn thread_cpu_us() -> u64 {
     0
 }
 
-fn measure_us(mut f: impl FnMut()) -> u64 {
+pub(crate) fn measure_us(mut f: impl FnMut()) -> u64 {
     #[cfg(unix)]
     {
         let start = thread_cpu_us();

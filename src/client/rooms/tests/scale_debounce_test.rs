@@ -1,38 +1,7 @@
 //! Scale-invariant UI hot-path & draft-debounce isolation tests.
 use super::*;
-use crate::messaging::model::scale_complexity_test::seeded_state;
+use crate::messaging::model::scale_complexity_test::{measure_us, seeded_state};
 use std::time::{Duration, Instant};
-
-#[cfg(unix)]
-fn thread_cpu_us() -> u64 {
-    let mut value = std::mem::MaybeUninit::<libc::timespec>::uninit();
-    assert_eq!(
-        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, value.as_mut_ptr()) },
-        0
-    );
-    let value = unsafe { value.assume_init() };
-    value.tv_sec as u64 * 1_000_000 + value.tv_nsec as u64 / 1_000
-}
-
-#[cfg(not(unix))]
-fn thread_cpu_us() -> u64 {
-    0
-}
-
-fn measure_us(mut f: impl FnMut()) -> u64 {
-    #[cfg(unix)]
-    {
-        let start = thread_cpu_us();
-        f();
-        thread_cpu_us().saturating_sub(start)
-    }
-    #[cfg(not(unix))]
-    {
-        let start = Instant::now();
-        f();
-        start.elapsed().as_micros() as u64
-    }
-}
 
 #[test]
 fn receive_snapshot_and_ringing_are_independent_of_archived_history_size() {
@@ -382,7 +351,7 @@ fn up_arrow_cost_stays_bounded_when_recent_records_are_hidden() {
 }
 
 #[test]
-fn prompt_search_can_find_an_older_prompt_outside_the_up_arrow_window() {
+fn prompt_search_finds_and_cycles_older_prompts_outside_up_arrow_window() {
     let (state, room, _) = seeded_state(2_500, 0);
     let ui = displayed(state);
     assert!(ui
@@ -394,6 +363,12 @@ fn prompt_search_can_find_an_older_prompt_outside_the_up_arrow_window() {
         .filtered_history(room, "archived prompt 0")
         .iter()
         .any(|text| text == "archived prompt 0"));
+    let all = ui.filtered_history(room, "");
+    assert!(
+        all.iter().any(|s| s == "archived prompt 0"),
+        "the unfiltered Ctrl+T cycle contained only {} entries",
+        all.len()
+    );
 }
 
 #[test]
@@ -464,29 +439,26 @@ fn repainting_an_unchanged_prompt_search_has_bounded_cost() {
                 ui.compute_view(100, 30);
             }
         });
-        (closed, opened)
+        // A draft-only snapshot bump must not invalidate the Ctrl+T cache.
+        let mut draft_snap = (*ui.snapshot).clone();
+        draft_snap
+            .state
+            .set_draft_text(room, "other draft")
+            .unwrap();
+        draft_snap.revision += 1;
+        ui.receive_snapshot(Arc::new(draft_snap));
+        let after_draft = measure_us(|| {
+            for _ in 0..16 {
+                ui.compute_view(100, 30);
+            }
+        });
+        (closed, opened.max(after_draft))
     }
     let (small_closed, small_open) = elapsed(500);
     let (large_closed, large_open) = elapsed(50_000);
     assert!(
         large_open <= small_open.max(1000) * 4,
         "16 frames with unchanged query: 500 archived {small_open}us, 50000 archived {large_open}us; closed-search controls {small_closed}us and {large_closed}us"
-    );
-}
-
-#[test]
-fn an_empty_prompt_search_can_cycle_to_older_matches() {
-    let (state, room, _) = seeded_state(2500, 0);
-    let ui = displayed(state);
-    let all = ui.filtered_history(room, "");
-    assert!(ui
-        .filtered_history(room, "archived prompt 0")
-        .iter()
-        .any(|s| s == "archived prompt 0"));
-    assert!(
-        all.iter().any(|s| s == "archived prompt 0"),
-        "the unfiltered Ctrl+T cycle contained only {} entries",
-        all.len()
     );
 }
 
