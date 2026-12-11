@@ -504,7 +504,6 @@ impl ClientLoopDriver {
                     } else {
                         0
                     },
-                    compose_done_at: compose_done,
                     present_us: 0,
                     present_queued_at: compose_done,
                 })
@@ -521,7 +520,6 @@ impl ClientLoopDriver {
                             .compose_us
                             .max(u64::try_from(compose.as_micros()).unwrap_or(u64::MAX));
                     }
-                    older.compose_done_at = compose_done;
                     older.present_queued_at = compose_done;
                     Some(older)
                 }
@@ -529,7 +527,7 @@ impl ClientLoopDriver {
             };
             if let Some(trace) = merged.as_mut() {
                 perf::INPUT_COMPOSE.record_quiet(Duration::from_micros(trace.compose_us));
-                trace.compose_done_at = compose_done;
+                trace.present_queued_at = compose_done;
             }
             merged
         } else {

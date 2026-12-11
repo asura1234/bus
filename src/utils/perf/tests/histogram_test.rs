@@ -68,4 +68,9 @@ fn parse_buckets_validates_length_and_values() {
     assert_eq!(parse_buckets(&ok), Some([1u64; BUCKET_COUNT]));
     assert_eq!(parse_buckets(&serde_json::json!([1, 2, 3])), None);
     assert_eq!(parse_buckets(&serde_json::json!("bad")), None);
+    let mut b = [0u64; BUCKET_COUNT];
+    b[8] = 3; // 32..50ms
+    b[9] = 4; // 50..75ms
+    b[15] = 2; // 500..750ms
+    assert_eq!(count_at_or_above_ms(&b, 50), 6);
 }

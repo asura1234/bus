@@ -8,7 +8,6 @@ fn coalesce_preserves_oldest_read_timestamp_and_worst_stages() {
         queue_us: 12_000,
         handle_us: 500,
         compose_us: 2_000,
-        compose_done_at: base + Duration::from_millis(14),
         present_us: 300,
         present_queued_at: base + Duration::from_millis(15),
     };
@@ -17,7 +16,6 @@ fn coalesce_preserves_oldest_read_timestamp_and_worst_stages() {
         queue_us: 4_000,
         handle_us: 1_500,
         compose_us: 1_000,
-        compose_done_at: base + Duration::from_millis(24),
         present_us: 700,
         present_queued_at: base + Duration::from_millis(25),
     };

@@ -583,7 +583,6 @@ fn coalesced_frames_keep_oldest_input_read_timestamp() {
         queue_us: 10_000,
         handle_us: 500,
         compose_us: 1_000,
-        compose_done_at: older_read + Duration::from_millis(12),
         present_us: 200,
         present_queued_at: older_read + Duration::from_millis(12),
     };
@@ -592,7 +591,6 @@ fn coalesced_frames_keep_oldest_input_read_timestamp() {
         queue_us: 1_000,
         handle_us: 400,
         compose_us: 1_200,
-        compose_done_at: newer_read + Duration::from_millis(3),
         present_us: 300,
         present_queued_at: newer_read + Duration::from_millis(3),
     };
@@ -634,7 +632,6 @@ fn ui_thread_delay_before_mailbox_admission_is_charged_to_present_not_output() {
         queue_us: 1_000,
         handle_us: 500,
         compose_us: 1_000,
-        compose_done_at: now - Duration::from_millis(30),
         present_us: 0,
         present_queued_at: now - Duration::from_millis(30),
     };
