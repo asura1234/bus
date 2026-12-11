@@ -87,7 +87,15 @@ impl ClientState {
     }
 
     pub(super) fn present_frame(&mut self, frame_data: FrameData) {
-        self.present_frame_with_input_trace(frame_data, None);
+        let pending = self
+            .shell
+            .as_mut()
+            .and_then(|shell| shell.pending_input_trace.take())
+            .map(|mut trace| {
+                trace.present_queued_at = std::time::Instant::now();
+                trace
+            });
+        self.present_frame_with_input_trace(frame_data, pending);
     }
 
     pub(super) fn present_frame_with_input_trace(
@@ -95,6 +103,16 @@ impl ClientState {
         mut frame_data: FrameData,
         input_trace: Option<super::perf::InputTrace>,
     ) {
+        let input_trace = match (
+            self.shell
+                .as_mut()
+                .and_then(|shell| shell.pending_input_trace.take()),
+            input_trace,
+        ) {
+            (Some(older), Some(newer)) => Some(super::perf::InputTrace::coalesce(older, newer)),
+            (Some(older), None) => Some(older),
+            (None, newer) => newer,
+        };
         super::perf::UI_LOOP.relabel("present");
         let _present = super::perf::PRESENT.start();
         super::perf::OVERLAY.note_frame();

@@ -68,7 +68,6 @@ fn driver(cols: u16) -> (ClientLoopDriver, Arc<Mutex<Vec<ClientMessage>>>) {
             will_query_host_cell_size: false,
             connection_id: 0,
             resize_settle_deadline: None,
-            pending_input_trace: None,
         },
         sent,
     )
@@ -313,7 +312,13 @@ fn focus_in_does_not_record_keystroke_and_deferred_key_records_once_on_next_pain
             &mut timer,
         )
         .unwrap();
-    assert!(driver.pending_input_trace.is_some());
+    assert!(driver
+        .state
+        .shell
+        .as_ref()
+        .unwrap()
+        .pending_input_trace
+        .is_some());
 
     // Release output; next tick paints deferred frame and emits exactly 1 e2e sample.
     *gate.0.lock().unwrap() = true;
@@ -323,7 +328,13 @@ fn focus_in_does_not_record_keystroke_and_deferred_key_records_once_on_next_pain
         .handle_event(ClientLoopEvent::Timer, Instant::now(), &mut timer)
         .unwrap();
     driver.state.output.wait_idle();
-    assert!(driver.pending_input_trace.is_none());
+    assert!(driver
+        .state
+        .shell
+        .as_ref()
+        .unwrap()
+        .pending_input_trace
+        .is_none());
     let e2e = crate::client::perf::input_trace::INPUT_E2E
         .take()
         .expect("deferred keystroke emitted e2e sample");
@@ -335,4 +346,54 @@ fn focus_in_does_not_record_keystroke_and_deferred_key_records_once_on_next_pain
         .unwrap();
     driver.state.output.wait_idle();
     assert!(crate::client::perf::input_trace::INPUT_E2E.take().is_none());
+
+    // Resize arriving before the timer also paints and records a deferred keystroke once.
+    *gate.0.lock().unwrap() = false;
+    let (entered_tx2, entered_rx2) = std::sync::mpsc::channel();
+    driver.state.output = crate::client::host_terminal::output::TerminalOutput::with_writer(
+        BlockingWriter(gate.clone(), Some(entered_tx2)),
+    )
+    .unwrap();
+    let _route3 = driver.state.output.route();
+    let seed2 = driver
+        .state
+        .shell
+        .as_mut()
+        .unwrap()
+        .compose(80, 40)
+        .unwrap();
+    driver.state.present_frame(seed2);
+    entered_rx2.recv_timeout(Duration::from_secs(5)).unwrap();
+    driver
+        .handle_event(
+            ClientLoopEvent::StdinInput {
+                data: b"y".to_vec(),
+                read_at: Instant::now() - Duration::from_millis(20),
+            },
+            Instant::now(),
+            &mut timer,
+        )
+        .unwrap();
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+    driver.state.output.wait_idle();
+    driver
+        .handle_event(
+            ClientLoopEvent::Resize(82, 40, 8, 16, true),
+            Instant::now(),
+            &mut timer,
+        )
+        .unwrap();
+    driver.state.output.wait_idle();
+    assert!(driver
+        .state
+        .shell
+        .as_ref()
+        .unwrap()
+        .pending_input_trace
+        .is_none());
+    let e2e2 = crate::client::perf::input_trace::INPUT_E2E
+        .take()
+        .expect("resize paint emitted deferred keystroke e2e sample");
+    assert_eq!(e2e2.count, 1);
 }

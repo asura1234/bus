@@ -167,8 +167,6 @@ struct ClientLoopDriver {
     /// Identifies the reader whose events belong to the active connection.
     connection_id: u64,
     resize_settle_deadline: Option<std::time::Instant>,
-    /// Retained oldest keystroke trace when output backpressure deferred composition.
-    pending_input_trace: Option<perf::InputTrace>,
 }
 
 const RESIZE_SETTLE_DELAY: Duration = Duration::from_millis(220);
@@ -236,7 +234,6 @@ fn start_client_loop(
         will_query_host_cell_size: cell_size_query,
         connection_id: 0,
         resize_settle_deadline: None,
-        pending_input_trace: None,
     })
 }
 
@@ -511,7 +508,7 @@ impl ClientLoopDriver {
             _ => None,
         };
         let input_trace = if frame.is_some() {
-            let mut merged = match (self.pending_input_trace.take(), new_trace) {
+            let mut merged = match (shell.pending_input_trace.take(), new_trace) {
                 (Some(older), Some(newer)) => Some(perf::InputTrace::coalesce(older, newer)),
                 (Some(mut older), None) => {
                     if let Some(started) = compose_started {
@@ -532,7 +529,7 @@ impl ClientLoopDriver {
             merged
         } else {
             if let Some(newer) = new_trace {
-                self.pending_input_trace = Some(match self.pending_input_trace.take() {
+                shell.pending_input_trace = Some(match shell.pending_input_trace.take() {
                     Some(older) => perf::InputTrace::coalesce(older, newer),
                     None => newer,
                 });
@@ -600,12 +597,22 @@ impl ClientLoopDriver {
         }
         // The Bus view draws locally, so show it at the new size now
         // instead of keeping the old width until the next event.
+        let compose_started = std::time::Instant::now();
         let frame = state
             .shell
             .as_mut()
             .filter(|shell| shell.has_bus())
             .and_then(|shell| shell.compose(new_cols, new_rows));
         if let Some(frame) = frame {
+            if let Some(shell) = state.shell.as_mut() {
+                if let Some(trace) = shell.pending_input_trace.as_mut() {
+                    let compose = compose_started.elapsed();
+                    trace.compose_us = trace
+                        .compose_us
+                        .max(u64::try_from(compose.as_micros()).unwrap_or(u64::MAX));
+                    perf::INPUT_COMPOSE.record_quiet(Duration::from_micros(trace.compose_us));
+                }
+            }
             state.present_frame(frame);
         }
         Ok(())
