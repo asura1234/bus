@@ -138,7 +138,7 @@ pub(in crate::client) struct BusUi {
     /// The daemon runs with `--yolo`, as its connect capabilities report.
     pub(super) yolo: bool,
     pub exit_ready: bool,
-    pub(super) history_search: Option<HistorySearch>,
+    pub(super) history_search: Option<super::input::HistorySearch>,
     /// The open Ctrl+F search over the room's chat history.
     pub(super) chat_search: Option<super::chat_search::ChatSearch>,
     pub(super) pending_line_continue: bool,
@@ -161,31 +161,6 @@ pub(in crate::client) struct BusUi {
     pub(super) system_sounds: Option<Vec<String>>,
     pub(super) ringer: super::ring::Ringer,
     pub(super) outer_focused: Option<bool>,
-}
-
-pub(super) type SearchCacheKey = (
-    RoomId,
-    (
-        usize,
-        Option<RequestId>,
-        usize,
-        Option<crate::messaging::model::PromptId>,
-        Option<crate::messaging::model::PromptId>,
-        Option<crate::messaging::model::PromptId>,
-    ),
-    usize,
-    String,
-);
-
-#[derive(Clone, Debug)]
-pub(super) struct HistorySearch {
-    pub query: String,
-    pub selected: usize,
-    pub live_draft: String,
-    /// Cached match list keyed by `(room, room_prompt_cache_version, recall_len, query)`
-    /// so repaints and draft-only snapshot bumps never rescan room history.
-    pub cache_key: Option<SearchCacheKey>,
-    pub matches: Vec<String>,
 }
 
 impl BusUi {

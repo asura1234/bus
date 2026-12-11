@@ -4,6 +4,8 @@ mod forms;
 mod history;
 mod settings;
 
+pub(super) use history::HistorySearch;
+
 #[cfg(test)]
 pub(super) use composer::{copy_temporary_image, save_pasted_image};
 

@@ -1,9 +1,34 @@
 //! Prompt recall and history-search navigation.
-use super::super::{editor::Editor, BusUi, HistorySearch};
-use crate::messaging::model::RoomId;
+use super::super::{editor::Editor, BusUi};
+use crate::messaging::model::{PromptId, RequestId, RoomId};
 use crossterm::event::{KeyCode, KeyModifiers};
 
 const MAX_RECALL_PROMPTS: usize = 200;
+
+pub(in crate::client::rooms) type SearchCacheKey = (
+    RoomId,
+    (
+        usize,
+        Option<RequestId>,
+        usize,
+        Option<PromptId>,
+        Option<PromptId>,
+        Option<PromptId>,
+    ),
+    usize,
+    String,
+);
+
+#[derive(Clone, Debug)]
+pub(in crate::client::rooms) struct HistorySearch {
+    pub query: String,
+    pub selected: usize,
+    pub live_draft: String,
+    /// Cached match list keyed by `(room, room_prompt_cache_version, recall_len, query)`
+    /// so repaints and draft-only snapshot bumps never rescan room history.
+    pub cache_key: Option<SearchCacheKey>,
+    pub matches: Vec<String>,
+}
 
 impl BusUi {
     /// Recall entries oldest first. Local drafts (sent or archived with Esc
@@ -154,11 +179,7 @@ impl BusUi {
             .collect()
     }
 
-    pub(super) fn search_cache_key(
-        &self,
-        room: RoomId,
-        query: &str,
-    ) -> super::super::SearchCacheKey {
+    pub(super) fn search_cache_key(&self, room: RoomId, query: &str) -> SearchCacheKey {
         let recall_len = self.locals.get(&room).map_or(0, |local| local.recall.len());
         (
             room,
