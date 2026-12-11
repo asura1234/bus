@@ -3,153 +3,56 @@ use super::*;
 use crate::messaging::model::scale_complexity_test::{measure_us, seeded_state};
 use std::time::{Duration, Instant};
 
+fn snap(state: BusState, revision: u64) -> Arc<BusSnapshot> {
+    Arc::new(BusSnapshot {
+        state,
+        revision,
+        last_command_id: 0,
+        error: None,
+    })
+}
+
+fn displayed(state: BusState) -> BusUi {
+    BusUi::new(snap(state, 1))
+}
+
 #[test]
 fn receive_snapshot_and_ringing_are_independent_of_archived_history_size() {
-    let (small_base, master_s, agent_s) = seeded_state(500, 100);
-    let (large_base, master_l, agent_l) = seeded_state(50_000, 10_000);
-
-    let mut small_next = small_base.clone();
-    small_next.set_draft_text(master_s, "draft").unwrap();
-    let mut large_next = large_base.clone();
-    large_next.set_draft_text(master_l, "draft").unwrap();
-
-    let mut small_msg = small_base.clone();
-    small_msg
-        .post_to_developer(
-            master_s,
-            agent_s,
-            "update for you".into(),
-            vec![],
-            5_000_000,
-        )
-        .unwrap();
-    let mut large_msg = large_base.clone();
-    large_msg
-        .post_to_developer(
-            master_l,
-            agent_l,
-            "update for you".into(),
-            vec![],
-            5_000_000,
-        )
-        .unwrap();
-
-    let make_ui = |state: BusState| {
-        let mut ui = BusUi::new(Arc::new(BusSnapshot {
-            state,
-            revision: 1,
-            last_command_id: 0,
-            error: None,
-        }));
-        // Enable sound_config (as the coordinator-owning client does) so
-        // receive_snapshot exercises developer_notifications + ringing_room +
-        // sync_request_notices on every snapshot.
+    let measure_scale = |reqs: usize, notices: usize| {
+        let (base, master, agent) = seeded_state(reqs, notices);
+        let mut draft = base.clone();
+        draft.set_draft_text(master, "draft").unwrap();
+        let mut msg = base.clone();
+        msg.post_to_developer(master, agent, "update for you".into(), vec![], 5_000_000)
+            .unwrap();
+        let mut ui = displayed(base.clone());
         ui.sound_config = Some(crate::utils::config::SoundConfig::default());
         ui.settings.developer_sound_enabled = false;
-        ui
+        let (a, b) = (snap(draft, 2), snap(base.clone(), 3));
+        ui.receive_snapshot(Arc::clone(&a));
+        let recv_us = measure_us(|| {
+            for i in 0..20 {
+                ui.receive_snapshot(Arc::clone(if i % 2 == 0 { &b } else { &a }));
+            }
+        });
+        let ring_us = measure_us(|| {
+            for _ in 0..20 {
+                assert_eq!(ring::ringing_room(&base, &msg), Some(master));
+            }
+        });
+        let recall_us = measure_us(|| {
+            let entries = ui.history_entries(master);
+            assert!(!entries.is_empty() && entries.len() <= 201);
+        });
+        (recv_us, ring_us, recall_us)
     };
-
-    let mut ui_small = make_ui(small_base.clone());
-    let mut ui_large = make_ui(large_base.clone());
-
-    let small_snap_a = Arc::new(BusSnapshot {
-        state: small_next.clone(),
-        revision: 2,
-        last_command_id: 0,
-        error: None,
-    });
-    let small_snap_b = Arc::new(BusSnapshot {
-        state: small_base.clone(),
-        revision: 3,
-        last_command_id: 0,
-        error: None,
-    });
-    let large_snap_a = Arc::new(BusSnapshot {
-        state: large_next.clone(),
-        revision: 2,
-        last_command_id: 0,
-        error: None,
-    });
-    let large_snap_b = Arc::new(BusSnapshot {
-        state: large_base.clone(),
-        revision: 3,
-        last_command_id: 0,
-        error: None,
-    });
-
-    // Warm up once, then run 20 snapshot receptions.
-    ui_small.receive_snapshot(Arc::clone(&small_snap_a));
-    ui_large.receive_snapshot(Arc::clone(&large_snap_a));
-
-    let small_recv_us = measure_us(|| {
-        for i in 0..20 {
-            ui_small.receive_snapshot(Arc::clone(if i % 2 == 0 {
-                &small_snap_b
-            } else {
-                &small_snap_a
-            }));
-        }
-    });
-    let large_recv_us = measure_us(|| {
-        for i in 0..20 {
-            ui_large.receive_snapshot(Arc::clone(if i % 2 == 0 {
-                &large_snap_b
-            } else {
-                &large_snap_a
-            }));
-        }
-    });
-
-    // Ringing check on a new agent message with 50,000 archived records.
-    let small_ring_us = measure_us(|| {
-        for _ in 0..20 {
-            assert_eq!(ring::ringing_room(&small_base, &small_msg), Some(master_s));
-        }
-    });
-    let large_ring_us = measure_us(|| {
-        for _ in 0..20 {
-            assert_eq!(ring::ringing_room(&large_base, &large_msg), Some(master_l));
-        }
-    });
-
-    // Up-arrow prompt recall on 50,000 archived records stays bounded (O(recent)).
-    let recall_us = measure_us(|| {
-        let entries = ui_large.history_entries(master_l);
-        assert!(
-            !entries.is_empty() && entries.len() <= 201,
-            "recall must be capped, got {} entries",
-            entries.len()
-        );
-    });
-
-    eprintln!(
-        "ui_scale_complexity(500 vs 50k archived): receive_snapshot_us=({small_recv_us}, {large_recv_us}) ringing_us=({small_ring_us}, {large_ring_us}) recall_us={recall_us}"
-    );
-
-    let large_recv_ms = large_recv_us as f64 / 20_000.0;
-    let large_ring_ms = large_ring_us as f64 / 20_000.0;
-    assert!(
-        large_recv_ms < 5.0,
-        "receive_snapshot took {large_recv_ms:.2}ms/call on 50k archived records"
-    );
-    assert!(
-        large_ring_ms < 5.0,
-        "ringing_room took {large_ring_ms:.2}ms/call on 50k archived records"
-    );
-    assert!(
-        recall_us < Duration::from_millis(50).as_micros() as u64,
-        "history_entries took {recall_us}us on 50k archived records"
-    );
-    let recv_ratio = (large_recv_us.max(500) as f64) / (small_recv_us.max(500) as f64);
-    assert!(
-        recv_ratio < 3.0,
-        "100x archive growth scaled receive_snapshot by {recv_ratio:.2}x (small={small_recv_us}us, large={large_recv_us}us)"
-    );
-    let ring_ratio = (large_ring_us.max(500) as f64) / (small_ring_us.max(500) as f64);
-    assert!(
-        ring_ratio < 3.0,
-        "100x archive growth scaled ringing_room by {ring_ratio:.2}x (small={small_ring_us}us, large={large_ring_us}us)"
-    );
+    let (small_recv_us, small_ring_us, _) = measure_scale(500, 100);
+    let (large_recv_us, large_ring_us, recall_us) = measure_scale(50_000, 10_000);
+    assert!((large_recv_us as f64 / 20_000.0) < 5.0);
+    assert!((large_ring_us as f64 / 20_000.0) < 5.0);
+    assert!(recall_us < Duration::from_millis(50).as_micros() as u64);
+    assert!((large_recv_us.max(500) as f64) / (small_recv_us.max(500) as f64) < 3.0);
+    assert!((large_ring_us.max(500) as f64) / (small_ring_us.max(500) as f64) < 3.0);
 }
 
 #[test]
@@ -165,22 +68,9 @@ fn typing_fifty_characters_debounces_draft_saves_and_keeps_normal_tick_interval(
             .insert(&ch.to_string());
         ui.text_changed_at(room, start + Duration::from_millis((i as u64) * 5));
     }
-    assert!(
-        ui.pending.is_empty(),
-        "typing 50 characters must not enqueue immediate SetDraftText commands, got {:?}",
-        ui.pending
-    );
-    assert_eq!(
-        ui.tick_interval(),
-        Duration::from_millis(100),
-        "typing must not drop tick_interval to 10ms"
-    );
-    // Before debounce elapses after the last keystroke (245ms + 350ms = 595ms),
-    // still nothing queued.
-    assert!(!ui.flush_due_drafts(start + Duration::from_millis(500)));
     assert!(ui.pending.is_empty());
-
-    // Once debounce elapses, exactly ONE SetDraftText with the full 50-char text is queued.
+    assert_eq!(ui.tick_interval(), Duration::from_millis(100));
+    assert!(!ui.flush_due_drafts(start + Duration::from_millis(500)) && ui.pending.is_empty());
     assert!(ui.flush_due_drafts(start + Duration::from_millis(600)));
     assert_eq!(ui.pending.len(), 1);
     assert!(matches!(
@@ -191,63 +81,41 @@ fn typing_fifty_characters_debounces_draft_saves_and_keeps_normal_tick_interval(
 
 #[test]
 fn debounced_draft_flushes_immediately_on_room_switch_quit_and_submit() {
-    // 1. Room switch flushes unsent draft immediately.
-    {
-        let (mut ui, room, _) = fixture();
-        let mut snapshot = (*ui.snapshot).clone();
-        let other = snapshot.state.create_room("other").unwrap();
-        ui.receive_snapshot(Arc::new(snapshot));
-        for ch in "hello".chars() {
-            key(&mut ui, KeyCode::Char(ch), KeyModifiers::NONE);
+    let type_into = |ui: &mut BusUi, text: &str| {
+        for ch in text.chars() {
+            key(ui, KeyCode::Char(ch), KeyModifiers::NONE);
         }
         assert!(ui.pending.is_empty());
-        ui.open_room(other);
-        assert!(ui.pending.iter().any(|p| matches!(
-            &p.command,
-            BusCommand::SetDraftText(id, text) if *id == room && text == "hello"
-        )));
-    }
-    // 2. Ctrl+Q / request_quit flushes unsent draft immediately so no draft is lost.
-    {
-        let (mut ui, room, _) = fixture();
-        for ch in "save on quit".chars() {
-            key(&mut ui, KeyCode::Char(ch), KeyModifiers::NONE);
-        }
-        assert!(ui.pending.is_empty());
-        ui.request_quit();
-        assert!(ui.pending.iter().any(|p| matches!(
-            &p.command,
-            BusCommand::SetDraftText(id, text) if *id == room && text == "save on quit"
-        )));
-    }
-    // 3. Submit sends the exact typed draft immediately without needing a prior SetDraftText.
-    {
-        let (mut ui, room, agent) = fixture();
-        ui.locals.get_mut(&room).unwrap().recipients.insert(agent);
-        for ch in "send now".chars() {
-            key(&mut ui, KeyCode::Char(ch), KeyModifiers::NONE);
-        }
-        assert!(ui.pending.is_empty());
-        key(&mut ui, KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(ui.pending.len(), 1);
-        assert!(matches!(
-            &ui.pending[0].command,
-            BusCommand::Submit(id, draft) if *id == room && draft.text == "send now"
-        ));
-        assert!(
-            ui.locals[&room].draft_flush_at.is_none(),
-            "submitting clears any pending draft debounce for the room"
-        );
-    }
-}
+    };
+    let (mut ui, room, _) = fixture();
+    let mut snapshot = (*ui.snapshot).clone();
+    let other = snapshot.state.create_room("other").unwrap();
+    ui.receive_snapshot(Arc::new(snapshot));
+    type_into(&mut ui, "hello");
+    ui.open_room(other);
+    assert!(ui.pending.iter().any(|p| matches!(
+        &p.command,
+        BusCommand::SetDraftText(id, text) if *id == room && text == "hello"
+    )));
 
-fn displayed(state: BusState) -> BusUi {
-    BusUi::new(Arc::new(BusSnapshot {
-        state,
-        revision: 1,
-        last_command_id: 0,
-        error: None,
-    }))
+    let (mut ui, room, _) = fixture();
+    type_into(&mut ui, "save on quit");
+    ui.request_quit();
+    assert!(ui.pending.iter().any(|p| matches!(
+        &p.command,
+        BusCommand::SetDraftText(id, text) if *id == room && text == "save on quit"
+    )));
+
+    let (mut ui, room, agent) = fixture();
+    ui.locals.get_mut(&room).unwrap().recipients.insert(agent);
+    type_into(&mut ui, "send now");
+    key(&mut ui, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(ui.pending.len(), 1);
+    assert!(matches!(
+        &ui.pending[0].command,
+        BusCommand::Submit(id, draft) if *id == room && draft.text == "send now"
+    ));
+    assert!(ui.locals[&room].draft_flush_at.is_none());
 }
 
 #[test]

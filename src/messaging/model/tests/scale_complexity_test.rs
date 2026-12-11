@@ -155,76 +155,45 @@ pub(crate) fn seeded_state(
 
 #[test]
 fn developer_alerts_and_feishu_are_independent_of_archived_history_size() {
-    let (small, master_s, agent_s) = seeded_state(500, 100);
-    let (large, master_l, agent_l) = seeded_state(50_000, 10_000);
-
-    // 1. Draft-only revision (no new prompts/replies): fast-path O(live).
-    let mut small_draft = small.clone();
-    small_draft.set_draft_text(master_s, "typing").unwrap();
-    let mut large_draft = large.clone();
-    large_draft.set_draft_text(master_l, "typing").unwrap();
-
-    // 2. Real new alert revision: live-only diff + O(log N) archive dedupe.
-    let mut small_alert = small.clone();
-    small_alert
-        .post_to_developer(
-            master_s,
-            agent_s,
-            "[waiting-on-you] approve".into(),
-            vec![],
-            4_000_000,
-        )
-        .unwrap();
-    let mut large_alert = large.clone();
-    large_alert
-        .post_to_developer(
-            master_l,
-            agent_l,
-            "[waiting-on-you] approve".into(),
-            vec![],
-            4_000_000,
-        )
-        .unwrap();
-
-    // Warm up once, then measure 20 iterations.
-    let _ = developer_alerts(&small, &small_alert, false);
-    let _ = developer_alerts(&large, &large_alert, false);
-
-    let small_draft_us = measure_us(|| {
-        for _ in 0..20 {
-            assert!(developer_alerts(&small, &small_draft, false).is_empty());
-        }
-    });
-    let large_draft_us = measure_us(|| {
-        for _ in 0..20 {
-            assert!(developer_alerts(&large, &large_draft, false).is_empty());
-        }
-    });
-
-    let small_alert_us = measure_us(|| {
-        for _ in 0..20 {
-            assert_eq!(developer_alerts(&small, &small_alert, false).len(), 1);
-        }
-    });
-    let large_alert_us = measure_us(|| {
-        for _ in 0..20 {
-            assert_eq!(developer_alerts(&large, &large_alert, false).len(), 1);
-        }
-    });
+    let run = |reqs: usize, notices: usize| {
+        let (base, master, agent) = seeded_state(reqs, notices);
+        let mut draft = base.clone();
+        draft.set_draft_text(master, "typing").unwrap();
+        let mut alert = base.clone();
+        alert
+            .post_to_developer(
+                master,
+                agent,
+                "[waiting-on-you] approve".into(),
+                vec![],
+                4_000_000,
+            )
+            .unwrap();
+        let _ = developer_alerts(&base, &alert, false);
+        let draft_us = measure_us(|| {
+            for _ in 0..20 {
+                assert!(developer_alerts(&base, &draft, false).is_empty());
+            }
+        });
+        let alert_us = measure_us(|| {
+            for _ in 0..20 {
+                assert_eq!(developer_alerts(&base, &alert, false).len(), 1);
+            }
+        });
+        (base, draft, alert, draft_us, alert_us)
+    };
+    let (_, _, _, _, small_alert_us) = run(500, 100);
+    let (large, large_draft, large_alert, large_draft_us, large_alert_us) = run(50_000, 10_000);
 
     let mut feishu_no_change = large_draft.clone();
     let feishu_no_change_us = measure_us(|| {
-        let changed = feishu_no_change.prepare_feishu_alerts(&large, "sess", "ou_dev", 4_000_000);
-        assert!(!changed, "draft-only revision must not mutate feishu state");
+        assert!(!feishu_no_change.prepare_feishu_alerts(&large, "sess", "ou_dev", 4_000_000));
         assert!(!feishu_no_change.resolve_parked_feishu().unwrap());
     });
-
     let mut feishu_with_alert = large_alert.clone();
     let feishu_alert_us = measure_us(|| {
-        let changed = feishu_with_alert.prepare_feishu_alerts(&large, "sess", "ou_dev", 4_000_000);
-        assert!(changed, "new waiting-on-you alert must enqueue feishu DM");
+        assert!(feishu_with_alert.prepare_feishu_alerts(&large, "sess", "ou_dev", 4_000_000));
     });
-
     let mut route_state = large.clone();
     let waited = BTreeSet::new();
     let route_us = measure_us(|| {
@@ -233,39 +202,11 @@ fn developer_alerts_and_feishu_are_independent_of_archived_history_size() {
             .unwrap();
     });
 
-    eprintln!(
-        "scale_complexity(500 vs 50k archived): draft_us=({small_draft_us}, {large_draft_us}) alert_us=({small_alert_us}, {large_alert_us}) feishu_noop_us={feishu_no_change_us} feishu_alert_us={feishu_alert_us} route_us={route_us}"
-    );
-
-    // Per-call latency on 50,000 archived records must stay well under 10 ms even in debug builds
-    // (previously ~150-900 ms per call!), and 100x archive growth must not cause O(N) scaling.
-    let large_draft_per_call_ms = large_draft_us as f64 / 20_000.0;
-    let large_alert_per_call_ms = large_alert_us as f64 / 20_000.0;
-    assert!(
-        large_draft_per_call_ms < 5.0,
-        "draft-only developer_alerts took {large_draft_per_call_ms:.2}ms/call on 50k archive"
-    );
-    assert!(
-        large_alert_per_call_ms < 10.0,
-        "new-alert developer_alerts took {large_alert_per_call_ms:.2}ms/call on 50k archive"
-    );
-    assert!(
-        feishu_no_change_us < Duration::from_millis(10).as_micros() as u64,
-        "feishu noop took {feishu_no_change_us}us on 50k archive"
-    );
-    assert!(
-        feishu_alert_us < Duration::from_millis(15).as_micros() as u64,
-        "feishu alert took {feishu_alert_us}us on 50k archive"
-    );
-    assert!(
-        route_us < Duration::from_millis(20).as_micros() as u64,
-        "route_worker_replies took {route_us}us on 50k archive"
-    );
-    // Scaling ratio across 100x archive growth (with small floor to avoid noise on sub-ms calls).
-    let ratio = (large_alert_us.max(500) as f64) / (small_alert_us.max(500) as f64);
-    assert!(
-        ratio < 3.0,
-        "100x archive growth scaled developer_alerts by {ratio:.2}x (small={small_alert_us}us, large={large_alert_us}us)"
-    );
+    assert!((large_draft_us as f64 / 20_000.0) < 5.0);
+    assert!((large_alert_us as f64 / 20_000.0) < 10.0);
+    assert!(feishu_no_change_us < Duration::from_millis(10).as_micros() as u64);
+    assert!(feishu_alert_us < Duration::from_millis(15).as_micros() as u64);
+    assert!(route_us < Duration::from_millis(20).as_micros() as u64);
+    assert!((large_alert_us.max(500) as f64) / (small_alert_us.max(500) as f64) < 3.0);
     let _ = Instant::now();
 }

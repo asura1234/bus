@@ -1040,12 +1040,55 @@ fn a_new_room_orchestrator_receives_a_retained_failure_while_other_outcomes_exis
 
 #[test]
 fn an_archived_failure_becomes_eligible_when_the_restart_grace_expires() {
-    use crate::messaging::model::{AgentRuntimeIdentity, DeliveryEpoch, Draft, RequestPhase};
-    use std::sync::Arc;
+    use crate::messaging::model::{
+        AgentRuntimeIdentity, DeliveryEpoch, RequestPhase, ARCHIVE_AFTER_MS,
+    };
+    use crate::utils::restart_record::RestartLog;
+    let reload = |s: &BusState| {
+        serde_json::from_slice::<BusState>(&serde_json::to_vec(s).unwrap())
+            .unwrap()
+            .with_history(std::sync::Arc::clone(s.history()))
+    };
+    let announce = |s: &mut BusState, at: u64| {
+        let rec = RestartLog {
+            at_ms: at,
+            who: "op".into(),
+            old_sha: "a".into(),
+            new_sha: "b".into(),
+            old_binary: "/a".into(),
+            new_binary: "/b".into(),
+            outcome: "restarted".into(),
+            reason: String::new(),
+        };
+        assert!(s.announce_restart(&rec, at).unwrap());
+    };
+    let finish_restart = |s: &mut BusState, at: u64| {
+        let id = s
+            .live_requests()
+            .find(|r| {
+                r.prompt.author == Author::Bus
+                    && r.prompt.submitted_at_ms == at
+                    && r.prompt.text.starts_with("Restarted ")
+            })
+            .unwrap()
+            .id;
+        s.finish_for_test(id, "received", at + 1);
+    };
+    let queued_failures = |s: &BusState, room: RoomId, orch: AgentId| -> Vec<String> {
+        s.live_requests()
+            .filter(|r| {
+                r.room_id == room
+                    && r.agent_id == orch
+                    && r.phase == RequestPhase::Queued
+                    && r.bus_generated
+                    && r.prompt.text.contains("reply_not_captured")
+            })
+            .map(|r| r.prompt.text.clone())
+            .collect()
+    };
+
     let (mut state, _, room, orch) = fixture();
-    let worker = state
-        .create_agent(room, "worker", Provider::Codex, "/tmp".into(), None)
-        .unwrap();
+    let worker = add_worker(&mut state, room, "worker");
     state
         .set_agent_runtime_identity(
             worker,
@@ -1057,18 +1100,7 @@ fn an_archived_failure_becomes_eligible_when_the_restart_grace_expires() {
             },
         )
         .unwrap();
-    let source = state
-        .submit_message_from(
-            room,
-            Draft {
-                text: "in-flight work".into(),
-                files: vec![],
-                recipient_ids: [worker].into(),
-            },
-            Author::Agent(orch),
-            1,
-        )
-        .unwrap()[0];
+    let source = send_to(&mut state, room, worker, Author::Agent(orch), "work", 1);
     state.begin_submission(source, "worker-launch", 0).unwrap();
     state
         .stamp_delivery_epoch(
@@ -1080,48 +1112,152 @@ fn an_archived_failure_becomes_eligible_when_the_restart_grace_expires() {
             },
         )
         .unwrap();
-    let marker = state
-        .post_bus_notice(room, Some(orch), "Restarted old -> new".into(), 100)
-        .unwrap();
-    let marker_request = state.requests_for_message(marker).next().unwrap().id;
-    state.finish_for_test(marker_request, "received", 101);
+    const GRACE: u64 = 15 * 60 * 1_000;
+    let first_restart = 100;
+    let key = format!("ended:{}", source.0);
+    announce(&mut state, first_restart);
+    finish_restart(&mut state, first_restart);
     assert_eq!(
         state.settle_generation_request(worker, source, 2, 102, |_| None),
         Some(source)
     );
-    assert_eq!(
-        state.request(source).unwrap().phase,
-        RequestPhase::Abandoned
-    );
-    assert_eq!(
-        state.request(source).unwrap().failure_reason.as_deref(),
-        Some("reply_not_captured")
-    );
-
-    let at_eleven = 100 + 11 * 60 * 1000;
-    let at_sixteen = 100 + 16 * 60 * 1000;
-    let event = format!("ended:{}", source.0);
-    assert!(state.archive(at_eleven));
+    assert!(state.archive(first_restart + ARCHIVE_AFTER_MS + 60_000));
     assert!(state.live_requests().all(|r| r.id != source));
-    assert!(state.restart_covers(state.request(source).unwrap(), at_eleven));
-    assert!(!state.worker_events.contains_key(&event));
-    assert!(!state.restart_covers(state.request(source).unwrap(), at_sixteen));
+    assert!(!state.worker_events.contains_key(&key));
 
-    let mut reloaded: BusState =
-        serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
-    reloaded = reloaded.with_history(Arc::clone(state.history()));
-    reloaded.retain_worker_outcomes(at_sixteen);
-    state.retain_worker_outcomes(at_sixteen);
-    let after_reload = reloaded.worker_events.get(&event).map(|e| e.text.clone());
-    let uninterrupted = state.worker_events.get(&event).map(|e| e.text.clone());
+    // After first grace expires, continuing state matches reloaded control and queues 1 notice.
+    let first_due = first_restart + GRACE + 1;
+    let mut first_reload = reload(&state);
+    first_reload.retain_worker_outcomes(first_due);
+    state
+        .route_worker_replies(first_due, &Default::default())
+        .unwrap();
+    assert_eq!(
+        state.worker_events[&key].text,
+        first_reload.worker_events[&key].text
+    );
+    let orig_notice = state.worker_events[&key].route.notification().unwrap();
+    assert_eq!(queued_failures(&state, room, orch).len(), 1);
+
+    // Second restart withdraws the undelivered queued copy; once its grace ends,
+    // the continuing state must re-queue the same outcome as a cold reload.
+    let second_restart = first_due + 100;
+    let mut state = reload(&state);
+    announce(&mut state, second_restart);
+    assert!(state.retain_worker_outcomes(second_restart));
     assert!(
-        after_reload
-            .as_ref()
-            .is_some_and(|t| t.contains("reply_not_captured")),
-        "reloaded control: {after_reload:?}"
+        !state.worker_events.contains_key(&key) && queued_failures(&state, room, orch).is_empty()
+    );
+    finish_restart(&mut state, second_restart);
+    state.archive(second_restart + ARCHIVE_AFTER_MS + 60_000);
+    let deadline = second_restart + GRACE;
+    state
+        .route_worker_replies(deadline, &Default::default())
+        .unwrap();
+    assert!(!state.worker_events.contains_key(&key));
+
+    let mut cold = reload(&state);
+    cold.route_worker_replies(deadline + 1, &Default::default())
+        .unwrap();
+    state
+        .route_worker_replies(deadline + 1, &Default::default())
+        .unwrap();
+    assert_eq!(queued_failures(&cold, room, orch).len(), 1);
+    assert_ne!(
+        cold.worker_events[&key].route.notification(),
+        Some(orig_notice)
     );
     assert_eq!(
-        uninterrupted, after_reload,
-        "identical retained failure and expired 15-minute grace"
+        queued_failures(&state, room, orch),
+        queued_failures(&cold, room, orch)
+    );
+}
+
+#[test]
+fn no_due_worker_outcome_is_bounded_with_fixed_pending_turns_during_restart_grace() {
+    use crate::messaging::model::{
+        scale_complexity_test::measure_us, Archived, History, PromptId, RequestId, SendMode,
+        ARCHIVE_AFTER_MS,
+    };
+    const GROUPS: u64 = 100;
+    const RESTART: u64 = 24 * 60 * 60 * 1_000;
+    fn elapsed(count: u64) -> u64 {
+        let (mut state, _, room, orch) = fixture();
+        let worker = add_worker(&mut state, room, "worker");
+        state
+            .set_agent_runtime_identity(
+                worker,
+                crate::messaging::model::AgentRuntimeIdentity {
+                    launch_id: Some("worker-launch".into()),
+                    terminal_id: Some("t".into()),
+                    pane_id: Some("p".into()),
+                    session_id: None,
+                },
+            )
+            .unwrap();
+        let lead = send_to(&mut state, room, worker, Author::Developer, "run", 1);
+        let member = send_to(&mut state, room, worker, Author::Developer, "more", 2);
+        state.record_send_mode(&[lead], SendMode::Steer).unwrap();
+        assert!(state.coalesce_queue(lead).is_some());
+        state.begin_submission(lead, "worker-launch", 0).unwrap();
+        assert!(state
+            .close_turn_with_reason(lead, 4, "reply_not_captured".into())
+            .unwrap());
+        let lead_tpl = state.requests.remove(&lead).unwrap();
+        let member_tpl = state.requests.remove(&member).unwrap();
+        let restart = state
+            .post_bus_notice(room, Some(orch), "Restarted a -> b".into(), RESTART)
+            .unwrap();
+        let note = state.requests_for_message(restart).next().unwrap().id;
+        state.finish_for_test(note, "received", RESTART + 1);
+        let warm_at = RESTART + ARCHIVE_AFTER_MS + 60_000;
+        assert!(state.archive(warm_at));
+
+        let per_group = count / GROUPS;
+        let mut history: History = state.history().as_ref().clone();
+        let mut expected = std::collections::BTreeSet::new();
+        for g in 0..GROUPS {
+            let first = RequestId(10_001 + g * per_group * 2);
+            expected.insert(format!("ended:{}", first.0));
+            for pos in 0..per_group {
+                let mut row = if pos == 0 {
+                    lead_tpl.clone()
+                } else {
+                    member_tpl.clone()
+                };
+                row.id = RequestId(first.0 + pos * 2);
+                row.prompt.id = PromptId(row.id.0 - 1);
+                row.group = (pos > 0).then_some(first);
+                row.prompt.submitted_at_ms = 1_000 + g * 10_000 + pos;
+                row.completed_at_ms = Some(7_000 + g * 10_000);
+                history.insert(Archived::Request(Box::new(row)));
+            }
+        }
+        state.next_id = 10_002 + count * 2;
+        let mut restored = serde_json::from_slice::<BusState>(&serde_json::to_vec(&state).unwrap())
+            .unwrap()
+            .with_history(std::sync::Arc::new(history));
+        assert!(!restored.retain_worker_outcomes(warm_at));
+        let cost = measure_us(|| {
+            for _ in 0..64 {
+                assert!(!restored.retain_worker_outcomes(warm_at + 1));
+            }
+        });
+        assert!(restored.worker_events.is_empty());
+        assert!(restored.retain_worker_outcomes(RESTART + 15 * 60 * 1_000 + 1));
+        assert_eq!(
+            restored
+                .worker_events
+                .keys()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>(),
+            expected
+        );
+        cost
+    }
+    let (small, large) = (elapsed(500), elapsed(50_000));
+    assert!(
+        large <= small.max(1_000) * 4,
+        "64 pre-deadline reconciliations: 500={small}us, 50000={large}us"
     );
 }
