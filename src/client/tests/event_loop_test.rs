@@ -257,13 +257,13 @@ fn select_prioritizes_stdin_over_overdue_timer_and_coalesces_typing_burst() {
             .unwrap();
 
         let overdue = Instant::now() - Duration::from_millis(50);
-        let mut consecutive_stdin = 0;
+        let mut fairness = StdinFairness::default();
         let first = select_next_client_event(
             &mut stdin_rx,
             &mut stdin_open,
             &mut event_rx,
             overdue,
-            &mut consecutive_stdin,
+            &mut fairness,
         )
         .await;
         let mut deferred = None;
@@ -286,7 +286,7 @@ fn select_prioritizes_stdin_over_overdue_timer_and_coalesces_typing_burst() {
             &mut stdin_open,
             &mut event_rx,
             overdue,
-            &mut consecutive_stdin,
+            &mut fairness,
         )
         .await;
         assert!(matches!(next, ClientLoopEvent::Timer));
@@ -342,7 +342,7 @@ fn a_ready_server_disconnect_is_serviced_during_continuous_input() {
             .try_send(ClientLoopEvent::ServerDisconnected { connection_id: 0 })
             .unwrap();
         let mut opened = true;
-        let mut consecutive_stdin = 0;
+        let mut fairness = StdinFairness::default();
         let mut serviced = false;
         for _ in 0..256 {
             let _ = stdin.try_send(ClientLoopEvent::StdinInput(b"x".to_vec()));
@@ -351,7 +351,7 @@ fn a_ready_server_disconnect_is_serviced_during_continuous_input() {
                 &mut opened,
                 &mut server_rx,
                 Instant::now() + Duration::from_secs(1),
-                &mut consecutive_stdin,
+                &mut fairness,
             )
             .await;
             if matches!(event, ClientLoopEvent::ServerDisconnected { .. }) {
@@ -362,6 +362,123 @@ fn a_ready_server_disconnect_is_serviced_during_continuous_input() {
         assert!(
             serviced,
             "disconnect was still queued after 256 ready input turns"
+        );
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn an_overdue_timer_progresses_with_both_input_queues_ready() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (stdin, mut stdin_rx) = crate::utils::perf::queue::channel(2);
+        let (server, mut server_rx) = crate::utils::perf::queue::channel(2);
+        let deadline = Instant::now() - Duration::from_millis(5);
+        let (mut opened, mut deferred, mut fairness) = (true, None, StdinFairness::default());
+        let (mut inputs, mut updates, mut timers) = (0, 0, 0);
+        for _ in 0..45 {
+            let _ = stdin.try_send(ClientLoopEvent::StdinInput(b"x".to_vec()));
+            let _ = server.try_send(ClientLoopEvent::Resize(100, 30, 8, 16, true));
+            match next_stdin_or_select(
+                &mut deferred,
+                &mut stdin_rx,
+                &mut opened,
+                &mut server_rx,
+                deadline,
+                &mut fairness,
+            )
+            .await
+            {
+                ClientLoopEvent::Timer => timers += 1,
+                ClientLoopEvent::Resize(..) => updates += 1,
+                ClientLoopEvent::StdinInput(_) | ClientLoopEvent::StdinInputFrames(_) => {
+                    inputs += 1
+                }
+                _ => unreachable!(),
+            }
+        }
+        assert!(inputs > 0 && updates > 0);
+        assert!(
+            timers > 0,
+            "{inputs} input turns, {updates} server updates, {timers} timers on an overdue deadline"
+        );
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_deferred_mouse_press_precedes_later_keyboard_and_mouse_input() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (stdin, mut stdin_rx) = crate::utils::perf::queue::channel(8);
+        let (_server, mut server_rx) = crate::utils::perf::queue::channel(2);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let (mut opened, mut deferred, mut fairness) = (true, None, StdinFairness::default());
+        let geometry = crate::protocol::keys::mouse::HostGeometry::new(80, 24, 800, 480).unwrap();
+        for _ in 0..7 {
+            stdin
+                .try_send(ClientLoopEvent::StdinInput(b"x".to_vec()))
+                .unwrap();
+            assert!(matches!(
+                next_stdin_or_select(
+                    &mut deferred,
+                    &mut stdin_rx,
+                    &mut opened,
+                    &mut server_rx,
+                    deadline,
+                    &mut fairness,
+                )
+                .await,
+                ClientLoopEvent::StdinInput(_)
+            ));
+        }
+        let press = b"\x1b[<0;20;20M".to_vec();
+        let release = b"\x1b[<0;20;20m".to_vec();
+        stdin
+            .try_send(ClientLoopEvent::StdinInput(b"a".to_vec()))
+            .unwrap();
+        stdin
+            .try_send(ClientLoopEvent::PixelMouse(press.clone(), geometry))
+            .unwrap();
+        stdin
+            .try_send(ClientLoopEvent::StdinInput(b"b".to_vec()))
+            .unwrap();
+        stdin
+            .try_send(ClientLoopEvent::PixelMouse(release.clone(), geometry))
+            .unwrap();
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let event = next_stdin_or_select(
+                &mut deferred,
+                &mut stdin_rx,
+                &mut opened,
+                &mut server_rx,
+                deadline,
+                &mut fairness,
+            )
+            .await;
+            match event {
+                ClientLoopEvent::StdinInput(bytes) | ClientLoopEvent::PixelMouse(bytes, _) => {
+                    seen.push(bytes);
+                }
+                _ => panic!("expected a keyboard or mouse event"),
+            }
+        }
+        let buffered = if let Some(ClientLoopEvent::PixelMouse(bytes, _)) = deferred {
+            Some(bytes)
+        } else {
+            None
+        };
+        assert_eq!(
+            seen,
+            vec![b"a".to_vec(), press],
+            "later buffered mouse event {buffered:?}, release {release:?}"
         );
     });
 }

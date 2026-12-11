@@ -940,3 +940,186 @@ fn upgrading_a_state_without_worker_events_recovers_a_retained_archived_failure(
         "recent retained failure present in history must be backfilled when upgrading"
     );
 }
+
+#[test]
+fn steady_worker_reconciliation_is_bounded_after_interrupted_work_archives() {
+    use crate::messaging::model::{Archived, Draft, History, PromptId, RequestId};
+    use std::sync::Arc;
+    fn send(state: &mut BusState, room: RoomId, worker: AgentId, text: &str, at: u64) -> RequestId {
+        state
+            .submit_message_from(
+                room,
+                Draft {
+                    text: text.into(),
+                    files: vec![],
+                    recipient_ids: [worker].into(),
+                },
+                Author::Developer,
+                at,
+            )
+            .unwrap()[0]
+    }
+    fn elapsed(count: u64) -> std::time::Duration {
+        let (mut state, _, room, _) = fixture();
+        let worker = state
+            .create_agent(room, "worker", Provider::Codex, "/tmp".into(), None)
+            .unwrap();
+        let id = send(&mut state, room, worker, "previous work", 1);
+        state.recover_idle_request(id, 2).unwrap();
+        let mut template = state.requests.remove(&id).unwrap();
+        template.failure_reason = Some("interrupted".into());
+        let mut history = History::default();
+        for i in 0..count {
+            template.id = RequestId(1001 + 2 * i);
+            template.prompt.id = PromptId(1000 + 2 * i);
+            template.prompt.submitted_at_ms = 1000 + i * 2;
+            template.completed_at_ms = Some(1001 + i * 2);
+            history.insert(Archived::Request(Box::new(template.clone())));
+        }
+        state.next_id = 1002 + count * 2;
+        let mut state = state.with_history(Arc::new(history));
+        let now = 24 * 60 * 60 * 1000;
+        state.advance_routing_floor(now);
+        assert!(state.live_requests().next().is_none());
+        assert!(!state.retain_worker_outcomes(now));
+        let start = std::time::Instant::now();
+        for _ in 0..4 {
+            assert!(!state.retain_worker_outcomes(now));
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            state.worker_events.is_empty(),
+            "deliberate stops should not generate worker events"
+        );
+        elapsed
+    }
+    let small = elapsed(500);
+    let large = elapsed(50_000);
+    assert!(
+        large <= small.max(std::time::Duration::from_millis(2)) * 4,
+        "4 no-op reconciliations, no live work: 500 archived {small:?}, 50000 archived {large:?}"
+    );
+}
+
+#[test]
+fn legacy_backfill_keeps_the_archived_evidence_for_a_superseded_request() {
+    use crate::messaging::model::{Draft, ARCHIVE_AFTER_MS};
+    use std::sync::Arc;
+    let (mut state, _, room, _) = fixture();
+    let worker = state
+        .create_agent(room, "worker", Provider::Codex, "/tmp".into(), None)
+        .unwrap();
+    let first = state
+        .submit_message_from(
+            room,
+            Draft {
+                text: "first".into(),
+                files: vec![],
+                recipient_ids: [worker].into(),
+            },
+            Author::Developer,
+            1,
+        )
+        .unwrap()[0];
+    state.recover_idle_request(first, 2).unwrap();
+    let second = state
+        .submit_message_from(
+            room,
+            Draft {
+                text: "replacement".into(),
+                files: vec![],
+                recipient_ids: [worker].into(),
+            },
+            Author::Developer,
+            180_000,
+        )
+        .unwrap()[0];
+    state.finish_for_test(second, "second answer", 185_000);
+    let at = 190_000 + ARCHIVE_AFTER_MS;
+    assert!(state.archive(at));
+    let key = format!("ended:{}", first.0);
+    let expected = state.worker_events[&key].text.clone();
+    assert!(
+        expected.contains("superseded"),
+        "fixture expected superseded: {expected}"
+    );
+    assert!(state
+        .live_requests()
+        .all(|r| r.id != first && r.id != second));
+    let mut old_document = serde_json::to_value(&state).unwrap();
+    old_document
+        .as_object_mut()
+        .unwrap()
+        .remove("worker_events");
+    let reloaded: BusState = serde_json::from_value(old_document).unwrap();
+    let mut reloaded = reloaded.with_history(Arc::clone(state.history()));
+    reloaded.advance_routing_floor(at + 1);
+    reloaded.retain_worker_outcomes(at + 1);
+    assert_eq!(reloaded.worker_events[&key].text, expected);
+}
+
+#[test]
+fn a_new_room_orchestrator_receives_a_retained_failure_while_other_outcomes_exist() {
+    use crate::messaging::model::{Draft, ARCHIVE_AFTER_MS};
+    let (mut state, master, first_room, _) = fixture();
+    let worker_a = state
+        .create_agent(first_room, "worker A", Provider::Codex, "/tmp".into(), None)
+        .unwrap();
+    let pending_a = state
+        .submit_message_from(
+            first_room,
+            Draft {
+                text: "A".into(),
+                files: vec![],
+                recipient_ids: [worker_a].into(),
+            },
+            Author::Developer,
+            2,
+        )
+        .unwrap()[0];
+    state
+        .fail_missing_launch_directory(worker_a, "missing".into(), 3)
+        .unwrap();
+    let room_b = state.create_room("second").unwrap();
+    let worker_b = state
+        .create_agent(room_b, "worker B", Provider::Codex, "/tmp".into(), None)
+        .unwrap();
+    let pending_b = state
+        .submit_message_from(
+            room_b,
+            Draft {
+                text: "B".into(),
+                files: vec![],
+                recipient_ids: [worker_b].into(),
+            },
+            Author::Developer,
+            4,
+        )
+        .unwrap()[0];
+    state
+        .fail_missing_launch_directory(worker_b, "missing".into(), 5)
+        .unwrap();
+    let now = ARCHIVE_AFTER_MS + 10;
+    assert!(state.archive(now));
+    let key_b = format!("ended:{}", pending_b.0);
+    assert!(state
+        .worker_events
+        .contains_key(&format!("ended:{}", pending_a.0)));
+    assert!(!state.worker_events.contains_key(&key_b));
+    assert!(state.live_requests().all(|r| r.id != pending_b));
+    let orch_b = state
+        .create_agent(
+            master,
+            "second master",
+            Provider::Codex,
+            "/tmp".into(),
+            None,
+        )
+        .unwrap();
+    state.bind_orchestrator(orch_b, room_b).unwrap();
+    state.retain_worker_outcomes(now + 1);
+    assert!(
+        state.worker_events.contains_key(&key_b),
+        "the newly staffed room should receive its still-retained worker failure"
+    );
+}

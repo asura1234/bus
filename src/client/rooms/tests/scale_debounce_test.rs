@@ -395,3 +395,135 @@ fn prompt_search_can_find_an_older_prompt_outside_the_up_arrow_window() {
         .iter()
         .any(|text| text == "archived prompt 0"));
 }
+
+#[test]
+fn comparing_a_single_archive_append_has_bounded_cost() {
+    fn elapsed(count: usize) -> u64 {
+        let (state, room, _) = seeded_state(count, count / 5);
+        let before = state.history();
+        let mut after = (**before).clone();
+        let added = state
+            .live_requests()
+            .find(|r| r.room_id == room && r.settled())
+            .unwrap()
+            .clone();
+        let mut notice = added.prompt.clone();
+        notice.id = PromptId(8_000_000);
+        after.insert(Archived::Request(Box::new(added)));
+        after.insert(Archived::Notice {
+            room,
+            prompt: Box::new(notice),
+        });
+        let compare = || {
+            assert_eq!(after.newly_archived_requests_since(before).len(), 1);
+            assert_eq!(after.newly_archived_notices_since(before).len(), 1);
+        };
+        compare();
+        measure_us(|| {
+            for _ in 0..512 {
+                compare();
+            }
+        })
+    }
+    let small = elapsed(500);
+    let large = elapsed(50_000);
+    assert!(
+        large <= small.max(300) * 4,
+        "512 one-request/one-notice deltas: 500 archived {small}us, 50000 archived {large}us"
+    );
+}
+
+#[test]
+fn repainting_an_unchanged_prompt_search_has_bounded_cost() {
+    fn elapsed(count: usize) -> (u64, u64) {
+        let (state, room, _) = seeded_state(count, 0);
+        let mut ui = displayed(state);
+        ui.open_room(room);
+        for _ in 0..4 {
+            ui.compute_view(100, 30);
+        }
+        let closed = measure_us(|| {
+            for _ in 0..16 {
+                ui.compute_view(100, 30);
+            }
+        });
+        key(&mut ui, KeyCode::Char('t'), KeyModifiers::CONTROL);
+        for ch in "archived prompt 0".chars() {
+            key(&mut ui, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        assert_eq!(
+            ui.history_search.as_ref().unwrap().query,
+            "archived prompt 0"
+        );
+        assert_eq!(ui.locals[&room].text.text, "archived prompt 0");
+        for _ in 0..4 {
+            ui.compute_view(100, 30);
+        }
+        let opened = measure_us(|| {
+            for _ in 0..16 {
+                ui.compute_view(100, 30);
+            }
+        });
+        (closed, opened)
+    }
+    let (small_closed, small_open) = elapsed(500);
+    let (large_closed, large_open) = elapsed(50_000);
+    assert!(
+        large_open <= small_open.max(1000) * 4,
+        "16 frames with unchanged query: 500 archived {small_open}us, 50000 archived {large_open}us; closed-search controls {small_closed}us and {large_closed}us"
+    );
+}
+
+#[test]
+fn an_empty_prompt_search_can_cycle_to_older_matches() {
+    let (state, room, _) = seeded_state(2500, 0);
+    let ui = displayed(state);
+    let all = ui.filtered_history(room, "");
+    assert!(ui
+        .filtered_history(room, "archived prompt 0")
+        .iter()
+        .any(|s| s == "archived prompt 0"));
+    assert!(
+        all.iter().any(|s| s == "archived prompt 0"),
+        "the unfiltered Ctrl+T cycle contained only {} entries",
+        all.len()
+    );
+}
+
+#[test]
+fn replacing_one_archived_recipient_preserves_the_other_recalled_prompt() {
+    let (state, room, first_agent) = seeded_state(0, 0);
+    let peer = state
+        .agents()
+        .find(|a| a.room_id == room && a.id != first_agent)
+        .unwrap()
+        .id;
+    let mut first = state
+        .live_requests()
+        .find(|r| r.room_id == room && r.settled())
+        .unwrap()
+        .clone();
+    first.id = RequestId(8_000_001);
+    first.agent_id = first_agent;
+    first.prompt.id = PromptId(8_000_000);
+    first.prompt.text = "shared original prompt".into();
+    first.prompt.recipient_ids = [first_agent, peer].into();
+    let original = first.prompt.id;
+    let mut second = first.clone();
+    second.id = RequestId(8_000_002);
+    second.agent_id = peer;
+    let mut archive = History::default();
+    archive.insert(Archived::Request(Box::new(first.clone())));
+    archive.insert(Archived::Request(Box::new(second)));
+    first.prompt.id = PromptId(8_000_003);
+    first.prompt.text = "replacement prompt".into();
+    archive.insert(Archived::Request(Box::new(first)));
+    let ui = displayed(state.with_history(Arc::new(archive)));
+    assert_eq!(ui.snapshot.state.requests_for_message(original).count(), 1);
+    let entries = ui.history_entries(room);
+    assert!(entries.iter().any(|s| s == "replacement prompt"));
+    assert!(
+        entries.iter().any(|s| s == "shared original prompt"),
+        "the durable peer row remains but recall lost its text: {entries:?}"
+    );
+}
