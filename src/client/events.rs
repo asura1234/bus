@@ -5,10 +5,6 @@ use std::io;
 pub(super) enum ClientLoopEvent {
     #[cfg(unix)]
     StdinInput(Vec<u8>),
-    /// Coalesced framed Unix stdin chunks, preserving frame boundaries so a
-    /// timed-out Escape frame never merges with the next printable key.
-    #[cfg(unix)]
-    StdinInputFrames(Vec<Vec<u8>>),
     #[cfg(unix)]
     PixelMouse(Vec<u8>, crate::protocol::keys::mouse::HostGeometry),
     #[cfg(windows)]

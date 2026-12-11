@@ -22,7 +22,7 @@ pub(super) static PRESENT: Timer = Timer::new("client.present");
 pub(super) fn event_stage(event: &ClientLoopEvent) -> &'static str {
     match event {
         #[cfg(unix)]
-        ClientLoopEvent::StdinInput(_) | ClientLoopEvent::StdinInputFrames(_) => "stdin_input",
+        ClientLoopEvent::StdinInput(_) => "stdin_input",
         #[cfg(unix)]
         ClientLoopEvent::PixelMouse(..) => "pixel_mouse",
         #[cfg(windows)]
