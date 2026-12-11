@@ -392,6 +392,141 @@ fn agy_pending_spool_recovery_rejects_ambiguous_or_foreign_sessions() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn agy_bare_resume_survives_coordinator_consuming_session_start_before_prepare_or_revalidate() {
+    use crate::agents::{
+        providers::{agy, spool, ProviderKind},
+        resume::catalog,
+    };
+    use crate::messaging::{
+        coordinator::resume::{self, NativeResumeContext, NativeResumeFacts},
+        identity,
+        model::{AgentRuntimeIdentity, BusState, Provider},
+        storage::state_store::JsonStore,
+    };
+
+    const PRIOR_SESSION: &str = "33333333-1234-4567-89ab-333333333333";
+
+    let root = crate::utils::test_temp::unique_temp_path("agy-reverse-order-capture");
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let binary = std::env::current_exe().unwrap();
+
+    let mut state = BusState::new();
+    let work_room = state.create_room("team").unwrap();
+    let master = state.ensure_master_room();
+    let agent = state
+        .create_agent(master, "lead", Provider::Agy, project.clone(), None)
+        .unwrap();
+    state.bind_orchestrator(agent, work_room).unwrap();
+    let agent_name = identity::managed_name(master, agent);
+    let launch_id = "agy-reverse-launch";
+    state
+        .set_agent_runtime_identity(
+            agent,
+            AgentRuntimeIdentity {
+                launch_id: Some(launch_id.into()),
+                terminal_id: Some("old-terminal".into()),
+                pane_id: Some("w1:p1".into()),
+                session_id: None,
+            },
+        )
+        .unwrap();
+    JsonStore::new(root.join("state.json"))
+        .save(&state)
+        .unwrap();
+
+    let capture = root.join("callbacks").join(launch_id);
+    spool::initialize(
+        &capture,
+        &spool::Manifest {
+            routing_key: spool::RoutingKey(agent.0),
+            provider: ProviderKind::Agy,
+            launch_id: launch_id.into(),
+        },
+    )
+    .unwrap();
+    agy::project_hooks::install(&project, &binary).unwrap();
+    agy::statusline::install(&capture, &project, &binary, &[], false).unwrap();
+    spool::append(
+        &capture,
+        launch_id,
+        ProviderKind::Agy,
+        json!({"hookEventName": "SessionStart", "conversationId": PRIOR_SESSION}),
+        &[],
+        false,
+    )
+    .unwrap();
+
+    let facts = NativeResumeFacts {
+        agent_name: Some(agent_name),
+        managed_agent: Some("agy".into()),
+        session: None,
+    };
+    let plan = resume::unstarted_plan(&facts, None).unwrap();
+    assert_eq!(plan.argv, ["agy"]);
+    let context = NativeResumeContext {
+        root: Some(root.clone()),
+        session_name: Some("bus".into()),
+        config_root: root.join("herdr-config"),
+        project,
+        binary,
+    };
+
+    // Case A: load runs while SessionStart is still in spool; then coordinator
+    // consumes it and persists session_id into state.json before revalidate.
+    let extras_a = resume::load(&context, &facts, &plan).unwrap();
+    let saved_a = extras_a.session.as_ref().expect("recovered pending UUID");
+    assert_eq!(saved_a.session_ref.value, PRIOR_SESSION);
+    let plan_a = catalog::plan(&saved_a.source, &saved_a.agent, &saved_a.session_ref).unwrap();
+    assert_eq!(plan_a.argv, ["agy", "--conversation", PRIOR_SESSION]);
+
+    for (path, _) in spool::records(&capture).unwrap() {
+        std::fs::remove_file(path).unwrap();
+    }
+    state
+        .set_agent_runtime_identity(
+            agent,
+            AgentRuntimeIdentity {
+                launch_id: Some(launch_id.into()),
+                terminal_id: Some("new-terminal".into()),
+                pane_id: Some("w1:p1".into()),
+                session_id: Some(PRIOR_SESSION.into()),
+            },
+        )
+        .unwrap();
+    JsonStore::new(root.join("state.json"))
+        .save(&state)
+        .unwrap();
+
+    resume::revalidate(
+        &context,
+        &facts,
+        &plan,
+        extras_a.session.as_ref(),
+        extras_a.discard_session.as_deref(),
+        extras_a.claude_evidence_stamp,
+        &extras_a.env,
+    )
+    .unwrap();
+
+    // Case B: load runs AFTER coordinator already consumed SessionStart into state.json.
+    let extras_b = resume::load(&context, &facts, &plan).unwrap();
+    assert_eq!(extras_b.session, extras_a.session);
+    resume::revalidate(
+        &context,
+        &facts,
+        &plan,
+        extras_b.session.as_ref(),
+        extras_b.discard_session.as_deref(),
+        extras_b.claude_evidence_stamp,
+        &extras_b.env,
+    )
+    .unwrap();
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 // Catch bypass injection missing from either preparation or resume, duplicate
 // aliases, and generated flags accidentally becoming durable user options.
 #[test]

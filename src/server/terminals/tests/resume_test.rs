@@ -1728,3 +1728,54 @@ async fn magpie_outage_preserves_the_verified_session_for_native_failure_project
     assert!(!info.interactive_ready);
     assert!(prepare_native_resume_for_test(&plan).is_err());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pending_resume_terminal_ignores_retired_session_report_until_launch() {
+    use crate::agents::AgentKind;
+    use crate::protocol::api::schema::{Method, PaneReportAgentSessionParams, Request};
+
+    const PRIOR_SESSION: &str = "33333333-1234-4567-89ab-333333333333";
+
+    let mut app = test_app();
+    let workspace = crate::server::workspaces::Workspace::test_new("agy-reverse");
+    let pane = workspace.tabs[0].root_pane;
+    let terminal_id = workspace.terminal_id(pane).unwrap().clone();
+    app.state.workspaces = vec![workspace];
+    app.state.active = Some(0);
+    app.state.ensure_test_terminals();
+    let plan = super::unstarted_restore_plan(Some("bus-r0-a3"), Some(AgentKind::Antigravity), None)
+        .unwrap();
+    assert_eq!(plan.argv, ["agy"]);
+    {
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.restore_managed_agent("bus-r0-a3".into(), AgentKind::Antigravity);
+        terminal.pending_agent_resume_plan = Some(plan.clone());
+    }
+
+    let facts_before = super::terminal_resume_facts(&app.state.terminals[&terminal_id]);
+    assert!(facts_before.session.is_none());
+
+    let pane_id = app.public_pane_id(0, pane).unwrap();
+    let report_resp = app.handle_api_request(Request {
+        id: "late-session-report".into(),
+        method: Method::PaneReportAgentSession(PaneReportAgentSessionParams {
+            pane_id,
+            source: "herdr:agy".into(),
+            agent: "agy".into(),
+            seq: Some(1),
+            agent_session_id: Some(PRIOR_SESSION.into()),
+            agent_session_path: None,
+            session_start_source: Some("startup".into()),
+            reporter: Vec::new(),
+        }),
+    });
+    assert!(report_resp.contains("\"type\":\"ok\""), "{report_resp}");
+
+    let facts_after = super::terminal_resume_facts(&app.state.terminals[&terminal_id]);
+    assert_eq!(facts_after, facts_before);
+    assert_eq!(
+        app.state.terminals[&terminal_id].pending_agent_resume_plan,
+        Some(plan)
+    );
+}

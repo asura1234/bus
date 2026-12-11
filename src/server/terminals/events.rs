@@ -234,6 +234,12 @@ impl AppState {
                 reporter,
             } => self
                 .update_terminal_state(pane_id, |terminal| {
+                    // A terminal waiting on a deferred native resume has not spawned its
+                    // replacement process yet; a retired callback must not mutate its
+                    // saved session identity before `start_prepared_agent_resume` runs.
+                    if terminal.pending_agent_resume_plan.is_some() {
+                        return None;
+                    }
                     terminal.set_agent_session_ref_for_session_start(
                         source,
                         agent_label,

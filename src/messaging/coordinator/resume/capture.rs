@@ -207,17 +207,17 @@ fn verified_owner<'a>(
             .flatten()
             .cloned();
     if facts.session.is_none()
-        && agent.runtime_identity.session_id.is_some()
-        && discard_session.is_none()
-    {
-        return Err("Bus resume cannot discard a saved provider conversation".into());
-    }
-    if facts.session.is_none()
         && corrected.is_none()
         && agent.provider == crate::messaging::model::Provider::Agy
-        && agent.runtime_identity.session_id.is_none()
     {
         corrected = ownership::pending_agy_session(state, agent, &hooks)?;
+    }
+    if facts.session.is_none()
+        && agent.runtime_identity.session_id.is_some()
+        && discard_session.is_none()
+        && corrected.is_none()
+    {
+        return Err("Bus resume cannot discard a saved provider conversation".into());
     }
     Ok(CapturedOwner {
         agent,

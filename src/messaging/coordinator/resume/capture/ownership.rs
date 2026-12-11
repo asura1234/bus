@@ -53,7 +53,8 @@ pub(super) fn unstarted_owner<'a>(
             && facts.managed_agent.as_deref()
                 == Some(identity::provider_kind(agent.provider).label())
             && (super::super::is_unstarted(state, agent)
-                || super::super::claude_startup_only(state, agent))
+                || super::super::claude_startup_only(state, agent)
+                || super::super::agy_bootstrap_bound(state, agent))
     });
     let agent = owners.next().ok_or_else(|| {
         missing_owner_reason(
@@ -81,10 +82,11 @@ pub(super) fn has_claude_conversation(spool: &Path, session: &str) -> bool {
     pending_turn || claude_code::resume::has_transcript(session)
 }
 
-/// Inspect durable callback evidence for a sessionless AGY launch whose first
-/// `SessionStart` (or turn hook) landed in the spool before Bus exited. When
-/// exactly one verified conversation UUID belongs to this launch and no other
-/// Bus agent owns it, resume that conversation instead of launching bare `agy`.
+/// Inspect durable callback evidence (and any already-bound bootstrap session
+/// in `state.json`) for an AGY launch whose terminal snapshot still holds a
+/// bare unstarted plan. When exactly one verified conversation UUID belongs to
+/// this launch and no other Bus agent owns it, resume that conversation instead
+/// of launching bare `agy`.
 pub(super) fn pending_agy_session(
     state: &BusState,
     agent: &RoomAgent,
@@ -95,7 +97,12 @@ pub(super) fn pending_agy_session(
         resume::catalog::{AgentSessionRef, PersistedAgentSession},
     };
 
-    let mut found: Option<String> = None;
+    let mut found: Option<String> = agent
+        .runtime_identity
+        .session_id
+        .as_deref()
+        .filter(|id| launch::is_session_uuid(id))
+        .map(str::to_owned);
     let records = callbacks::evidence_records(&hooks.spool)
         .map_err(|_| "Bus resume AGY callback evidence is unavailable")?;
     for record in records {
