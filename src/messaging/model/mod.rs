@@ -2,6 +2,7 @@
 mod agent_names;
 mod agent_startup;
 mod agents;
+mod archive_indexes;
 mod attention;
 mod bots;
 mod callbacks;

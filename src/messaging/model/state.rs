@@ -75,6 +75,11 @@ pub(crate) struct BusState {
     /// `state.json`; shared so cloning the state does not copy them.
     #[serde(skip)]
     pub(super) history: Arc<History>,
+    /// In-memory rooms whose archived worker outcomes have already been
+    /// reconciled while staffed with a live orchestrator (cleared on reload so
+    /// legacy upgrades backfill once per room).
+    #[serde(skip)]
+    pub(super) reconciled_archive_rooms: BTreeSet<RoomId>,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -210,6 +215,7 @@ impl BusState {
             attention_delivery: super::AttentionDelivery::default(),
             feishu: super::feishu::FeishuState::default(),
             history: Arc::default(),
+            reconciled_archive_rooms: BTreeSet::new(),
         }
     }
 

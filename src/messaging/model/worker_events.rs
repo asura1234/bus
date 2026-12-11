@@ -92,16 +92,31 @@ impl BusState {
     }
 
     /// Reconcile retained outcomes before archive or delivery. First upgrade
-    /// deliberately backfills retained outcomes rather than guessing them seen.
+    /// or newly staffed rooms backfill retained archived outcomes once per room
+    /// without repeatedly rescanning archived history on steady-state passes.
     pub(crate) fn retain_worker_outcomes(&mut self, now_ms: u64) -> bool {
-        let include_archived_backfill = self.worker_events.is_empty();
-        let archived_backfill = include_archived_backfill
-            .then(|| {
-                self.history
-                    .abandoned_no_reply_since(self.routing_before_ms)
+        let staffed_rooms: Vec<RoomId> = self
+            .rooms
+            .values()
+            .filter(|room| {
+                room.kind == RoomKind::Work
+                    && !room.deletion_pending
+                    && self
+                        .orchestrator_of(room.id)
+                        .is_some_and(|orch| !orch.deletion_pending)
             })
+            .map(|room| room.id)
+            .collect();
+        self.reconciled_archive_rooms
+            .retain(|room| staffed_rooms.contains(room));
+        let newly_staffed: Vec<RoomId> = staffed_rooms
             .into_iter()
-            .flatten();
+            .filter(|room| !self.reconciled_archive_rooms.contains(room))
+            .collect();
+        let archived_backfill = newly_staffed.iter().flat_map(|room| {
+            self.history
+                .abandoned_outcomes_in_room(*room, self.routing_before_ms)
+        });
         let requests: Vec<_> = self
             .live_requests()
             .chain(archived_backfill)
@@ -126,6 +141,7 @@ impl BusState {
             })
             .cloned()
             .collect();
+        self.reconciled_archive_rooms.extend(newly_staffed);
         let before = self.worker_events.len();
         for request in requests {
             // Whoever interrupted or deleted the agent ended these requests on purpose;
@@ -260,11 +276,20 @@ impl BusState {
         let at = request
             .completed_at_ms
             .unwrap_or(request.prompt.submitted_at_ms);
-        if self.live_requests().any(|other| {
+        let superseded_live = self.live_requests().any(|other| {
             other.agent_id == request.agent_id
                 && other.id != request.id
                 && other.prompt.submitted_at_ms >= at
-        }) {
+        });
+        let superseded_archived =
+            self.history
+                .agent_summary(request.agent_id)
+                .is_some_and(|summary| {
+                    summary.max_submitted_at_ms >= at
+                        && (summary.max_submitted_at_ms > request.prompt.submitted_at_ms
+                            || summary.last_request != Some(request.id))
+                });
+        if superseded_live || superseded_archived {
             "superseded".to_owned()
         } else {
             "idle".to_owned()
