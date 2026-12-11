@@ -36,7 +36,7 @@ impl Worker {
     ) -> Result<(), String> {
         let pending: Vec<_> = self
             .state
-            .requests()
+            .live_requests()
             .filter(|request| {
                 request.phase == RequestPhase::Queued && request.send_interrupt.is_some()
             })

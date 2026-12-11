@@ -20,6 +20,9 @@ pub(super) fn new_message_should_ring(previous: &BusState, next: &BusState) -> b
 /// only each room's latest, because the developer may send right after an agent
 /// within one snapshot interval.
 pub(super) fn ringing_room(previous: &BusState, next: &BusState) -> Option<RoomId> {
+    if !next.rooms().any(Room::sound_enabled) {
+        return None;
+    }
     let rings = |room: RoomId| next.room(room).is_some_and(Room::sound_enabled);
     let new_reply = next
         .rooms()
@@ -38,7 +41,7 @@ pub(super) fn ringing_room(previous: &BusState, next: &BusState) -> Option<RoomI
         return new_reply;
     }
     let known: BTreeSet<PromptId> = previous
-        .requests()
+        .live_requests()
         .map(|request| request.prompt.id)
         .chain(
             previous
@@ -48,26 +51,47 @@ pub(super) fn ringing_room(previous: &BusState, next: &BusState) -> Option<RoomI
         .chain(
             previous
                 .rooms()
-                .flat_map(|room| previous.notices(room.id).map(|prompt| prompt.id)),
+                .flat_map(|room| previous.live_notices(room.id).map(|prompt| prompt.id)),
         )
         .collect();
-    next.requests()
+    let is_new_ring = |(room, prompt): &(RoomId, &crate::messaging::model::Prompt)| {
+        prompt.author != Author::Developer
+            && rings(*room)
+            && !known.contains(&prompt.id)
+            && !previous.has_notice(*room, prompt.id)
+            && !previous.has_prompt_in_requests(prompt.id)
+            && !next.stale_dialog_notice(*room, prompt)
+    };
+    if let Some((room, _)) = next
+        .live_requests()
         .map(|request| (request.room_id, &request.prompt))
         .chain(
             next.rooms()
                 .filter_map(|room| room.latest_prompt.as_ref().map(|prompt| (room.id, prompt))),
         )
-        .chain(
-            next.rooms()
-                .flat_map(|room| next.notices(room.id).map(move |prompt| (room.id, prompt))),
-        )
-        .find(|(room, prompt)| {
-            prompt.author != Author::Developer
-                && !known.contains(&prompt.id)
-                && rings(*room)
-                && !next.stale_dialog_notice(*room, prompt)
-        })
-        .map(|(room, _)| room)
+        .chain(next.rooms().flat_map(|room| {
+            next.live_notices(room.id)
+                .map(move |prompt| (room.id, prompt))
+        }))
+        .find(is_new_ring)
+    {
+        return Some(room);
+    }
+    if !std::sync::Arc::ptr_eq(previous.history(), next.history()) {
+        let archived_requests = next
+            .history()
+            .newly_archived_requests_since(previous.history());
+        let archived_notices = next
+            .history()
+            .newly_archived_notices_since(previous.history());
+        return archived_requests
+            .into_iter()
+            .map(|request| (request.room_id, &request.prompt))
+            .chain(archived_notices)
+            .find(is_new_ring)
+            .map(|(room, _)| room);
+    }
+    None
 }
 
 /// Rate-limits dings: silent during the startup grace, then one per burst.

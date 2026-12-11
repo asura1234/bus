@@ -30,7 +30,6 @@ use exchange::timestamp;
 use markdown::MarkdownBlock;
 use ratatui::style::Style;
 pub(super) use search::SearchAnchor;
-pub(super) use source::visible_request;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;

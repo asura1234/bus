@@ -10,6 +10,31 @@ use {
     crate::messaging::model::RoomAgent,
 };
 
+/// Ephemeral per-process cache of rooms whose archived worker outcomes have
+/// already been reconciled while staffed, plus any temporarily restart-suppressed
+/// request IDs ordered by `(retry_after_ms, request_id)` for O(1) pre-deadline checks.
+/// Always compares equal so it never perturbs `BusState` equality.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ReconciledArchiveRooms {
+    pub(super) rooms: Arc<BTreeSet<RoomId>>,
+    pub(super) restart_deferred: Arc<BTreeSet<(u64, RequestId)>>,
+}
+
+impl PartialEq for ReconciledArchiveRooms {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ReconciledArchiveRooms {}
+
+impl ReconciledArchiveRooms {
+    pub(super) fn absorb(&mut self, other: &Self) {
+        self.rooms = Arc::clone(&other.rooms);
+        self.restart_deferred = Arc::clone(&other.restart_deferred);
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct BusState {
     pub(super) next_id: u64,
@@ -75,6 +100,11 @@ pub(crate) struct BusState {
     /// `state.json`; shared so cloning the state does not copy them.
     #[serde(skip)]
     pub(super) history: Arc<History>,
+    /// In-memory rooms whose archived worker outcomes have already been
+    /// reconciled while staffed with a live orchestrator (cleared on reload so
+    /// legacy upgrades backfill once per room).
+    #[serde(skip)]
+    pub(super) reconciled_archive_rooms: ReconciledArchiveRooms,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -210,6 +240,7 @@ impl BusState {
             attention_delivery: super::AttentionDelivery::default(),
             feishu: super::feishu::FeishuState::default(),
             history: Arc::default(),
+            reconciled_archive_rooms: ReconciledArchiveRooms::default(),
         }
     }
 
@@ -257,8 +288,16 @@ impl BusState {
         self.requests.get(&id).or_else(|| self.history.request(id))
     }
 
+    /// Live requests only (excludes permanent `history.jsonl` archive).
+    pub(crate) fn live_requests(&self) -> impl DoubleEndedIterator<Item = &Request> {
+        self.requests.values()
+    }
+
     /// Live and archived requests, in id order.
-    pub(crate) fn requests(&self) -> impl Iterator<Item = &Request> {
+    ///
+    /// Prefer `live_requests()`, `unsettled_requests()`, `recent_room_requests()`,
+    /// or `requests_for_message()` on UI and coordinator hot paths.
+    pub(crate) fn all_requests_including_archive(&self) -> impl Iterator<Item = &Request> {
         MergeById {
             newest_first: false,
             live: self.requests.values().peekable(),
@@ -299,8 +338,21 @@ impl BusState {
         }
     }
 
+    /// Live notices for `room` only (excludes permanent `history.jsonl` archive).
+    pub(crate) fn live_notices(&self, room: RoomId) -> impl DoubleEndedIterator<Item = &Prompt> {
+        self.rooms
+            .get(&room)
+            .into_iter()
+            .flat_map(|room| room.notices.iter())
+    }
+
     /// A room's archived then live notices, in id order.
-    pub(crate) fn notices(&self, room: RoomId) -> impl DoubleEndedIterator<Item = &Prompt> {
+    ///
+    /// Prefer `live_notices()` on UI and coordinator hot paths.
+    pub(crate) fn all_notices_including_archive(
+        &self,
+        room: RoomId,
+    ) -> impl DoubleEndedIterator<Item = &Prompt> {
         self.history.room_notices(room).chain(
             self.rooms
                 .get(&room)
@@ -309,8 +361,148 @@ impl BusState {
         )
     }
 
+    /// Whether `room` has a live or archived notice with `id`.
+    pub(crate) fn has_notice(&self, room: RoomId, id: PromptId) -> bool {
+        self.rooms.get(&room).is_some_and(|room| {
+            room.notices
+                .binary_search_by_key(&id, |notice| notice.id)
+                .is_ok()
+        }) || self
+            .history
+            .notices
+            .get(&room)
+            .is_some_and(|notices| notices.contains_key(&id))
+    }
+
+    /// Whether `id` appears as the prompt of any live or archived request.
+    pub(crate) fn has_prompt_in_requests(&self, id: PromptId) -> bool {
+        self.requests_for_message(id).next().is_some()
+    }
+
+    /// Live and archived requests bound to an attested `(agent, launch, session, turn)`.
+    pub(crate) fn attested_turn_requests(
+        &self,
+        agent: AgentId,
+        launch: &str,
+        session: &Option<String>,
+        turn: &str,
+    ) -> Vec<&Request> {
+        let mut matches: Vec<&Request> = self
+            .live_requests()
+            .filter(|request| {
+                request.agent_id == agent
+                    && request.trusted_start_bound
+                    && request.expected_launch_id.as_deref() == Some(launch)
+                    && request.provider_session_id == *session
+                    && request.provider_turn_id.as_deref() == Some(turn)
+            })
+            .chain(
+                self.history
+                    .attested_turn_requests(agent, launch, session, turn),
+            )
+            .collect();
+        matches.sort_by_key(|request| request.id);
+        matches.dedup_by_key(|request| request.id);
+        matches
+    }
+
+    /// Distinct visible prompts for `room` (live + archived), newest first, skipping
+    /// hidden routing envelopes via the archived visible-prompt index.
+    pub(crate) fn recent_visible_room_prompts(
+        &self,
+        room: RoomId,
+        limit: Option<usize>,
+    ) -> Vec<&Prompt> {
+        let mut live_prompts: BTreeMap<PromptId, &Prompt> = BTreeMap::new();
+        for request in self.requests.recent_room(room, u64::MAX) {
+            if request.visible_in_history() {
+                live_prompts
+                    .entry(request.prompt.id)
+                    .or_insert(&request.prompt);
+            }
+        }
+        let mut live_iter = live_prompts.into_values().rev().peekable();
+        let mut archived_iter = self.history.recent_visible_room_prompts(room).peekable();
+        let mut out = Vec::new();
+        let mut last_id = None;
+        loop {
+            if limit.is_some_and(|cap| out.len() >= cap) {
+                break;
+            }
+            let next = match (live_iter.peek(), archived_iter.peek()) {
+                (Some(live), Some(archived)) if archived.id > live.id => archived_iter.next(),
+                (Some(_), _) => live_iter.next(),
+                (None, _) => archived_iter.next(),
+            };
+            let Some(prompt) = next else { break };
+            if last_id != Some(prompt.id) {
+                last_id = Some(prompt.id);
+                out.push(prompt);
+            }
+        }
+        out
+    }
+
+    /// Copies ephemeral archive-reconciliation progress from `other` into `self`
+    /// without mutating durable state or bumping revisions.
+    pub(crate) fn retain_reconciliation_cache(&mut self, other: &Self) {
+        self.reconciled_archive_rooms
+            .absorb(&other.reconciled_archive_rooms);
+    }
+
+    /// O(1) signature of `room`'s prompt-recall sources (live + archived prompts,
+    /// latest notice, and room latest_prompt) so Ctrl+T search caching ignores
+    /// unrelated draft-only snapshot bumps while refreshing on any new prompt.
+    pub(crate) fn room_prompt_cache_version(
+        &self,
+        room: RoomId,
+    ) -> (
+        usize,
+        Option<RequestId>,
+        usize,
+        Option<PromptId>,
+        Option<PromptId>,
+        Option<PromptId>,
+    ) {
+        let live_count = self.requests.room_count(room);
+        let live_last = self.requests.room_last_request_id(room);
+        let (archived_count, archived_last) = self.history.visible_room_prompt_summary(room);
+        let latest_prompt = self
+            .rooms
+            .get(&room)
+            .and_then(|r| r.latest_prompt.as_ref().map(|p| p.id));
+        let latest_notice = self
+            .rooms
+            .get(&room)
+            .and_then(|r| r.notices.last().map(|p| p.id))
+            .or_else(|| {
+                self.history
+                    .notices
+                    .get(&room)
+                    .and_then(|map| map.last_key_value().map(|(id, _)| *id))
+            });
+        (
+            live_count,
+            live_last,
+            archived_count,
+            archived_last,
+            latest_prompt,
+            latest_notice,
+        )
+    }
+
     pub(crate) fn history(&self) -> &Arc<History> {
         &self.history
+    }
+
+    #[cfg(test)]
+    pub(crate) fn requests(&self) -> impl Iterator<Item = &Request> {
+        self.all_requests_including_archive()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notices(&self, room: RoomId) -> impl DoubleEndedIterator<Item = &Prompt> {
+        self.all_notices_including_archive(room)
     }
 
     /// Settles `id` with `reply` for tests that still store an explicit answer.

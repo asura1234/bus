@@ -1,13 +1,44 @@
 //! Prompt recall and history-search navigation.
-use super::super::{editor::Editor, BusUi, HistorySearch};
-use crate::messaging::model::RoomId;
+use super::super::{editor::Editor, BusUi};
+use crate::messaging::model::{PromptId, RequestId, RoomId};
 use crossterm::event::{KeyCode, KeyModifiers};
+
+const MAX_RECALL_PROMPTS: usize = 200;
+
+pub(in crate::client::rooms) type SearchCacheKey = (
+    RoomId,
+    (
+        usize,
+        Option<RequestId>,
+        usize,
+        Option<PromptId>,
+        Option<PromptId>,
+        Option<PromptId>,
+    ),
+    usize,
+    String,
+);
+
+#[derive(Clone, Debug)]
+pub(in crate::client::rooms) struct HistorySearch {
+    pub query: String,
+    pub selected: usize,
+    pub live_draft: String,
+    /// Cached match list keyed by `(room, room_prompt_cache_version, recall_len, query)`
+    /// so repaints and draft-only snapshot bumps never rescan room history.
+    pub cache_key: Option<SearchCacheKey>,
+    pub matches: Vec<String>,
+}
 
 impl BusUi {
     /// Recall entries oldest first. Local drafts (sent or archived with Esc
-    /// Esc) and persisted prompts merge by time, so an archived edit of a
+    /// Esc) and recent persisted prompts merge by time, so an archived edit of a
     /// sent prompt is newer than that prompt and comes back on the first Up.
-    pub(super) fn history_entries(&self, room: RoomId) -> Vec<String> {
+    pub(in crate::client::rooms) fn history_entries(&self, room: RoomId) -> Vec<String> {
+        self.room_prompt_entries(room, Some(MAX_RECALL_PROMPTS))
+    }
+
+    fn room_prompt_entries(&self, room: RoomId, limit: Option<usize>) -> Vec<String> {
         let state = &self.snapshot.state;
         let mut stamped: Vec<(u64, &str)> = self
             .locals
@@ -16,25 +47,25 @@ impl BusUi {
             .flat_map(|local| &local.recall)
             .map(|recalled| (recalled.at_ms, recalled.text.as_str()))
             .collect();
-        let prompts = state
-            .requests()
-            .filter(|request| {
-                request.room_id == room && super::super::history::visible_request(request)
-            })
-            .map(|request| &request.prompt);
-        stamped.extend(prompts.map(|prompt| (prompt.submitted_at_ms, prompt.text.as_str())));
+        for prompt in state.recent_visible_room_prompts(room, limit) {
+            stamped.push((prompt.submitted_at_ms, prompt.text.as_str()));
+        }
         // Only a durable notice can supply the latest non-request recall entry.
         // The obsolete latest-only cache cannot recreate a hidden diagnostic.
         let latest = state
             .room(room)
             .and_then(|room| room.latest_prompt.as_ref())
             .map(|prompt| prompt.id);
-        stamped.extend(
-            state
-                .notices(room)
-                .filter(|prompt| Some(prompt.id) == latest)
-                .map(|prompt| (prompt.submitted_at_ms, prompt.text.as_str())),
-        );
+        if let Some(latest_id) = latest {
+            if let Some(prompt) = state
+                .all_notices_including_archive(room)
+                .rev()
+                .take_while(|prompt| prompt.id >= latest_id)
+                .find(|prompt| prompt.id == latest_id)
+            {
+                stamped.push((prompt.submitted_at_ms, prompt.text.as_str()));
+            }
+        }
         // Stable, so same-millisecond entries keep local-before-persisted order.
         stamped.sort_by_key(|(at_ms, _)| *at_ms);
         // Each text once, at its newest position: Up walks distinct prompts.
@@ -126,6 +157,8 @@ impl BusUi {
                     query: String::new(),
                     selected: 0,
                     live_draft,
+                    cache_key: None,
+                    matches: Vec::new(),
                 });
             }
             Some(search) => search.selected = search.selected.saturating_add(1),
@@ -139,26 +172,53 @@ impl BusUi {
         query: &str,
     ) -> Vec<String> {
         let query = query.to_lowercase();
-        self.history_entries(room)
+        self.room_prompt_entries(room, None)
             .into_iter()
             .rev()
             .filter(|text| query.is_empty() || text.to_lowercase().contains(&query))
             .collect()
     }
 
-    pub(super) fn apply_search(&mut self, room: RoomId) {
-        let Some(search) = &self.history_search else {
+    pub(super) fn search_cache_key(&self, room: RoomId, query: &str) -> SearchCacheKey {
+        let recall_len = self.locals.get(&room).map_or(0, |local| local.recall.len());
+        (
+            room,
+            self.snapshot.state.room_prompt_cache_version(room),
+            recall_len,
+            query.to_owned(),
+        )
+    }
+
+    pub(in crate::client::rooms) fn refresh_history_search_cache(&mut self, room: RoomId) {
+        let Some((query, cached)) = self
+            .history_search
+            .as_ref()
+            .map(|search| (search.query.clone(), search.cache_key.clone()))
+        else {
             return;
         };
-        let matches = self.filtered_history(room, &search.query);
-        if matches.is_empty() {
+        let key = self.search_cache_key(room, &query);
+        if cached.as_ref() == Some(&key) {
             return;
         }
-        let selected = search.selected % matches.len();
-        let text = matches[selected].clone();
+        let matches = self.filtered_history(room, &query);
         if let Some(search) = &mut self.history_search {
-            search.selected = selected;
+            search.matches = matches;
+            search.cache_key = Some(key);
         }
+    }
+
+    pub(super) fn apply_search(&mut self, room: RoomId) {
+        self.refresh_history_search_cache(room);
+        let Some(search) = &mut self.history_search else {
+            return;
+        };
+        if search.matches.is_empty() {
+            return;
+        }
+        let selected = search.selected % search.matches.len();
+        let text = search.matches[selected].clone();
+        search.selected = selected;
         if let Some(local) = self.locals.get_mut(&room) {
             local.text = Editor::new(text);
             local.history_index = None;

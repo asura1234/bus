@@ -63,7 +63,7 @@ impl BusState {
     /// Codex Stop without task metadata). Keep the original outcome immutable
     /// and route changed text as a follow-up, under the same attested turn.
     pub(crate) fn late_worker_request(&self, callback: &ProviderCallback) -> Option<&Request> {
-        self.requests().find(|r| {
+        self.live_requests().find(|r| {
             // Coalesced and steered members share the lead's submission and
             // final. The member proves who awaits the answer; the lead proves
             // which provider turn owns it, including its callback boundary.
@@ -92,10 +92,64 @@ impl BusState {
     }
 
     /// Reconcile retained outcomes before archive or delivery. First upgrade
-    /// deliberately backfills retained outcomes rather than guessing them seen.
+    /// or newly staffed rooms backfill retained archived outcomes once per room
+    /// without repeatedly rescanning archived history on steady-state passes.
     pub(crate) fn retain_worker_outcomes(&mut self, now_ms: u64) -> bool {
+        let staffed_rooms: Vec<RoomId> = self
+            .rooms
+            .values()
+            .filter(|room| {
+                room.kind == RoomKind::Work
+                    && !room.deletion_pending
+                    && self
+                        .orchestrator_of(room.id)
+                        .is_some_and(|orch| !orch.deletion_pending)
+            })
+            .map(|room| room.id)
+            .collect();
+        if self
+            .reconciled_archive_rooms
+            .rooms
+            .iter()
+            .any(|room| !staffed_rooms.contains(room))
+        {
+            std::sync::Arc::make_mut(&mut self.reconciled_archive_rooms.rooms)
+                .retain(|room| staffed_rooms.contains(room));
+        }
+        let newly_staffed: Vec<RoomId> = staffed_rooms
+            .into_iter()
+            .filter(|room| !self.reconciled_archive_rooms.rooms.contains(room))
+            .collect();
+        let mut due_deferred = Vec::new();
+        if self
+            .reconciled_archive_rooms
+            .restart_deferred
+            .first()
+            .is_some_and(|(retry_after, _)| now_ms > *retry_after)
+        {
+            let deferred =
+                std::sync::Arc::make_mut(&mut self.reconciled_archive_rooms.restart_deferred);
+            while deferred
+                .first()
+                .is_some_and(|(retry_after, _)| now_ms > *retry_after)
+            {
+                if let Some((_, id)) = deferred.pop_first() {
+                    due_deferred.push(id);
+                }
+            }
+        }
+        let archived_backfill = newly_staffed.iter().flat_map(|room| {
+            self.history
+                .abandoned_outcomes_in_room(*room, self.routing_before_ms)
+        });
+        let due_archived = due_deferred
+            .iter()
+            .filter(|id| !self.requests.contains_key(id))
+            .filter_map(|id| self.history.request(*id));
         let requests: Vec<_> = self
-            .requests()
+            .live_requests()
+            .chain(archived_backfill)
+            .chain(due_archived)
             .filter(|r| !retired_automation(r))
             // A cancelled reply wake is not an unanswered request to this worker.
             .filter(|r| !(r.bus_generated && matches!(r.prompt.author, Author::Agent(_))))
@@ -117,6 +171,10 @@ impl BusState {
             })
             .cloned()
             .collect();
+        if !newly_staffed.is_empty() {
+            std::sync::Arc::make_mut(&mut self.reconciled_archive_rooms.rooms)
+                .extend(newly_staffed);
+        }
         let before = self.worker_events.len();
         for request in requests {
             // Whoever interrupted or deleted the agent ended these requests on purpose;
@@ -127,6 +185,22 @@ impl BusState {
             ) || self
                 .agent(request.agent_id)
                 .is_none_or(|a| a.deletion_pending);
+            if request.phase == RequestPhase::Abandoned
+                && !expected_end
+                && !self.posted_class(&request, "ended")
+                && self.named_abandon_reason(&request) == "reply_not_captured"
+            {
+                if let Some(until) = self.restart_coverage_until(&request, now_ms) {
+                    let group = reply_key(&request);
+                    let target = if self.request(group).is_some() {
+                        group
+                    } else {
+                        request.id
+                    };
+                    std::sync::Arc::make_mut(&mut self.reconciled_archive_rooms.restart_deferred)
+                        .insert((until, target));
+                }
+            }
             let outcome = self.outcome_to_post(&request, now_ms, expected_end);
             if let Some((class, reason)) = outcome {
                 let idle = request.turn_ended_at_ms.map_or("", |_| "; went idle");
@@ -172,16 +246,27 @@ impl BusState {
                 })
             })
             .collect();
-        let drop_keys: Vec<(String, Option<RequestId>)> = pending
+        let drop_keys: Vec<(String, RequestId, Option<RequestId>)> = pending
             .into_iter()
             .filter(|(_, group, notice)| self.quiet_outcome_now_suppressed(*group, *notice, now_ms))
-            .map(|(key, _, notice)| (key, notice))
             .collect();
         let changed = !drop_keys.is_empty();
         let mut notices = std::collections::BTreeSet::new();
-        for (key, notice) in drop_keys {
+        for (key, group, notice) in drop_keys {
             self.worker_events.remove(&key);
             notices.extend(notice);
+            // If an undelivered `reply_not_captured` outcome was withdrawn due
+            // to an active restart grace window, schedule its archived source
+            // for re-evaluation once the grace expires.
+            if let Some(request) = self.request(group).filter(|r| {
+                r.phase == RequestPhase::Abandoned
+                    && self.named_abandon_reason(r) == "reply_not_captured"
+            }) {
+                if let Some(until) = self.restart_coverage_until(request, now_ms) {
+                    std::sync::Arc::make_mut(&mut self.reconciled_archive_rooms.restart_deferred)
+                        .insert((until, group));
+                }
+            }
         }
         self.refresh_withdrawn(notices, now_ms)?;
         Ok(changed)
@@ -251,11 +336,20 @@ impl BusState {
         let at = request
             .completed_at_ms
             .unwrap_or(request.prompt.submitted_at_ms);
-        if self.requests().any(|other| {
+        let superseded_live = self.live_requests().any(|other| {
             other.agent_id == request.agent_id
                 && other.id != request.id
                 && other.prompt.submitted_at_ms >= at
-        }) {
+        });
+        let superseded_archived =
+            self.history
+                .agent_summary(request.agent_id)
+                .is_some_and(|summary| {
+                    summary.max_submitted_at_ms >= at
+                        && (summary.max_submitted_at_ms > request.prompt.submitted_at_ms
+                            || summary.last_request != Some(request.id))
+                });
+        if superseded_live || superseded_archived {
             "superseded".to_owned()
         } else {
             "idle".to_owned()
@@ -295,7 +389,7 @@ impl BusState {
             return;
         }
         let requests: Vec<_> = self
-            .requests()
+            .live_requests()
             .filter(|r| {
                 r.agent_id == worker && !r.settled() && self.reply_orchestrator(r).is_some()
             })
@@ -331,7 +425,7 @@ impl BusState {
         // behind the notification payload limit.
         let mut groups = std::collections::BTreeMap::<_, Vec<&Request>>::new();
         for member in self
-            .requests()
+            .live_requests()
             .filter(|r| reply_key(r) == reply_key(request))
         {
             if member.steered && member.phase == RequestPhase::Abandoned && member.reply().is_none()
@@ -437,14 +531,14 @@ impl BusState {
 
     pub(super) fn prune_worker_events(&mut self, now_ms: u64) -> bool {
         let groups: std::collections::BTreeSet<_> = self
-            .requests()
+            .all_requests_including_archive()
             .filter(|r| self.routing_source(r))
             .map(reply_key)
             .collect();
         let messages: std::collections::BTreeSet<_> = self
             .rooms()
             .flat_map(|room| {
-                self.notices(room.id)
+                self.all_notices_including_archive(room.id)
                     .filter(|p| p.submitted_at_ms >= self.routing_before_ms)
                     .map(|p| p.id)
             })

@@ -37,7 +37,7 @@ impl RequestNotices {
 
     pub(super) fn seed(state: &BusState) -> BTreeMap<RequestId, Self> {
         state
-            .requests()
+            .live_requests()
             .filter_map(|request| Self::from_request(request).map(|notice| (request.id, notice)))
             .collect()
     }
@@ -51,39 +51,33 @@ impl RequestNotices {
 impl BusUi {
     /// Durable request diagnostics must not borrow the agent's latest error:
     /// an intervening failure or an archived request still owns its cause.
-    pub(super) fn sync_request_notices(&mut self) {
-        let mut observed = BTreeMap::new();
-        for request in self.snapshot.state.requests() {
+    /// Archived requests are immutable and were already observed while live or at
+    /// seed time; only requests that moved into the archive since `previous`
+    /// need a delta check when `history` changed.
+    pub(super) fn sync_request_notices(&mut self, previous: &BusState) {
+        let mut live_ids = std::collections::BTreeSet::new();
+        for request in self.snapshot.state.live_requests() {
             let Some(current) = RequestNotices::from_request(request) else {
+                self.observed_request_notices.remove(&request.id);
                 continue;
             };
-            if self.observed_request_notices.get(&request.id) != Some(&current) {
-                let _report = crate::utils::error_pipe::suppress(request.is_error_report());
-                if current.deliberate() {
-                    tracing::info!(
-                        event = "bus.request.closed",
-                        request_id = request.id.0,
-                        message_id = request.prompt.id.0,
-                        agent_id = request.agent_id.0,
-                        room_id = request.room_id.0,
-                        reason = current.reason.as_deref().unwrap_or(""),
-                        detail = current.detail.as_deref().unwrap_or(""),
-                    );
-                } else {
-                    tracing::warn!(
-                        event = "bus.request.failed",
-                        request_id = request.id.0,
-                        message_id = request.prompt.id.0,
-                        agent_id = request.agent_id.0,
-                        room_id = request.room_id.0,
-                        reason = current.reason.as_deref().unwrap_or(""),
-                        detail = current.detail.as_deref().unwrap_or(""),
-                    );
+            live_ids.insert(request.id);
+            record_request_notice(&mut self.observed_request_notices, request, current);
+        }
+        if !std::sync::Arc::ptr_eq(previous.history(), self.snapshot.state.history()) {
+            for request in self
+                .snapshot
+                .state
+                .history()
+                .newly_archived_requests_since(previous.history())
+            {
+                if let Some(current) = RequestNotices::from_request(request) {
+                    record_request_notice(&mut self.observed_request_notices, request, current);
                 }
             }
-            observed.insert(request.id, current);
         }
-        self.observed_request_notices = observed;
+        self.observed_request_notices
+            .retain(|id, _| live_ids.contains(id));
     }
 
     pub(super) fn record_command_failure(
@@ -252,6 +246,38 @@ impl BusUi {
             );
         }
         self.observed_snapshot_error = error.map(str::to_owned);
+    }
+}
+
+fn record_request_notice(
+    observed: &mut BTreeMap<RequestId, RequestNotices>,
+    request: &Request,
+    current: RequestNotices,
+) {
+    if observed.get(&request.id) != Some(&current) {
+        let _report = crate::utils::error_pipe::suppress(request.is_error_report());
+        if current.deliberate() {
+            tracing::info!(
+                event = "bus.request.closed",
+                request_id = request.id.0,
+                message_id = request.prompt.id.0,
+                agent_id = request.agent_id.0,
+                room_id = request.room_id.0,
+                reason = current.reason.as_deref().unwrap_or(""),
+                detail = current.detail.as_deref().unwrap_or(""),
+            );
+        } else {
+            tracing::warn!(
+                event = "bus.request.failed",
+                request_id = request.id.0,
+                message_id = request.prompt.id.0,
+                agent_id = request.agent_id.0,
+                room_id = request.room_id.0,
+                reason = current.reason.as_deref().unwrap_or(""),
+                detail = current.detail.as_deref().unwrap_or(""),
+            );
+        }
+        observed.insert(request.id, current);
     }
 }
 

@@ -150,7 +150,7 @@ impl Worker {
         if stamp_new_replies {
             let at_ms = io::now_ms();
             let new_replies: Vec<RequestId> = state
-                .requests()
+                .live_requests()
                 .filter(|request| {
                     request.completed_reply.is_some()
                         && self

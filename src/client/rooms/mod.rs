@@ -347,6 +347,9 @@ mod tests {
     #[path = "send_first_enter_test.rs"]
     mod send_first_enter_tests;
 
+    #[path = "scale_debounce_test.rs"]
+    mod scale_debounce_tests;
+
     include!("tests/composer_test.rs");
     include!("tests/forms_test.rs");
     include!("tests/disk_settings_test.rs");

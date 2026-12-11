@@ -2,7 +2,10 @@
 //! `state.json`. The coordinator appends them to `history.jsonl`; in memory they
 //! sit behind one `Arc`, so cloning the state for a save or a UI snapshot copies
 //! only the live part.
-use super::{AgentId, Author, PendingFinal, Prompt, PromptId, Request, RequestId, RoomId};
+use super::{
+    archive_indexes::{AgentHistorySummary, ArchiveIndexes},
+    AgentId, Author, PendingFinal, Prompt, PromptId, Request, RequestId, RoomId,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -15,6 +18,7 @@ pub(crate) const HISTORY_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub(crate) struct History {
     pub(super) requests: BTreeMap<RequestId, Arc<Request>>,
     request_rooms: BTreeMap<RoomId, BTreeSet<RequestId>>,
+    indexes: ArchiveIndexes,
     pub(super) groups: super::history_index::HistoryIndex,
     /// Derived at insert/load; request bodies remain shared. The archive is
     /// append-only except for an explicit restart `--clear-data`.
@@ -99,6 +103,61 @@ impl History {
             )
     }
 
+    /// Requests newly archived since `older`, in O(delta) via lineage + append
+    /// offset so out-of-order lower IDs are never missed and unchanged prefixes
+    /// are never rescanned.
+    pub(crate) fn newly_archived_requests_since<'a>(&'a self, older: &Self) -> Vec<&'a Request> {
+        let old_len = older.indexes.request_order.len();
+        if self.indexes.request_order.len() >= old_len
+            && (old_len == 0 || self.indexes.same_append_lineage(&older.indexes))
+        {
+            return self.indexes.request_order[old_len..]
+                .iter()
+                .filter_map(|id| self.request(*id))
+                .collect();
+        }
+        self.requests
+            .iter()
+            .filter(|(id, _)| !older.requests.contains_key(id))
+            .map(|(_, request)| request.as_ref())
+            .collect()
+    }
+
+    /// Notices newly archived since `older`, in O(delta) via lineage + append offset.
+    pub(crate) fn newly_archived_notices_since<'a>(
+        &'a self,
+        older: &Self,
+    ) -> Vec<(RoomId, &'a Prompt)> {
+        let old_len = older.indexes.notice_order.len();
+        if self.indexes.notice_order.len() >= old_len
+            && (old_len == 0 || self.indexes.same_append_lineage(&older.indexes))
+        {
+            return self.indexes.notice_order[old_len..]
+                .iter()
+                .filter_map(|(room, id)| {
+                    self.notices
+                        .get(room)
+                        .and_then(|map| map.get(id))
+                        .map(|prompt| (*room, prompt.as_ref()))
+                })
+                .collect();
+        }
+        self.notices
+            .iter()
+            .flat_map(move |(room, notices)| {
+                notices
+                    .iter()
+                    .filter(move |(id, _)| {
+                        !older
+                            .notices
+                            .get(room)
+                            .is_some_and(|known| known.contains_key(id))
+                    })
+                    .map(move |(_, prompt)| (*room, prompt.as_ref()))
+            })
+            .collect()
+    }
+
     pub(crate) fn contains(&self, item: &Archived) -> bool {
         match item {
             Archived::Room { id, .. } => self.rooms.contains_key(id),
@@ -115,29 +174,39 @@ impl History {
             Archived::Room { id, name } => {
                 self.rooms.insert(id, name);
             }
-            Archived::Request(request) => {
-                let request = Arc::new(*request);
-                if let Some(previous) = self.requests.insert(request.id, Arc::clone(&request)) {
-                    self.messages.remove(&(previous.prompt.id, previous.id));
-                    if let Some(ids) = self.request_rooms.get_mut(&previous.room_id) {
-                        ids.remove(&previous.id);
-                    }
-                }
-                self.request_rooms
-                    .entry(request.room_id)
-                    .or_default()
-                    .insert(request.id);
-                self.groups.insert(&request);
-                self.messages
-                    .insert((request.prompt.id, request.id), request);
-            }
-            Archived::Notice { room, prompt } => {
-                self.notices
-                    .entry(room)
-                    .or_default()
-                    .insert(prompt.id, Arc::from(prompt));
+            Archived::Request(request) => self.insert_request(Arc::new(*request)),
+            Archived::Notice { room, prompt } => self.insert_notice(room, Arc::from(prompt)),
+        }
+    }
+
+    fn insert_request(&mut self, request: Arc<Request>) {
+        let previous = self.requests.insert(request.id, Arc::clone(&request));
+        if let Some(prev) = previous.as_ref() {
+            self.messages.remove(&(prev.prompt.id, prev.id));
+            if let Some(ids) = self.request_rooms.get_mut(&prev.room_id) {
+                ids.remove(&prev.id);
             }
         }
+        self.request_rooms
+            .entry(request.room_id)
+            .or_default()
+            .insert(request.id);
+        self.groups.insert(&request);
+        self.messages
+            .insert((request.prompt.id, request.id), Arc::clone(&request));
+        self.indexes
+            .record_request(&request, previous.as_deref(), &self.messages);
+    }
+
+    fn insert_notice(&mut self, room: RoomId, prompt: Arc<Prompt>) {
+        let prompt_id = prompt.id;
+        let replaced = self
+            .notices
+            .entry(room)
+            .or_default()
+            .insert(prompt_id, Arc::clone(&prompt))
+            .is_some();
+        self.indexes.record_notice(room, &prompt, replaced);
     }
 
     pub(super) fn request(&self, id: RequestId) -> Option<&Request> {
@@ -156,6 +225,69 @@ impl History {
             .filter_map(|id| self.request(*id))
     }
 
+    /// Distinct visible archived prompts in `room`, newest first, in O(1) per entry.
+    pub(super) fn recent_visible_room_prompts(
+        &self,
+        room: RoomId,
+    ) -> impl Iterator<Item = &Prompt> {
+        self.indexes
+            .visible_room_prompts
+            .get(&room)
+            .into_iter()
+            .flat_map(|prompts| prompts.values().rev())
+            .filter_map(|id| self.request(*id).map(|request| &request.prompt))
+    }
+
+    pub(super) fn visible_room_prompt_summary(&self, room: RoomId) -> (usize, Option<PromptId>) {
+        self.indexes
+            .visible_room_prompts
+            .get(&room)
+            .map_or((0, None), |prompts| {
+                (prompts.len(), prompts.last_key_value().map(|(id, _)| *id))
+            })
+    }
+
+    pub(super) fn agent_summary(&self, agent: AgentId) -> Option<AgentHistorySummary> {
+        self.indexes.agent_summaries.get(&agent).copied()
+    }
+
+    pub(super) fn has_idle_alert_roster(&self, room: RoomId, idle: &BTreeSet<AgentId>) -> bool {
+        self.indexes
+            .idle_alert_rosters
+            .get(&room)
+            .is_some_and(|rosters| rosters.contains(idle))
+    }
+
+    pub(super) fn latest_restart_ms(&self, room: RoomId) -> Option<u64> {
+        self.indexes.latest_restart_ms.get(&room).copied()
+    }
+
+    pub(super) fn attested_turn_requests(
+        &self,
+        agent: AgentId,
+        launch: &str,
+        session: &Option<String>,
+        turn: &str,
+    ) -> impl Iterator<Item = &Request> {
+        let key = (agent, launch.to_owned(), session.clone(), turn.to_owned());
+        self.indexes
+            .attested_turns
+            .get(&key)
+            .into_iter()
+            .flat_map(|ids| ids.iter().filter_map(|id| self.request(*id)))
+    }
+
+    pub(super) fn abandoned_outcomes_in_room(
+        &self,
+        room: RoomId,
+        floor_ms: u64,
+    ) -> impl Iterator<Item = &Request> {
+        self.indexes
+            .abandoned_outcomes
+            .range((room, floor_ms, RequestId(0))..=(room, u64::MAX, RequestId(u64::MAX)))
+            .filter_map(|((_, _, id), ())| self.request(*id))
+    }
+
     pub(super) fn requests_for_message(&self, message: PromptId) -> impl Iterator<Item = &Request> {
         self.messages
             .range((message, RequestId(0))..=(message, RequestId(u64::MAX)))
@@ -169,6 +301,7 @@ impl History {
         self.request_rooms.clear();
         self.groups = super::history_index::HistoryIndex::default();
         self.messages.clear();
+        self.indexes.clear_requests(&self.notices);
     }
 
     pub(super) fn room_notices(&self, room: RoomId) -> impl DoubleEndedIterator<Item = &Prompt> {
@@ -307,7 +440,7 @@ impl super::BusState {
         let routes = self.reply_routes.len();
         let (event_groups, _) = self.worker_pending_sources();
         let retained: std::collections::BTreeSet<_> = self
-            .requests()
+            .all_requests_including_archive()
             .filter(|r| {
                 self.routing_source(r)
                     || self.reply_delivery_pending(r)

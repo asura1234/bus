@@ -214,7 +214,7 @@ impl BusState {
         let master = self.master_room().map(|room| room.id);
         let notices = master
             .into_iter()
-            .flat_map(|room| self.notices(room))
+            .flat_map(|room| self.live_notices(room))
             .filter_map(move |notice| {
                 if !self.is_developer_attention_author(master?, &notice.author)
                     || crate::messaging::attention::text(&notice.text).is_none()
@@ -235,7 +235,7 @@ impl BusState {
                     notice.text.as_str(),
                 ))
             });
-        let replies = self.requests().filter_map(move |request| {
+        let replies = self.live_requests().filter_map(move |request| {
             if Some(request.room_id) != master
                 || request.reply().is_none()
                 || !self.is_developer_attention_author(

@@ -2,6 +2,7 @@
 mod agent_names;
 mod agent_startup;
 mod agents;
+mod archive_indexes;
 mod attention;
 mod bots;
 mod callbacks;
@@ -115,3 +116,7 @@ mod launch_attempts_test;
 #[cfg(test)]
 #[path = "tests/clear_dashboard_test.rs"]
 mod clear_dashboard_test;
+
+#[cfg(test)]
+#[path = "tests/scale_complexity_test.rs"]
+pub(crate) mod scale_complexity_test;

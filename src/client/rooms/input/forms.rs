@@ -99,6 +99,7 @@ impl BusUi {
     }
 
     pub(in crate::client::rooms) fn open_form(&mut self, form: Form) {
+        self.flush_all_drafts();
         self.clear_selection();
         self.set_form(form);
         self.terminal = None;

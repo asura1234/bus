@@ -28,10 +28,11 @@ impl BusUi {
         );
         self.force_exit_until = None;
         self.quitting = Some(std::time::Instant::now());
+        self.flush_all_drafts();
         let failed = std::mem::take(&mut self.failed);
         for pending in failed {
             match pending.effect {
-                Effect::Text(room, _) => self.text_changed(room),
+                Effect::Text(room, _) => self.queue_draft_text_now(room),
                 Effect::Recipients(room, _) => self.recipients_changed(room),
                 _ => {
                     self.queue(pending.command, pending.effect);

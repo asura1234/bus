@@ -215,7 +215,7 @@ fn same_minute_activity(worker: &Worker, id: AgentId, now: u64) -> bool {
             _ => None,
         })
         .collect();
-    let reconciled = worker.state.requests().any(|request| {
+    let reconciled = worker.state.live_requests().any(|request| {
         if request.prompt.author == Author::Bus && notice_ids.contains(&request.id) {
             return false;
         }

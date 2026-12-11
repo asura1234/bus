@@ -593,7 +593,7 @@ fn update_polled_metadata(
 /// remains an obligation, while finished turns and idle drafts do not.
 fn detection_contexts(state: &BusState, now: u64) -> schema::AgentDetectionContexts {
     let obligations: std::collections::BTreeSet<_> = state
-        .requests()
+        .live_requests()
         .filter(|request| {
             matches!(
                 request.phase,

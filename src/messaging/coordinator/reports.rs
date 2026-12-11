@@ -49,33 +49,42 @@ pub(super) fn pending_report(
     if agent.room_id != master || !text.chars().any(char::is_alphanumeric) {
         return None;
     }
-    // Keep the closed request's attested identity when its final arrives late.
+    // Keep the closed request's attested identity when its final arrives late,
+    // including after archival via the O(1) attested-turn archive index.
     let turn = callback.provider_turn_id.as_deref()?;
-    let mut owners = state.requests().filter(|request| {
-        let Some(lead) = state.request(request.group.unwrap_or(request.id)) else {
-            return false;
-        };
-        request.agent_id == agent.id
-            && lead.agent_id == request.agent_id
-            && request.expected_launch_id.as_deref() == Some(&callback.launch_id)
-            && lead.expected_launch_id == request.expected_launch_id
-            && request.trusted_start_bound
-            && lead.trusted_start_bound
-            // Native-claimed steering shares the lead's callback boundary.
-            && lead
-                .submission_boundary
-                .is_some_and(|b| callback.sequence > b)
-            && request.provider_turn_id.as_deref() == Some(turn)
-            && lead.provider_turn_id == request.provider_turn_id
-            && request.provider_session_id == callback.provider_session_id
-            && lead.provider_session_id == request.provider_session_id
-            && request.provider_prompt_id.as_ref().is_none_or(|prompt| {
-                callback
-                    .provider_prompt_id
-                    .as_ref()
-                    .is_none_or(|actual| actual == prompt)
-            })
-    });
+    let mut owners = state
+        .attested_turn_requests(
+            agent.id,
+            &callback.launch_id,
+            &callback.provider_session_id,
+            turn,
+        )
+        .into_iter()
+        .filter(|request| {
+            let Some(lead) = state.request(request.group.unwrap_or(request.id)) else {
+                return false;
+            };
+            request.agent_id == agent.id
+                && lead.agent_id == request.agent_id
+                && request.expected_launch_id.as_deref() == Some(&callback.launch_id)
+                && lead.expected_launch_id == request.expected_launch_id
+                && request.trusted_start_bound
+                && lead.trusted_start_bound
+                // Native-claimed steering shares the lead's callback boundary.
+                && lead
+                    .submission_boundary
+                    .is_some_and(|b| callback.sequence > b)
+                && request.provider_turn_id.as_deref() == Some(turn)
+                && lead.provider_turn_id == request.provider_turn_id
+                && request.provider_session_id == callback.provider_session_id
+                && lead.provider_session_id == request.provider_session_id
+                && request.provider_prompt_id.as_ref().is_none_or(|prompt| {
+                    callback
+                        .provider_prompt_id
+                        .as_ref()
+                        .is_none_or(|actual| actual == prompt)
+                })
+        });
     let owner = owners.next();
     // A developer lead can share this attested turn with worker steering.
     let worker_woken = owner.is_some_and(|request| state.worker_woken_orchestrator(request))
@@ -175,7 +184,7 @@ pub(super) fn post_report(
         report.turn.as_deref().map(|turn| (&report.session, turn)),
     );
     let already_posted = state
-        .notices(report.master)
+        .all_notices_including_archive(report.master)
         .rev()
         .take_while(|notice| notice.id.0 >= first)
         .find(|notice| notice.author == Author::Agent(report.agent))

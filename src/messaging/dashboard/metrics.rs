@@ -475,7 +475,7 @@ pub(super) fn snapshot_since(
         .collect();
     let mut rooms: BTreeMap<String, GroupBuilder> = BTreeMap::new();
     let mut failures = Vec::new();
-    for request in state.requests() {
+    for request in state.all_requests_including_archive() {
         // One window for every messaging series: delivery, latency, pending,
         // failures and the hourly graph. Live and archived requests share it.
         if !super::baseline::after_baseline(request.prompt.submitted_at_ms, since_ms) {

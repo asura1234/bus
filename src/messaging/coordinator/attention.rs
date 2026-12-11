@@ -192,14 +192,15 @@ impl Runtime {
             if *revision != worker.revision && self.status.enabled && self.status.available {
                 if let Some(settings) = &saved {
                     let mut next = worker.state.clone();
-                    next.prepare_feishu_alerts(
+                    let changed = next.prepare_feishu_alerts(
                         previous,
                         &worker.data_dir.to_string_lossy(),
                         &settings.feishu_recipient,
                         now,
-                    );
-                    next.resolve_parked_feishu()?;
-                    worker.save(next)?;
+                    ) | next.resolve_parked_feishu()?;
+                    if changed {
+                        worker.save(next)?;
+                    }
                 }
             }
         }
@@ -477,5 +478,108 @@ mod quota_page {
             "{notices:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pump_feishu_skips_save_on_draft_only_revisions_and_scales_with_archive_size() {
+        use crate::messaging::model::scale_complexity_test::seeded_state;
+        use crate::messaging::storage::state_store::JournalOp;
+
+        fn run_case(archived: usize, label: &str) -> std::time::Duration {
+            let root = crate::utils::test_temp::unique_temp_path(label);
+            std::fs::create_dir_all(&root).unwrap();
+            let bridge = root.join("feishu-bridge");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::write(&bridge, "#!/bin/sh\nsleep 0\n").unwrap();
+                std::fs::set_permissions(&bridge, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            #[cfg(windows)]
+            {
+                std::fs::write(&bridge, "@echo off\r\n").unwrap();
+            }
+            let settings_path = root.join("settings.json");
+            let saved_settings = crate::messaging::prefs::settings::BusSettings {
+                feishu_notifications: true,
+                feishu_bridge_path: Some(bridge.to_string_lossy().into_owned()),
+                feishu_recipient: "ou_test_dev".into(),
+                ..Default::default()
+            };
+            crate::messaging::prefs::settings::save(&settings_path, &saved_settings).unwrap();
+
+            let (seed, master, agent) = seeded_state(archived, archived / 5);
+            let mut worker = super::Worker::open(root.join("session"), Box::new(NoNative)).unwrap();
+            worker.settings_path = Some(settings_path);
+            worker.save(seed).unwrap();
+            let (events, _rx) = std::sync::mpsc::channel();
+            // Establish initial baseline in attention runtime.
+            worker.pump_feishu(&events, 4_000_000).unwrap();
+
+            // Journal a draft edit (leaving an unfolded journal, so an unnecessary
+            // worker.save() would fold and rewrite state.json!).
+            let mut draft_state = worker.state.clone();
+            draft_state.set_draft_text(master, "typing burst").unwrap();
+            worker
+                .journal(
+                    draft_state,
+                    JournalOp::DraftText {
+                        room: master,
+                        text: "typing burst".into(),
+                    },
+                )
+                .unwrap();
+            assert!(
+                worker.store.has_unfolded_journal(),
+                "draft edit should stay journaled"
+            );
+            let rev_before = worker.revision;
+            let started = std::time::Instant::now();
+            worker.pump_feishu(&events, 4_000_001).unwrap();
+            let elapsed = started.elapsed();
+            assert_eq!(
+                worker.revision, rev_before,
+                "draft-only revision must not trigger worker.save in pump_feishu"
+            );
+            assert!(
+                worker.store.has_unfolded_journal(),
+                "pump_feishu must not fold/save state.json when no alert changed"
+            );
+            assert!(worker.state.feishu.outbox.is_empty());
+
+            // Now post a real [waiting-on-you] alert and verify pump_feishu enqueues
+            // and persists it.
+            let mut alert_state = worker.state.clone();
+            alert_state
+                .post_to_developer(
+                    master,
+                    agent,
+                    "[waiting-on-you] approve scale test".into(),
+                    vec![],
+                    4_000_002,
+                )
+                .unwrap();
+            worker.save(alert_state).unwrap();
+            worker.pump_feishu(&events, 4_000_003).unwrap();
+            assert_eq!(worker.state.feishu.outbox.len(), 1);
+            // Reload from disk to confirm the outbox record was persisted.
+            let reloaded = worker.store.load().unwrap().unwrap();
+            assert_eq!(reloaded.feishu.outbox.len(), 1);
+            drop(worker);
+            let _ = std::fs::remove_dir_all(&root);
+            elapsed
+        }
+
+        let small = run_case(500, "feishu-pump-small");
+        let large = run_case(50_000, "feishu-pump-large");
+        eprintln!("pump_feishu draft-only: 500={small:?}, 50k={large:?}");
+        assert!(
+            large < std::time::Duration::from_millis(50),
+            "pump_feishu on 50k archive took {large:?}"
+        );
+        assert!(
+            large <= small.max(std::time::Duration::from_millis(5)) * 4,
+            "100x archive growth scaled pump_feishu: small={small:?}, large={large:?}"
+        );
     }
 }

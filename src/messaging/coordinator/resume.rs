@@ -163,7 +163,7 @@ fn is_unstarted(state: &BusState, agent: &RoomAgent) -> bool {
 
 fn no_request_reached_provider(state: &BusState, agent: &RoomAgent) -> bool {
     agent.current_request.is_none()
-        && !state.requests().any(|request| {
+        && !state.all_requests_including_archive().any(|request| {
             // A closed startup-failed send never reached provider input either.
             request.agent_id == agent.id
                 && request.phase != super::RequestPhase::Queued

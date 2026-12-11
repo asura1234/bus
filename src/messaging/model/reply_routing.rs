@@ -26,7 +26,7 @@ impl BusState {
     /// records below the recovery floor must not become new work on restart.
     pub(super) fn retain_unrouted_worker_replies(&mut self) -> bool {
         let pending: BTreeSet<_> = self
-            .requests()
+            .live_requests()
             .filter(|r| self.reply_needs_ack(r))
             .map(|request| request.id)
             .filter(|key| !self.reply_routes.contains_key(key))
@@ -95,7 +95,7 @@ impl BusState {
         let routes = std::mem::take(&mut self.reply_routes);
         for (group, route) in routes {
             let keys: Vec<_> = self
-                .requests()
+                .all_requests_including_archive()
                 .filter(|request| {
                     reply_key(request) == group
                         && request.reply().is_some()
@@ -165,7 +165,7 @@ impl BusState {
         }
         let group = reply_key(source);
         let keys: Vec<_> = self
-            .requests()
+            .live_requests()
             .filter(|member| {
                 reply_key(member) == group
                     && member.prompt.author == Author::Agent(author)

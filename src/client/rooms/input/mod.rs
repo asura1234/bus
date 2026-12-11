@@ -4,6 +4,8 @@ mod forms;
 mod history;
 mod settings;
 
+pub(super) use history::HistorySearch;
+
 #[cfg(test)]
 pub(super) use composer::{copy_temporary_image, save_pasted_image};
 
@@ -106,6 +108,7 @@ impl BusUi {
             matches!(key.code, KeyCode::Char('r' | 'R')) && key.modifiers == KeyModifiers::CONTROL;
         if restart {
             if key.kind == KeyEventKind::Press && self.quitting.is_none() {
+                self.flush_all_drafts();
                 outcome
                     .actions
                     .push(crate::client::compositor::ClientShellAction::RestartBus);
@@ -443,6 +446,7 @@ impl BusUi {
     }
 
     pub fn open_terminal(&mut self, agent: AgentId) {
+        self.flush_all_drafts();
         self.clear_selection();
         self.terminal = Some(agent);
         self.terminal_navigation = self.terminal_navigation.wrapping_add(1);
@@ -483,10 +487,11 @@ impl BusUi {
         self.file_scroll = 0;
         self.detail_path = None;
         // Recall restores its saved draft into the current room, so close it
-        // while that is still the room it came from.
+        // while that is still the room it came from, before flushing drafts.
         if self.room != Some(room) {
             self.cancel_search();
         }
+        self.flush_all_drafts();
         self.room = Some(room);
         self.terminal = None;
         self.target_pane = None;
