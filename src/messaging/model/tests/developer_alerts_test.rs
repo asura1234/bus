@@ -1123,3 +1123,91 @@ fn a_new_room_orchestrator_receives_a_retained_failure_while_other_outcomes_exis
         "the newly staffed room should receive its still-retained worker failure"
     );
 }
+
+#[test]
+fn an_archived_failure_becomes_eligible_when_the_restart_grace_expires() {
+    use crate::messaging::model::{AgentRuntimeIdentity, DeliveryEpoch, Draft, RequestPhase};
+    use std::sync::Arc;
+    let (mut state, _, room, orch) = fixture();
+    let worker = state
+        .create_agent(room, "worker", Provider::Codex, "/tmp".into(), None)
+        .unwrap();
+    state
+        .set_agent_runtime_identity(
+            worker,
+            AgentRuntimeIdentity {
+                launch_id: Some("worker-launch".into()),
+                terminal_id: Some("terminal".into()),
+                pane_id: Some("pane".into()),
+                session_id: None,
+            },
+        )
+        .unwrap();
+    let source = state
+        .submit_message_from(
+            room,
+            Draft {
+                text: "in-flight work".into(),
+                files: vec![],
+                recipient_ids: [worker].into(),
+            },
+            Author::Agent(orch),
+            1,
+        )
+        .unwrap()[0];
+    state.begin_submission(source, "worker-launch", 0).unwrap();
+    state
+        .stamp_delivery_epoch(
+            source,
+            DeliveryEpoch {
+                generation: 1,
+                terminal_id: "terminal".into(),
+                pane_id: "pane".into(),
+            },
+        )
+        .unwrap();
+    let marker = state
+        .post_bus_notice(room, Some(orch), "Restarted old -> new".into(), 100)
+        .unwrap();
+    let marker_request = state.requests_for_message(marker).next().unwrap().id;
+    state.finish_for_test(marker_request, "received", 101);
+    assert_eq!(
+        state.settle_generation_request(worker, source, 2, 102, |_| None),
+        Some(source)
+    );
+    assert_eq!(
+        state.request(source).unwrap().phase,
+        RequestPhase::Abandoned
+    );
+    assert_eq!(
+        state.request(source).unwrap().failure_reason.as_deref(),
+        Some("reply_not_captured")
+    );
+
+    let at_eleven = 100 + 11 * 60 * 1000;
+    let at_sixteen = 100 + 16 * 60 * 1000;
+    let event = format!("ended:{}", source.0);
+    assert!(state.archive(at_eleven));
+    assert!(state.live_requests().all(|r| r.id != source));
+    assert!(state.restart_covers(state.request(source).unwrap(), at_eleven));
+    assert!(!state.worker_events.contains_key(&event));
+    assert!(!state.restart_covers(state.request(source).unwrap(), at_sixteen));
+
+    let mut reloaded: BusState =
+        serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    reloaded = reloaded.with_history(Arc::clone(state.history()));
+    reloaded.retain_worker_outcomes(at_sixteen);
+    state.retain_worker_outcomes(at_sixteen);
+    let after_reload = reloaded.worker_events.get(&event).map(|e| e.text.clone());
+    let uninterrupted = state.worker_events.get(&event).map(|e| e.text.clone());
+    assert!(
+        after_reload
+            .as_ref()
+            .is_some_and(|t| t.contains("reply_not_captured")),
+        "reloaded control: {after_reload:?}"
+    );
+    assert_eq!(
+        uninterrupted, after_reload,
+        "identical retained failure and expired 15-minute grace"
+    );
+}

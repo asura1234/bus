@@ -499,3 +499,63 @@ fn replacing_one_archived_recipient_preserves_the_other_recalled_prompt() {
         "the durable peer row remains but recall lost its text: {entries:?}"
     );
 }
+
+#[test]
+fn a_replaced_archived_request_that_becomes_hidden_stays_out_of_recall() {
+    use crate::messaging::storage::state_store::JsonStore;
+    use std::io::Write;
+    let (mut state, room, sender) = seeded_state(0, 0);
+    let peer = state
+        .agents()
+        .find(|a| a.room_id == room && a.id != sender)
+        .unwrap()
+        .id;
+    let text = "internal status envelope";
+    let source = state
+        .submit_message_from(
+            room,
+            Draft {
+                text: text.into(),
+                files: vec![],
+                recipient_ids: [peer].into(),
+            },
+            Author::Agent(sender),
+            4_000_000,
+        )
+        .unwrap()[0];
+    state.finish_for_test(source, "done", 4_000_001);
+    assert!(state.archive(4_000_002 + ARCHIVE_AFTER_MS));
+    assert!(displayed(state.clone())
+        .history_entries(room)
+        .iter()
+        .any(|v| v == text));
+
+    let dir = crate::utils::test_temp::unique_temp_path("replaced-hidden-recall");
+    std::fs::create_dir_all(&dir).unwrap();
+    let state_path = dir.join("state.json");
+    let store = JsonStore::new(state_path.clone());
+    store.save(&state).unwrap();
+    drop(store);
+    let mut replacement = state.request(source).unwrap().clone();
+    replacement.bus_generated = true;
+    assert!(!replacement.visible_in_history());
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(dir.join("history.jsonl"))
+        .unwrap();
+    serde_json::to_writer(&mut file, &Archived::Request(Box::new(replacement))).unwrap();
+    file.write_all(b"\n").unwrap();
+    drop(file);
+    let latest = JsonStore::new(state_path).load().unwrap().unwrap();
+    assert!(!latest.request(source).unwrap().visible_in_history());
+    let mut ui = displayed(latest);
+    ui.open_room(room);
+    key(&mut ui, KeyCode::Up, KeyModifiers::NONE);
+    let recalled = ui.locals[&room].text.text.clone();
+    let search_matches = ui.filtered_history(room, text);
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(
+        recalled != text && search_matches.is_empty(),
+        "the store replayed the hidden replacement, Up recalled {recalled:?}, Ctrl+T matched {search_matches:?}"
+    );
+}

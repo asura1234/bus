@@ -744,3 +744,79 @@ fn failed_reply_journal_keeps_the_reply_unstamped_until_a_later_save() {
     drop(worker);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn repeated_queue_expiry_keeps_a_staffed_rooms_archive_reconciliation() {
+    use crate::messaging::model::{
+        scale_complexity_test::measure_us, Archived, Author, Draft, History, PromptId, RequestId,
+        RequestPhase, ARCHIVE_AFTER_MS,
+    };
+
+    fn elapsed(count: u64) -> (u64, u64) {
+        let (mut worker, _, room, dir, _) = fixture(Provider::Codex, vec![]);
+        let master = worker.state.master_room().unwrap().id;
+        let orch = worker
+            .state
+            .create_agent(master, "orchestrator", Provider::Codex, dir.clone(), None)
+            .unwrap();
+        worker.state.bind_orchestrator(orch, room).unwrap();
+        let now = io::now_ms();
+        let start = now - ARCHIVE_AFTER_MS - 150_000;
+        let original = worker
+            .state
+            .submit_message_from(
+                room,
+                Draft {
+                    text: "work room request to its orchestrator".into(),
+                    files: vec![],
+                    recipient_ids: [orch].into(),
+                },
+                Author::Developer,
+                start,
+            )
+            .unwrap()[0];
+        worker
+            .state
+            .fail_missing_launch_directory(orch, "missing".into(), start + 1)
+            .unwrap();
+        let mut row = worker.state.request(original).unwrap().clone();
+        assert_eq!(row.phase, RequestPhase::Abandoned);
+        assert!(row.reply().is_none());
+        assert!(worker.state.archive(now));
+        assert_eq!(worker.state.live_requests().count(), 0);
+        let mut history = History::default();
+        for i in 0..count {
+            row.id = RequestId(1_001 + i * 2);
+            row.prompt.id = PromptId(1_000 + i * 2);
+            row.prompt.submitted_at_ms = start + i * 2;
+            row.completed_at_ms = Some(start + i * 2 + 1);
+            history.insert(Archived::Request(Box::new(row.clone())));
+        }
+        let mut document = serde_json::to_value(&worker.state).unwrap();
+        document["next_id"] = (1_002 + count * 2).into();
+        let restored: BusState = serde_json::from_value(document).unwrap();
+        worker.state = restored.with_history(Arc::new(history));
+        let revision = worker.revision;
+        let time_expiry = |worker: &mut Worker| {
+            measure_us(|| {
+                for _ in 0..4 {
+                    worker.expire_queued_requests(now).unwrap();
+                }
+            })
+        };
+        worker.expire_queued_requests(now).unwrap();
+        let normal = time_expiry(&mut worker);
+        assert!(!worker.state.retain_worker_outcomes(now));
+        let warmed = time_expiry(&mut worker);
+        assert_eq!(worker.revision, revision);
+        drop(worker);
+        std::fs::remove_dir_all(dir).unwrap();
+        (normal, warmed)
+    }
+    let (small, warm_small) = elapsed(500);
+    let (large, warm_large) = elapsed(50_000);
+    assert!(
+        large <= small.max(1_000) * 4,
+        "four no-op expiry passes after a previous pass: 500 archived {small} us, 50000 archived {large} us; in-place warmed controls {warm_small} and {warm_large} us"
+    );
+}
