@@ -1779,3 +1779,59 @@ async fn pending_resume_terminal_ignores_retired_session_report_until_launch() {
         Some(plan)
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_revalidate_rebuilds_once_when_first_uuid_binds_during_prepare() {
+    use crate::agents::AgentKind;
+
+    const BOUND_SESSION: &str = "22222222-1234-4567-89ab-222222222222";
+    let root = crate::utils::test_temp::unique_temp_path("agy-overlap-rebuild");
+    let (agent_name, context) = super::agy_resume_fixture_for_test(&root, "agy-overlap", None);
+    let plan = super::unstarted_restore_plan(Some(&agent_name), Some(AgentKind::Antigravity), None)
+        .unwrap();
+    let facts = super::agy_unstarted_facts_for_test(agent_name.clone());
+
+    // Preparation saw neither a saved UUID nor a pending spool record.
+    let prepared = super::prepare_native_resume(context.clone(), &facts, &plan).unwrap();
+    assert!(prepared.session.is_none());
+    assert!(!prepared.inputs.0.iter().any(|arg| arg == "--conversation"));
+
+    // Coordinator binds the retired SessionStart into state.json before revalidation.
+    let _ = super::agy_resume_fixture_for_test(&root, "agy-overlap", Some(BOUND_SESSION));
+
+    let rebuilt =
+        super::revalidate_or_rebuild_agy_resume(&context, &facts, &plan, prepared).unwrap();
+    assert_eq!(
+        rebuilt
+            .session
+            .as_ref()
+            .map(|s| s.session_ref.value.as_str()),
+        Some(BOUND_SESSION)
+    );
+    assert!(
+        rebuilt
+            .inputs
+            .0
+            .windows(2)
+            .any(|pair| pair[0] == "--conversation" && pair[1] == BOUND_SESSION),
+        "{:?}",
+        rebuilt.inputs.0
+    );
+
+    // A launch-ID change (different owner/launch) still fails closed.
+    let _ = super::agy_resume_fixture_for_test(&root, "agy-different-launch", Some(BOUND_SESSION));
+    let prepared_mismatch =
+        super::prepare_launch_id_only_resume_for_test(&plan, "agy-overlap").unwrap();
+    let err =
+        match super::revalidate_or_rebuild_agy_resume(&context, &facts, &plan, prepared_mismatch) {
+            Ok(_) => panic!("mismatched launch ID must fail closed"),
+            Err(err) => err,
+        };
+    assert!(
+        err.contains("Bus resume owner changed during preparation"),
+        "{err}"
+    );
+
+    std::fs::remove_dir_all(root).unwrap();
+}

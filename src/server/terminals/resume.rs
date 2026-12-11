@@ -344,16 +344,7 @@ impl App {
                 continue;
             }
             let result = result.and_then(|prepared| {
-                resume::revalidate(
-                    &context,
-                    &facts,
-                    &candidate.plan,
-                    prepared.session.as_ref(),
-                    prepared.discard_session.as_deref(),
-                    prepared.claude_evidence_stamp,
-                    &prepared.inputs.1,
-                )?;
-                Ok(prepared)
+                revalidate_or_rebuild_agy_resume(&context, &facts, &candidate.plan, prepared)
             });
             changed |= self.start_prepared_agent_resume(candidate, result);
         }
@@ -803,6 +794,60 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+fn env_value<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    env.iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.as_str())
+}
+
+fn revalidate_or_rebuild_agy_resume(
+    context: &NativeResumeContext,
+    facts: &NativeResumeFacts,
+    plan: &AgentResumePlan,
+    prepared: PreparedResume,
+) -> Result<PreparedResume, String> {
+    match resume::revalidate(
+        context,
+        facts,
+        plan,
+        prepared.session.as_ref(),
+        prepared.discard_session.as_deref(),
+        prepared.claude_evidence_stamp,
+        &prepared.inputs.1,
+    ) {
+        Ok(()) => Ok(prepared),
+        Err(_)
+            if facts.session.is_none()
+                && facts.managed_agent.as_deref() == Some("agy")
+                && prepared.session.is_none() =>
+        {
+            // A retired AGY SessionStart can be committed to state.json after
+            // `prepare_native_resume` ran and before `revalidate`. Rebuild once
+            // for the same launch so the replacement resumes that verified UUID
+            // instead of suspending the agent.
+            let rebuilt = prepare_native_resume(context.clone(), facts, plan)?;
+            let same_launch =
+                env_value(&prepared.inputs.1, "BUS_LAUNCH_ID").is_some_and(|before| {
+                    env_value(&rebuilt.inputs.1, "BUS_LAUNCH_ID") == Some(before)
+                });
+            if rebuilt.session.is_none() || !same_launch {
+                return Err("Bus resume owner changed during preparation".into());
+            }
+            resume::revalidate(
+                context,
+                facts,
+                plan,
+                rebuilt.session.as_ref(),
+                rebuilt.discard_session.as_deref(),
+                rebuilt.claude_evidence_stamp,
+                &rebuilt.inputs.1,
+            )?;
+            Ok(rebuilt)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(test)]
 fn terminal_resume_identity_for_test(
     terminal: &crate::terminal::TerminalState,
@@ -873,6 +918,38 @@ fn kept_resume_fixture_for_test(
     deleted: bool,
 ) -> (String, NativeResumeContext) {
     resume::kept_owner_fixture::save(root, deleted)
+}
+
+#[cfg(all(test, unix))]
+fn agy_resume_fixture_for_test(
+    root: &std::path::Path,
+    launch_id: &str,
+    session: Option<&str>,
+) -> (String, NativeResumeContext) {
+    resume::kept_owner_fixture::save_agy_unstarted_and_bind(root, launch_id, session)
+}
+
+#[cfg(all(test, unix))]
+fn agy_unstarted_facts_for_test(agent_name: String) -> NativeResumeFacts {
+    NativeResumeFacts {
+        agent_name: Some(agent_name),
+        managed_agent: Some("agy".into()),
+        session: None,
+    }
+}
+
+#[cfg(all(test, unix))]
+fn prepare_launch_id_only_resume_for_test(
+    plan: &AgentResumePlan,
+    launch_id: &str,
+) -> Result<PreparedResume, String> {
+    PreparedResume::new(
+        plan,
+        LaunchExtras {
+            env: vec![("BUS_LAUNCH_ID".into(), launch_id.into())],
+            ..Default::default()
+        },
+    )
 }
 
 #[cfg(test)]

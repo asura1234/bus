@@ -89,12 +89,29 @@ pub(crate) fn load(
         return Ok(LaunchExtras::default());
     }
     let state = load_state(context)?;
-    let CapturedOwner {
-        agent,
-        corrected,
-        hooks,
-        discard_session,
-    } = verified_owner(context, facts, plan, &state)?;
+    let owner = verified_owner(context, facts, plan, &state)?;
+    // The coordinator commits a newly bound session to state.json before
+    // unlinking the callback file (`finish_batch`). If `load_state` ran just
+    // before that commit and the spool scan ran just after unlink, re-reading
+    // state.json once observes the newly bound AGY conversation UUID instead of
+    // returning a stale bare launch that would later fail revalidation.
+    let recheck_state = (facts.session.is_none()
+        && owner.corrected.is_none()
+        && owner.agent.provider == crate::messaging::model::Provider::Agy)
+        .then(|| load_state(context))
+        .transpose()?;
+    let (
+        CapturedOwner {
+            agent,
+            corrected,
+            hooks,
+            discard_session,
+        },
+        _owner_state,
+    ) = match &recheck_state {
+        Some(fresh) => (verified_owner(context, facts, plan, fresh)?, fresh),
+        None => (owner, &state),
+    };
     let mut extras = prepare_capture(context, facts, agent, corrected, &hooks)?;
     if let Some(session) = discard_session {
         let stamp = spool_stamp(&hooks.spool)?;
