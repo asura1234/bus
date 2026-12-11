@@ -1,7 +1,7 @@
 //! Process invocation grammar and local session selection.
 use crate::messaging::storage::sessions::ResumeTarget;
 
-pub(super) const USAGE: &str = "Usage: bus [--dev] [--yolo] [--paths | --help]\n       bus sessions\n       bus [--dev] resume <session-id> [--yolo]\n       bus [--dev] resume --last [--yolo]\n       bus stop\n       bus perf [--since <minutes>m|<hours>h | --all]";
+pub(super) const USAGE: &str = "Usage: bus [--dev] [--yolo] [--paths | --help]\n       bus sessions\n       bus [--dev] resume <session-id> [--yolo]\n       bus [--dev] resume --last [--yolo]\n       bus stop\n       bus perf [summary | input | stalls] [--since <minutes>m|<hours>h | --all]";
 
 const RESTART_USAGE: &str =
     "Usage: bus --dev [--yolo] restart [--binary <path>] [--clear-data] --confirm [--as <who>]";

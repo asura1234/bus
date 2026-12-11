@@ -429,3 +429,216 @@ fn perf_prints_and_flushes_root_and_window_before_opening_a_blocked_archive() {
     assert!(line.contains(&perf.display().to_string()), "{line}");
     assert!(line.contains("all records"), "{line}");
 }
+
+#[test]
+fn perf_subcommands_parse_and_format_summary_input_and_stalls_with_frames() {
+    assert_eq!(
+        parse_args(&["summary".into()]),
+        Ok(PerfInvocation {
+            mode: PerfMode::Summary,
+            since_ms: Some(15 * 60_000),
+        })
+    );
+    assert_eq!(
+        parse_args(&["input".into(), "--since".into(), "5m".into()]),
+        Ok(PerfInvocation {
+            mode: PerfMode::Input,
+            since_ms: Some(5 * 60_000),
+        })
+    );
+    assert_eq!(
+        parse_args(&["stalls".into(), "--all".into()]),
+        Ok(PerfInvocation {
+            mode: PerfMode::Stalls,
+            since_ms: None,
+        })
+    );
+
+    let dir = crate::utils::test_temp::unique_temp_path("perf-subcmd-format");
+    let perf = dir.join("perf");
+    std::fs::create_dir_all(&perf).unwrap();
+    std::fs::write(
+        perf.join("stall-test-client.txt"),
+        "  + 912 bus::client::rooms::ui::BusUi::receive_snapshot::h0123456789abcdef  (in bus) + 10\n",
+    )
+    .unwrap();
+
+    let mut buckets = vec![0u64; crate::utils::perf::histogram::BUCKET_COUNT];
+    buckets[2] = 18; // 2..4ms
+    buckets[10] = 2; // 75..100ms
+    let records = vec![
+        json!({
+            "kind": "run_start", "ts_ms": 100_000, "role": "client", "pid": 7,
+            "profile": "debug", "build_sha": "abcdef012345", "version": "0.9.0"
+        }),
+        window(
+            "client",
+            101,
+            json!({
+                "cpu_pct": 85.0,
+                "timers": {
+                    "client.input.e2e_ms": {
+                        "n": 20, "avg_ms": 12.0, "max_ms": 95.0,
+                        "ge16ms": 2, "ge100ms": 0, "ge1s": 0, "buckets": buckets
+                    },
+                    "client.receive_snapshot": {
+                        "n": 3, "avg_ms": 180.0, "max_ms": 400.0,
+                        "ge16ms": 3, "ge100ms": 2, "ge1s": 0
+                    }
+                },
+                "thread_cpu": [
+                    {"id": 1, "name": "main", "cpu_pct": 42.0},
+                    {"id": 2, "name": "bus-coordinator", "cpu_pct": 38.0}
+                ]
+            }),
+        ),
+        window(
+            "server",
+            101,
+            json!({
+                "cpu_pct": 160.0,
+                "thread_cpu": [
+                    {"id": 10, "name": "tokio-rt-worker", "cpu_pct": 70.0},
+                    {"id": 11, "name": "tokio-rt-worker", "cpu_pct": 65.0},
+                    {"id": 12, "name": "bus-pty-1", "cpu_pct": 2.0}
+                ]
+            }),
+        ),
+        json!({
+            "kind": "stall", "state": "ended", "role": "client", "ts_ms": 101_500,
+            "loop": "client.ui_loop", "stage": "receive_snapshot", "busy_ms": 420
+        }),
+        json!({
+            "kind": "stall", "state": "capture", "role": "client", "ts_ms": 101_600,
+            "loop": "client.ui_loop", "stage": "receive_snapshot", "busy_ms": 1200,
+            "file": "stall-test-client.txt", "ok": true
+        }),
+        json!({
+            "kind": "slow_input", "role": "client", "ts_ms": 102_000,
+            "e2e_ms": 95.0, "queue_ms": 80.0, "handle_ms": 1.0, "compose_ms": 10.0,
+            "present_ms": 1.0, "output_ms": 3.0, "cause": "ui_loop_blocked",
+            "last_slow_ui_stage": "receive_snapshot", "last_slow_ui_ms": 420.0,
+            "watchdog_lag_ms": 4.0, "load1": 3.5, "profile": "debug"
+        }),
+    ];
+
+    let summary = crate::utils::perf::summary::summarize_records(&records, Some(&perf));
+    let summary_text = format_summary(&summary);
+    assert!(
+        summary_text.contains("profile=debug [WARN: debug build]"),
+        "{summary_text}"
+    );
+    assert!(
+        summary_text.contains("interactive latency (n=20):"),
+        "{summary_text}"
+    );
+    assert!(summary_text.contains("ui_loop_blocked=1"), "{summary_text}");
+    assert!(
+        summary_text.contains("client.receive_snapshot"),
+        "{summary_text}"
+    );
+    assert!(summary_text.contains("tokio-rt-worker"), "{summary_text}");
+    assert!(
+        summary_text.contains("135.0%"),
+        "tokio worker threads should sum: {summary_text}"
+    );
+
+    let input_text = format_input(&summary, clock);
+    assert!(
+        input_text.contains("e2e=95.0ms cause=ui_loop_blocked"),
+        "{input_text}"
+    );
+    assert!(
+        input_text.contains("ui_stage=receive_snapshot(420ms)"),
+        "{input_text}"
+    );
+
+    let stalls_text = format_stalls(&summary);
+    assert!(
+        stalls_text.contains("client.ui_loop stage=receive_snapshot count=1"),
+        "{stalls_text}"
+    );
+    assert!(
+        stalls_text.contains("bus::client::rooms::ui::BusUi::receive_snapshot"),
+        "{stalls_text}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn summary_handles_ongoing_stalls_mixed_buckets_budgets_and_prior_run_start() {
+    let mut b_fast = vec![0u64; crate::utils::perf::histogram::BUCKET_COUNT];
+    b_fast[0] = 1; // <1ms
+    let mut b_slow = vec![0u64; crate::utils::perf::histogram::BUCKET_COUNT];
+    b_slow[9] = 4; // 50..75ms
+    let records = vec![
+        window(
+            "client",
+            100,
+            json!({
+                "window_ms": 10_000.0,
+                "timers": {
+                    "client.fast_subms": {"n": 1000, "total_us": 90_000, "avg_ms": 0.0, "max_ms": 0.1, "ge16ms": 0, "ge100ms": 0, "ge1s": 0},
+                    "client.mixed": {"n": 100, "total_us": 10_000_000, "avg_ms": 100.0, "max_ms": 120.0, "ge16ms": 100, "ge100ms": 100, "ge1s": 0},
+                    "client.input.e2e_ms": {"n": 4, "total_us": 240_000, "avg_ms": 60.0, "max_ms": 62.0, "ge16ms": 4, "ge100ms": 0, "ge1s": 0, "buckets": b_slow}
+                }
+            }),
+        ),
+        window(
+            "client",
+            110,
+            json!({
+                "window_ms": 10_000.0,
+                "timers": {
+                    "client.mixed": {"n": 1, "total_us": 800, "avg_ms": 0.8, "max_ms": 0.8, "ge16ms": 0, "ge100ms": 0, "ge1s": 0, "buckets": b_fast}
+                }
+            }),
+        ),
+        window(
+            "server",
+            100,
+            json!({
+                "window_ms": 10_000.0,
+                "timers": {
+                    "server.busy": {"n": 20, "total_us": 4_000_000, "avg_ms": 200.0, "max_ms": 220.0, "ge16ms": 20, "ge100ms": 20, "ge1s": 0}
+                }
+            }),
+        ),
+        json!({"kind": "stall", "state": "began", "role": "client", "pid": 7, "ts_ms": 100_000, "stall_id": 1, "loop": "client.ui_loop", "stage": "timer", "busy_ms": 300}),
+        json!({"kind": "stall", "state": "ended", "role": "client", "pid": 7, "ts_ms": 100_550, "stall_id": 1, "loop": "client.ui_loop", "stage": "timer", "busy_ms": 550}),
+        json!({"kind": "stall", "state": "began", "role": "client", "pid": 7, "ts_ms": 101_000, "stall_id": 2, "loop": "client.ui_loop", "stage": "timer", "busy_ms": 900}),
+        json!({"kind": "slow_input", "role": "client", "pid": 7, "ts_ms": 100_100, "e2e_ms": 60.0, "queue_ms": 50.0, "handle_ms": 1.0, "compose_ms": 5.0, "present_ms": 1.0, "output_ms": 3.0, "cause": "ui_loop_blocked"}),
+    ];
+    let mut priors = std::collections::BTreeMap::new();
+    priors.insert(
+        ("client".to_owned(), 7),
+        json!({"kind": "run_start", "ts_ms": 1_000, "role": "client", "pid": 7, "profile": "debug", "build_sha": "12345678abcd", "version": "0.9.0"}),
+    );
+    let summary =
+        crate::utils::perf::summary::summarize_records_with_priors(&records, &priors, None);
+    assert_eq!(summary.profile.as_deref(), Some("debug"));
+    assert_eq!(summary.build_sha.as_deref(), Some("12345678abcd"));
+    // Ongoing stall counted alongside completed stall with observed 900ms max.
+    assert_eq!(summary.total_stalls, 2);
+    assert_eq!(summary.stalls[0].count, 2);
+    assert_eq!(summary.stalls[0].ongoing_count, 1);
+    assert_eq!(summary.stalls[0].max_ms, 900);
+    // Mixed bucket/legacy timer suppresses misleading percentile.
+    let mixed = summary
+        .top_timers
+        .iter()
+        .find(|t| t.name == "client.mixed")
+        .unwrap();
+    assert_eq!(mixed.count, 101);
+    assert_eq!(mixed.p95_ms, None);
+    // Sub-ms timer retains total_us budget (90ms / 20s = 4.5 ms/s).
+    let subms = summary
+        .top_timers
+        .iter()
+        .find(|t| t.name == "client.fast_subms")
+        .unwrap();
+    assert!((subms.ms_per_sec - 4.5).abs() < 0.1, "{subms:?}");
+    // Slow keystrokes count comes from >=50ms histogram buckets (4), not sampled events (1).
+    assert_eq!(summary.input.slow_input_count, 4);
+    assert_eq!(summary.input.slow_input_sampled_count, 1);
+}
