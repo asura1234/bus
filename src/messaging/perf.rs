@@ -11,6 +11,8 @@ pub(crate) static CONTROL: Timer = Timer::new("coordinator.control");
 pub(crate) static TICK: Timer = Timer::new("coordinator.tick");
 /// Building the snapshot the room UI reads.
 pub(crate) static SNAPSHOT: Timer = Timer::new("coordinator.snapshot");
+/// Pumping Feishu developer alerts and bridge delivery status.
+pub(crate) static FEISHU_PUMP: Timer = Timer::new("coordinator.feishu.pump");
 /// Control reads skipped because their caller had already timed out.
 pub(crate) static CONTROL_SKIPPED: crate::utils::perf::Counter =
     crate::utils::perf::Counter::new("coordinator.control.skipped");
