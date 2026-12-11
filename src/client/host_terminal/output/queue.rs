@@ -33,7 +33,7 @@ pub(super) struct Patch {
 }
 
 pub(super) enum Command {
-    Frame(Frame),
+    Frame(Box<Frame>),
     EncodedFrame(Vec<u8>),
     Bytes(Vec<u8>),
     Graphics(Vec<u8>),
@@ -91,8 +91,19 @@ pub(super) struct Queued {
 pub(in crate::client) struct Feedback {
     pub(in crate::client) cleared: Option<bool>,
     pub(in crate::client) discarded_frame: bool,
+    /// Oldest unflushed input trace returned when a frame was discarded before writing.
+    pub(in crate::client) discarded_input_trace: Option<crate::client::perf::InputTrace>,
     /// Some, even with no Kitty IDs, records a discarded graphics transaction.
     pub(in crate::client) discarded_graphics: Option<BTreeSet<u32>>,
+}
+
+pub(super) enum WriteOutcome {
+    /// Frame written, flushed, and committed (`bool` = screen cleared).
+    Presented(bool),
+    /// Discarded before writing/flushing (stale epoch or mismatched host grid).
+    DiscardedBeforeWrite,
+    /// Flushed to stdout, then invalidated after flush (or non-frame command).
+    FlushedOrNonFrame,
 }
 
 #[derive(Default)]
@@ -295,9 +306,12 @@ impl Handle {
         }
     }
 
-    pub(super) fn complete(&self, queued: Queued, result: io::Result<Option<bool>>) {
+    pub(super) fn complete(&self, queued: Queued, result: io::Result<WriteOutcome>) {
         let discarded_images = match (&queued.command, &result) {
-            (Command::Frame(frame), Ok(None)) if !frame.data.graphics.is_empty() => Some(
+            (
+                Command::Frame(frame),
+                Ok(WriteOutcome::DiscardedBeforeWrite | WriteOutcome::FlushedOrNonFrame),
+            ) if !frame.data.graphics.is_empty() => Some(
                 super::super::frame_output::kitty_graphics_image_ids(&frame.data.graphics),
             ),
             _ => None,
@@ -306,17 +320,31 @@ impl Handle {
         state.active = None;
         state.bytes -= queued.cost;
         match result {
-            Ok(Some(cleared)) => {
+            Ok(WriteOutcome::Presented(cleared)) => {
                 state.feedback.cleared = Some(state.feedback.cleared.unwrap_or(false) || cleared);
                 #[cfg(test)]
                 if let Command::Frame(frame) = &queued.command {
                     state.presented = frame.sequence;
                 }
             }
-            Ok(None) => {
-                if matches!(&queued.command, Command::Frame(frame) if frame.epoch == self.frame_epoch())
-                {
-                    state.feedback.discarded_frame = true;
+            Ok(
+                outcome @ (WriteOutcome::DiscardedBeforeWrite | WriteOutcome::FlushedOrNonFrame),
+            ) => {
+                if let Command::Frame(frame) = &queued.command {
+                    if frame.epoch == self.frame_epoch() {
+                        state.feedback.discarded_frame = true;
+                    }
+                    if matches!(outcome, WriteOutcome::DiscardedBeforeWrite) {
+                        if let Some(trace) = frame.input_trace {
+                            state.feedback.discarded_input_trace =
+                                Some(match state.feedback.discarded_input_trace.take() {
+                                    Some(older) => {
+                                        crate::client::perf::InputTrace::coalesce(older, trace)
+                                    }
+                                    None => trace,
+                                });
+                        }
+                    }
                 }
                 if let Some(ids) = discarded_images {
                     state

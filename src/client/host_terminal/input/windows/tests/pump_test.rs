@@ -1,6 +1,23 @@
 use super::*;
 
 #[test]
+fn vti_physical_escape_preserves_original_read_time_across_idle_release() {
+    use std::time::{Duration, Instant};
+    let mut mapper = WindowsInputMapper::default();
+    let mut pump = WindowsInputPump::default();
+    let read_at = Instant::now() - Duration::from_millis(65);
+    let items = mapper.translate(key_vk_with_scan_unicode(0x1b, 0x01, '\x1b', 0));
+    for item in items {
+        let (events, _) = pump.process_at(item, read_at);
+        assert!(events.is_empty(), "physical Escape buffers until idle");
+    }
+    let now = Instant::now();
+    let (released, released_at) = pump.idle_at(now);
+    assert_eq!(released.len(), 1);
+    assert_eq!(released_at, read_at);
+}
+
+#[test]
 fn vti_bracketed_paste_records_emit_single_paste() {
     let records = "\x1b[200~alpha\rbravo\rcharlie\x1b[201~"
         .chars()

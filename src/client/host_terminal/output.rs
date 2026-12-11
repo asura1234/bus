@@ -11,7 +11,7 @@ use crate::protocol::{
     wire::{CursorState, FrameData, PaneSurfacePatchRow},
 };
 use metrics::OutputMetrics;
-use queue::{Command, Feedback, Frame, Handle, Patch, Shared};
+use queue::{Command, Feedback, Frame, Handle, Patch, Shared, WriteOutcome};
 pub(in crate::client) use routing::{busy, stdout, suspend};
 use std::{
     io::{self, Write},
@@ -120,7 +120,7 @@ impl TerminalOutput {
         let mut latest = frame.clone();
         latest.graphics.clear();
         self.sequence = self.sequence.wrapping_add(1);
-        self.handle.push(Command::Frame(Frame {
+        self.handle.push(Command::Frame(Box::new(Frame {
             data: frame,
             repaint,
             invalidate: self.invalidate,
@@ -129,7 +129,7 @@ impl TerminalOutput {
             epoch: self.handle.frame_epoch(),
             patch,
             input_trace,
-        }))?;
+        })))?;
         self.latest = Some(latest);
         self.invalidate = false;
         Ok(())
@@ -232,12 +232,12 @@ fn write_command(
     command: &Command,
     handle: &Handle,
     host_grid: &impl Fn() -> Option<(u16, u16)>,
-) -> io::Result<Option<bool>> {
+) -> io::Result<WriteOutcome> {
     let metrics = handle.0.metrics;
     match command {
         Command::Frame(request) => {
             if request.epoch != handle.frame_epoch() {
-                return Ok(None);
+                return Ok(WriteOutcome::DiscardedBeforeWrite);
             }
             // Query at the write boundary, including during the interval
             // before the resize event reaches the UI.
@@ -261,10 +261,10 @@ fn write_command(
                     )? {
                         PatchOutcome::Presented => {
                             *sequence = request.sequence;
-                            return Ok(Some(false));
+                            return Ok(WriteOutcome::Presented(false));
                         }
                         PatchOutcome::NeedsFrame => {}
-                        PatchOutcome::Stale => return Ok(None),
+                        PatchOutcome::Stale => return Ok(WriteOutcome::DiscardedBeforeWrite),
                     }
                 }
             }
@@ -286,7 +286,7 @@ fn write_command(
             drop(encode);
             if !is_current() {
                 encoder.invalidate();
-                return Ok(None);
+                return Ok(WriteOutcome::DiscardedBeforeWrite);
             }
             metrics.frame.encoded_bytes.add(
                 encoded.bytes.len() as u64
@@ -310,12 +310,12 @@ fn write_command(
             }
             if !is_current() {
                 encoder.invalidate();
-                return Ok(None);
+                return Ok(WriteOutcome::FlushedOrNonFrame);
             }
             // The only baseline commit: all bytes and the flush succeeded.
             encoder.commit(frame, encoded);
             *sequence = request.sequence;
-            Ok(Some(cleared))
+            Ok(WriteOutcome::Presented(cleared))
         }
         Command::EncodedFrame(bytes) | Command::Bytes(bytes) => {
             // Legacy frames arrive encoded; only their actual owner I/O is
@@ -330,12 +330,12 @@ fn write_command(
             drop(write);
             let _flush = operation.map(|operation| operation.flush.start());
             writer.flush()?;
-            Ok(None)
+            Ok(WriteOutcome::FlushedOrNonFrame)
         }
         Command::Graphics(bytes) => {
             super::frame_output::write_encoded_frame_with_graphics(&mut *writer, &[], bytes)?;
             writer.flush()?;
-            Ok(None)
+            Ok(WriteOutcome::FlushedOrNonFrame)
         }
     }
 }

@@ -12,9 +12,11 @@ use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 pub(in crate::client) use input_trace::has_keystroke_client_event;
+#[cfg(unix)]
+pub(in crate::client) use input_trace::is_keystroke_raw_event;
 pub(in crate::client) use input_trace::{
-    complete_input_trace, is_keystroke_raw_event, take_overlay_key_p95_ms, InputTrace,
-    INPUT_COMPOSE, INPUT_HANDLE, INPUT_QUEUE,
+    complete_input_trace, take_overlay_key_p95_ms, InputTrace, INPUT_COMPOSE, INPUT_HANDLE,
+    INPUT_QUEUE,
 };
 
 /// One UI loop iteration: handling an input, server message, resize or timer event.

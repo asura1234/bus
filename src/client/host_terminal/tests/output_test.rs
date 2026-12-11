@@ -572,6 +572,9 @@ fn output_worker_panic_is_reported_to_the_ui_loop() {
 
 #[test]
 fn coalesced_frames_keep_oldest_input_read_timestamp() {
+    let _serial = crate::client::perf::input_trace::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let (mut output, state, entered) = slow(false);
     output.frame(frame("A", 4), false, false).unwrap();
     entered.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -584,6 +587,7 @@ fn coalesced_frames_keep_oldest_input_read_timestamp() {
         handle_us: 500,
         compose_us: 1_000,
         present_us: 200,
+        output_wait_us: 0,
         present_queued_at: older_read + Duration::from_millis(12),
     };
     let newer = crate::client::perf::InputTrace {
@@ -592,6 +596,7 @@ fn coalesced_frames_keep_oldest_input_read_timestamp() {
         handle_us: 400,
         compose_us: 1_200,
         present_us: 300,
+        output_wait_us: 0,
         present_queued_at: newer_read + Duration::from_millis(3),
     };
     // Drain prior e2e samples so we isolate this test's measurement.
@@ -623,6 +628,9 @@ fn coalesced_frames_keep_oldest_input_read_timestamp() {
 
 #[test]
 fn ui_thread_delay_before_mailbox_admission_is_charged_to_present_not_output() {
+    let _serial = crate::client::perf::input_trace::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let mut output = TerminalOutput::with_writer(io::sink()).unwrap();
     let _ = crate::client::perf::input_trace::INPUT_PRESENT.take();
     let _ = crate::client::perf::input_trace::INPUT_OUTPUT.take();
@@ -633,6 +641,7 @@ fn ui_thread_delay_before_mailbox_admission_is_charged_to_present_not_output() {
         handle_us: 500,
         compose_us: 1_000,
         present_us: 0,
+        output_wait_us: 0,
         present_queued_at: now - Duration::from_millis(30),
     };
     output
@@ -648,4 +657,56 @@ fn ui_thread_delay_before_mailbox_admission_is_charged_to_present_not_output() {
         .expect("output sample");
     assert!(present.max_us >= 25_000, "present={present:?}");
     assert!(out.max_us < 25_000, "output={out:?}");
+}
+
+#[test]
+fn pre_write_resize_discard_returns_input_trace_in_feedback() {
+    let _serial = crate::client::perf::input_trace::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let grid = Arc::new((AtomicU16::new(8), AtomicU16::new(1)));
+    let grid_ref = grid.clone();
+    let (mut output, state, _entered) = slow_with_grid(false, move || {
+        Some((
+            grid_ref.0.load(Ordering::Acquire),
+            grid_ref.1.load(Ordering::Acquire),
+        ))
+    });
+    release(&state);
+    let _ = crate::client::perf::input_trace::INPUT_E2E.take();
+    let now = std::time::Instant::now();
+    let trace = crate::client::perf::InputTrace {
+        read_at: now - Duration::from_millis(40),
+        queue_us: 1_000,
+        handle_us: 500,
+        compose_us: 1_000,
+        present_us: 0,
+        output_wait_us: 0,
+        present_queued_at: now,
+    };
+    // Frame width 4 mismatches host grid width 8 -> discarded before write.
+    output
+        .frame_with_input_trace(frame("R", 4), false, false, Some(trace))
+        .unwrap();
+    output.wait_idle();
+    let feedback = output.feedback().unwrap();
+    assert!(feedback.discarded_frame);
+    let returned = feedback
+        .discarded_input_trace
+        .expect("pre-write discard must return unflushed input trace");
+    assert_eq!(returned.read_at, trace.read_at);
+    assert!(crate::client::perf::input_trace::INPUT_E2E.take().is_none());
+
+    // Recovery frame at matching width 8 writes once and records 1 e2e sample.
+    output
+        .frame_with_input_trace(frame("R", 8), false, false, Some(returned))
+        .unwrap();
+    output.wait_idle();
+    let fb2 = output.feedback().unwrap();
+    assert!(fb2.discarded_input_trace.is_none());
+    let e2e = crate::client::perf::input_trace::INPUT_E2E
+        .take()
+        .expect("recovery flush recorded e2e");
+    assert_eq!(e2e.count, 1);
+    output.finish().unwrap();
 }

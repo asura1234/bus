@@ -22,6 +22,10 @@ pub(crate) static INPUT_OUTPUT: Timer = Timer::new("client.input.output_ms");
 /// Hero metric: `stdout.flush()` done minus oldest coalesced `stdin` read timestamp.
 pub(crate) static INPUT_E2E: Timer = Timer::new("client.input.e2e_ms");
 
+/// Serializes unit tests that drain the global `INPUT_*` static timers.
+#[cfg(test)]
+pub(in crate::client) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Threshold above which a structured `slow_input` record is emitted to `perf/client.jsonl`.
 pub(crate) const SLOW_INPUT_THRESHOLD_MS: f64 = 50.0;
 /// Rate limit for `slow_input` JSONL records (at most 5 per second -> 200 ms spacing).
@@ -46,7 +50,11 @@ pub(in crate::client) struct InputTrace {
     pub(in crate::client) handle_us: u64,
     pub(in crate::client) compose_us: u64,
     pub(in crate::client) present_us: u64,
-    /// Holds `compose_done_at` until `mark_admitted` replaces it with mailbox admission time.
+    /// Terminal output backpressure wait while composition was deferred (`output::busy()`),
+    /// folded into `output_ms` on completion so all five stages account for `e2e_ms`.
+    pub(in crate::client) output_wait_us: u64,
+    /// Anchor timestamp: holds deferral start while deferred, `compose_done_at` until
+    /// `mark_admitted`, then actual mailbox admission time until `stdout.flush()` completes.
     pub(in crate::client) present_queued_at: Instant,
 }
 
@@ -60,8 +68,17 @@ impl InputTrace {
             handle_us: older.handle_us.max(newer.handle_us),
             compose_us: older.compose_us.max(newer.compose_us),
             present_us: older.present_us.max(newer.present_us),
+            output_wait_us: older.output_wait_us.max(newer.output_wait_us),
             present_queued_at: older.present_queued_at.min(newer.present_queued_at),
         }
+    }
+
+    /// Accumulates elapsed backpressure wait when a previously deferred trace is finally composed.
+    pub(in crate::client) fn finish_deferred_wait(&mut self, compose_started: Instant) {
+        let wait = compose_started.saturating_duration_since(self.present_queued_at);
+        self.output_wait_us = self
+            .output_wait_us
+            .saturating_add(u64::try_from(wait.as_micros()).unwrap_or(u64::MAX));
     }
 
     /// Marks actual mailbox admission on `host-output`: measures `present_ms` from
@@ -76,6 +93,7 @@ impl InputTrace {
 
 /// Returns true iff `event` represents interactive keyboard input (key press/repeat,
 /// text commit, or paste) rather than key release, focus, palette, mouse, or geometry replies.
+#[cfg(unix)]
 pub(in crate::client) fn is_keystroke_raw_event(
     event: &crate::protocol::keys::host::RawInputEvent,
 ) -> bool {
@@ -174,7 +192,8 @@ pub(crate) fn classify_slow_input(s: &SlowInputStages) -> SlowInputCause {
 /// on `host-output`, updates the live overlay keystroke histogram, and emits a rate-limited
 /// `slow_input` record when `e2e_ms >= 50 ms`.
 pub(in crate::client) fn complete_input_trace(trace: InputTrace, flushed_at: Instant) {
-    let output = flushed_at.saturating_duration_since(trace.present_queued_at);
+    let flush_wait = flushed_at.saturating_duration_since(trace.present_queued_at);
+    let output = flush_wait.saturating_add(Duration::from_micros(trace.output_wait_us));
     let e2e = flushed_at.saturating_duration_since(trace.read_at);
     INPUT_OUTPUT.record_quiet(output);
     INPUT_E2E.record_quiet(e2e);

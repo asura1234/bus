@@ -5,7 +5,12 @@ use super::records::PlatformInputItem;
 pub(super) struct WindowsInputPump {
     framer: crate::protocol::keys::host::RawInputFramer,
     paste_from_win32_key_records: bool,
-    pending_physical_escape: Option<(crate::protocol::wire::ClientInputEvent, bool)>,
+    pending_physical_escape: Option<(
+        crate::protocol::wire::ClientInputEvent,
+        bool,
+        std::time::Instant,
+    )>,
+    pending_raw_read_at: Option<std::time::Instant>,
 }
 
 impl Default for WindowsInputPump {
@@ -14,17 +19,31 @@ impl Default for WindowsInputPump {
             framer: crate::protocol::keys::host::RawInputFramer::for_host_input(),
             paste_from_win32_key_records: false,
             pending_physical_escape: None,
+            pending_raw_read_at: None,
         }
     }
 }
 
 impl WindowsInputPump {
+    #[cfg(test)]
     pub(super) fn process(
         &mut self,
         item: PlatformInputItem,
     ) -> Vec<crate::protocol::wire::ClientInputEvent> {
+        self.process_at(item, std::time::Instant::now()).0
+    }
+
+    pub(super) fn process_at(
+        &mut self,
+        item: PlatformInputItem,
+        read_at: std::time::Instant,
+    ) -> (
+        Vec<crate::protocol::wire::ClientInputEvent>,
+        std::time::Instant,
+    ) {
         let mut events = Vec::new();
-        if let Some((escape, open_bracket)) = self.pending_physical_escape.take() {
+        let mut batch_read_at = read_at;
+        if let Some((escape, open_bracket, esc_read_at)) = self.pending_physical_escape.take() {
             let raw_bytes = item.raw_bytes();
             let continues_sgr = if open_bracket {
                 raw_bytes.is_some_and(|bytes| bytes.starts_with(b"<"))
@@ -35,26 +54,34 @@ impl WindowsInputPump {
                 let prefix: &[u8] = if open_bracket { b"\x1b[" } else { b"\x1b" };
                 let raw_events = self.framer.push(prefix);
                 events.extend(self.process_raw_events(raw_events));
+                self.note_framer_read_at(esc_read_at);
+                batch_read_at = batch_read_at.min(esc_read_at);
             } else if !open_bracket && raw_bytes == Some(b"[") {
-                self.pending_physical_escape = Some((escape, true));
-                return events;
+                self.pending_physical_escape = Some((escape, true, esc_read_at));
+                return (events, esc_read_at);
             } else {
                 events.push(escape);
+                batch_read_at = batch_read_at.min(esc_read_at);
                 if open_bracket {
                     let raw_events = self.framer.push(b"[");
                     events.extend(self.process_raw_events(raw_events));
+                    self.note_framer_read_at(esc_read_at);
                 }
             }
         }
         if let Some(escape) = item.physical_escape_press() {
             if !self.framer.has_pending_bracketed_paste() {
+                if let Some(prev) = self.pending_raw_read_at.take() {
+                    batch_read_at = batch_read_at.min(prev);
+                }
                 let raw_events = self.framer.flush_timeout();
                 events.extend(self.process_raw_events(raw_events));
-                self.pending_physical_escape = Some((escape, false));
-                return events;
+                self.pending_physical_escape = Some((escape, false, read_at));
+                return (events, batch_read_at);
             }
         }
 
+        let prev_raw = self.pending_raw_read_at;
         let mut next = match item {
             PlatformInputItem::Bytes(bytes) => {
                 let raw_events = self.framer.push(&bytes);
@@ -108,22 +135,59 @@ impl WindowsInputPump {
                 }
             }
         };
+        if !next.is_empty() {
+            if let Some(prev) = prev_raw {
+                batch_read_at = batch_read_at.min(prev);
+            }
+        }
+        self.note_framer_read_at(read_at);
         events.append(&mut next);
-        events
+        (events, batch_read_at)
     }
 
+    #[cfg(test)]
     pub(super) fn idle(&mut self) -> Vec<crate::protocol::wire::ClientInputEvent> {
+        self.idle_at(std::time::Instant::now()).0
+    }
+
+    pub(super) fn idle_at(
+        &mut self,
+        now: std::time::Instant,
+    ) -> (
+        Vec<crate::protocol::wire::ClientInputEvent>,
+        std::time::Instant,
+    ) {
         let mut events = Vec::new();
-        if let Some((escape, open_bracket)) = self.pending_physical_escape.take() {
+        let mut batch_read_at = now;
+        if let Some((escape, open_bracket, esc_read_at)) = self.pending_physical_escape.take() {
             events.push(escape);
+            batch_read_at = batch_read_at.min(esc_read_at);
             if open_bracket {
                 let raw_events = self.framer.push(b"[");
                 events.extend(self.process_raw_events(raw_events));
+                self.note_framer_read_at(esc_read_at);
             }
+        }
+        if let Some(prev) = self.pending_raw_read_at.take() {
+            batch_read_at = batch_read_at.min(prev);
         }
         let raw_events = self.framer.flush_timeout();
         events.extend(self.process_raw_events(raw_events));
-        events
+        if self.framer.has_pending_input() {
+            self.pending_raw_read_at = Some(batch_read_at);
+        }
+        (events, batch_read_at)
+    }
+
+    fn note_framer_read_at(&mut self, read_at: std::time::Instant) {
+        if self.framer.has_pending_input() {
+            self.pending_raw_read_at = Some(
+                self.pending_raw_read_at
+                    .map_or(read_at, |prev| prev.min(read_at)),
+            );
+        } else {
+            self.pending_raw_read_at = None;
+        }
     }
 
     fn process_raw_events(

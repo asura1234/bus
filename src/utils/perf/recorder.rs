@@ -236,7 +236,7 @@ pub(super) struct Recorder {
     machine: super::machine::Sampler,
     capture_levels: BTreeMap<&'static str, (u64, u64)>,
     capture_suppressed: BTreeMap<&'static str, (u64, &'static str)>,
-    last_window_at: Option<Instant>,
+    last_window_at: Instant,
 }
 
 impl Recorder {
@@ -273,7 +273,7 @@ impl Recorder {
             machine: super::machine::Sampler::spawn(hooks.machine),
             capture_levels: BTreeMap::new(),
             capture_suppressed: BTreeMap::new(),
-            last_window_at: None,
+            last_window_at: Instant::now(),
         })
     }
 
@@ -293,7 +293,9 @@ impl Recorder {
         record.insert("dev_tools".into(), json!(cfg!(feature = "dev-tools")));
         record.insert("monotonic_us".into(), json!(now_us()));
         self.append(&Value::Object(record));
-        let mut next_window = Instant::now() + self.options.window;
+        let started = Instant::now();
+        self.last_window_at = started;
+        let mut next_window = started + self.options.window;
         loop {
             while let Ok(custom) = events.try_recv() {
                 self.append_custom(custom);
@@ -372,10 +374,8 @@ impl Recorder {
         registry: &Registry,
     ) -> Value {
         let mut record = self.base("window");
-        let window_dur = self.last_window_at.map_or(self.options.window, |prev| {
-            now.saturating_duration_since(prev)
-        });
-        self.last_window_at = Some(now);
+        let window_dur = now.saturating_duration_since(self.last_window_at);
+        self.last_window_at = now;
         record.insert("window_ms".into(), json!(round_ms(window_dur.as_micros())));
         if let Some(message) = super::operation::snapshot() {
             record.insert("active_message".into(), message);

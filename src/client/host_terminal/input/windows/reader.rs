@@ -26,9 +26,10 @@ pub(in crate::client::host_terminal::input) fn raw_console_reader_loop(
                 process_platform_input_items(items, read_at, &mut pump, &mut handoff);
             }
             WindowsInputItems::Idle => {
-                let read_at = std::time::Instant::now();
-                process_platform_input_items(mapper.idle(), read_at, &mut pump, &mut handoff);
-                handoff.push_at(pump.idle(), read_at);
+                let now = std::time::Instant::now();
+                process_platform_input_items(mapper.idle(), now, &mut pump, &mut handoff);
+                let (idle_events, idle_read_at) = pump.idle_at(now);
+                handoff.push_at(idle_events, idle_read_at);
             }
             WindowsInputItems::Closed => return,
         }
@@ -46,7 +47,8 @@ fn process_platform_input_items(
     handoff: &mut WindowsInputHandoff,
 ) {
     for item in items {
-        handoff.push_at(pump.process(item), read_at);
+        let (events, event_read_at) = pump.process_at(item, read_at);
+        handoff.push_at(events, event_read_at);
     }
 }
 

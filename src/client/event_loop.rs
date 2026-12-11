@@ -502,24 +502,27 @@ impl ClientLoopDriver {
                         0
                     },
                     present_us: 0,
-                    present_queued_at: compose_done,
+                    output_wait_us: 0,
+                    present_queued_at: if frame.is_some() { compose_done } else { done },
                 })
             }
             _ => None,
         };
         let input_trace = if frame.is_some() {
-            let mut merged = match (shell.pending_input_trace.take(), new_trace) {
-                (Some(older), Some(newer)) => Some(perf::InputTrace::coalesce(older, newer)),
-                (Some(mut older), None) => {
-                    if let Some(started) = compose_started {
-                        let compose = compose_done.saturating_duration_since(started);
-                        older.compose_us = older
-                            .compose_us
-                            .max(u64::try_from(compose.as_micros()).unwrap_or(u64::MAX));
-                    }
-                    older.present_queued_at = compose_done;
-                    Some(older)
+            let pending = shell.pending_input_trace.take().map(|mut older| {
+                if let Some(started) = compose_started {
+                    older.finish_deferred_wait(started);
+                    let compose = compose_done.saturating_duration_since(started);
+                    older.compose_us = older
+                        .compose_us
+                        .max(u64::try_from(compose.as_micros()).unwrap_or(u64::MAX));
                 }
+                older.present_queued_at = compose_done;
+                older
+            });
+            let mut merged = match (pending, new_trace) {
+                (Some(older), Some(newer)) => Some(perf::InputTrace::coalesce(older, newer)),
+                (Some(older), None) => Some(older),
                 (None, newer) => newer,
             };
             if let Some(trace) = merged.as_mut() {
@@ -604,12 +607,15 @@ impl ClientLoopDriver {
             .filter(|shell| shell.has_bus())
             .and_then(|shell| shell.compose(new_cols, new_rows));
         if let Some(frame) = frame {
+            let compose_done = std::time::Instant::now();
             if let Some(shell) = state.shell.as_mut() {
                 if let Some(trace) = shell.pending_input_trace.as_mut() {
-                    let compose = compose_started.elapsed();
+                    trace.finish_deferred_wait(compose_started);
+                    let compose = compose_done.saturating_duration_since(compose_started);
                     trace.compose_us = trace
                         .compose_us
                         .max(u64::try_from(compose.as_micros()).unwrap_or(u64::MAX));
+                    trace.present_queued_at = compose_done;
                     perf::INPUT_COMPOSE.record_quiet(Duration::from_micros(trace.compose_us));
                 }
             }

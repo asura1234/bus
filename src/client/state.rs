@@ -44,6 +44,14 @@ impl ClientState {
             .output
             .feedback()
             .inspect_err(|_| self.request_repaint())?;
+        if let Some(trace) = feedback.discarded_input_trace {
+            if let Some(shell) = self.shell.as_mut() {
+                shell.pending_input_trace = Some(match shell.pending_input_trace.take() {
+                    Some(older) => super::perf::InputTrace::coalesce(older, trace),
+                    None => trace,
+                });
+            }
+        }
         if feedback.discarded_frame {
             self.request_repaint();
             if let Some(shell) = self.shell.as_mut() {
@@ -87,12 +95,14 @@ impl ClientState {
     }
 
     pub(super) fn present_frame(&mut self, frame_data: FrameData) {
+        let now = std::time::Instant::now();
         let pending = self
             .shell
             .as_mut()
             .and_then(|shell| shell.pending_input_trace.take())
             .map(|mut trace| {
-                trace.present_queued_at = std::time::Instant::now();
+                trace.finish_deferred_wait(now);
+                trace.present_queued_at = now;
                 trace
             });
         self.present_frame_with_input_trace(frame_data, pending);

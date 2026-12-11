@@ -233,6 +233,9 @@ fn a_disconnect_from_the_replacement_is_not_mistaken_for_the_old_reader() {
 #[test]
 fn focus_in_does_not_record_keystroke_and_deferred_key_records_once_on_next_paint() {
     use std::sync::{Condvar, Mutex};
+    let _serial = crate::client::perf::input_trace::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
 
     struct BlockingWriter(
         Arc<(Mutex<bool>, Condvar)>,
@@ -302,11 +305,12 @@ fn focus_in_does_not_record_keystroke_and_deferred_key_records_once_on_next_pain
     entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
     // Type 'x' while output is busy: compose defers, trace retained.
+    let _ = crate::client::perf::input_trace::INPUT_OUTPUT.take();
     driver
         .handle_event(
             ClientLoopEvent::StdinInput {
                 data: b"x".to_vec(),
-                read_at: Instant::now() - Duration::from_millis(20),
+                read_at: Instant::now() - Duration::from_millis(5),
             },
             Instant::now(),
             &mut timer,
@@ -320,7 +324,8 @@ fn focus_in_does_not_record_keystroke_and_deferred_key_records_once_on_next_pain
         .pending_input_trace
         .is_some());
 
-    // Release output; next tick paints deferred frame and emits exactly 1 e2e sample.
+    // Hold output backpressure for 60ms so the deferred wait clearly exceeds the 5ms queue time.
+    std::thread::sleep(Duration::from_millis(60));
     *gate.0.lock().unwrap() = true;
     gate.1.notify_all();
     driver.state.output.wait_idle();
@@ -338,7 +343,14 @@ fn focus_in_does_not_record_keystroke_and_deferred_key_records_once_on_next_pain
     let e2e = crate::client::perf::input_trace::INPUT_E2E
         .take()
         .expect("deferred keystroke emitted e2e sample");
+    let out = crate::client::perf::input_trace::INPUT_OUTPUT
+        .take()
+        .expect("deferred keystroke attributed backpressure wait to output");
     assert_eq!(e2e.count, 1);
+    assert!(
+        out.max_us >= 50_000,
+        "output_ms must include deferred backpressure wait (>=50ms), got {out:?}"
+    );
 
     // Subsequent unrelated repaint must emit zero additional e2e samples.
     driver

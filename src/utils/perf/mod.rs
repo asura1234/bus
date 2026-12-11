@@ -5,7 +5,7 @@
 //! iteration is busy. The `bus-perf` thread in [`recorder`] drains them into a
 //! JSONL file once per window and reports loops that stay busy too long.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -26,10 +26,9 @@ pub(crate) const SLOW_OP: Duration = Duration::from_millis(100);
 /// Slow-operation WARNs per timer are limited to one per interval.
 const WARN_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Durations of one kind of operation; drained once per window.
-pub(crate) struct Timer {
-    name: &'static str,
-    registered: AtomicBool,
+/// One lock-free accumulation slot inside a double-buffered [`Timer`].
+struct TimerSlot {
+    inflight: AtomicUsize,
     count: AtomicU64,
     total_us: AtomicU64,
     max_us: AtomicU64,
@@ -37,6 +36,67 @@ pub(crate) struct Timer {
     over_100ms: AtomicU64,
     over_1s: AtomicU64,
     histogram: histogram::AtomicHistogram,
+}
+
+impl TimerSlot {
+    const fn new() -> Self {
+        Self {
+            inflight: AtomicUsize::new(0),
+            count: AtomicU64::new(0),
+            total_us: AtomicU64::new(0),
+            max_us: AtomicU64::new(0),
+            over_16ms: AtomicU64::new(0),
+            over_100ms: AtomicU64::new(0),
+            over_1s: AtomicU64::new(0),
+            histogram: histogram::AtomicHistogram::new(),
+        }
+    }
+
+    #[inline]
+    fn record_us(&self, us: u64) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.total_us.fetch_add(us, Ordering::Relaxed);
+        self.max_us.fetch_max(us, Ordering::Relaxed);
+        if us >= 16_000 {
+            self.over_16ms.fetch_add(1, Ordering::Relaxed);
+        }
+        if us >= 100_000 {
+            self.over_100ms.fetch_add(1, Ordering::Relaxed);
+        }
+        if us >= 1_000_000 {
+            self.over_1s.fetch_add(1, Ordering::Relaxed);
+        }
+        self.histogram.record_us(us);
+    }
+
+    fn drain_quiescent(&self) -> Option<TimerWindow> {
+        let count = self.count.swap(0, Ordering::Relaxed);
+        if count == 0 {
+            return None;
+        }
+        Some(TimerWindow {
+            count,
+            total_us: self.total_us.swap(0, Ordering::Relaxed),
+            max_us: self.max_us.swap(0, Ordering::Relaxed),
+            over_16ms: self.over_16ms.swap(0, Ordering::Relaxed),
+            over_100ms: self.over_100ms.swap(0, Ordering::Relaxed),
+            over_1s: self.over_1s.swap(0, Ordering::Relaxed),
+            buckets: self.histogram.take(),
+        })
+    }
+}
+
+/// Durations of one kind of operation; drained once per window.
+///
+/// Double-buffered across two atomic slots so concurrent recording stays
+/// lock-free and zero-allocation while every drained window holds a consistent
+/// population across `count`, `total_us`, `max_us`, and `buckets`.
+pub(crate) struct Timer {
+    name: &'static str,
+    registered: AtomicBool,
+    active: AtomicUsize,
+    drain_lock: Mutex<()>,
+    slots: [TimerSlot; 2],
     last_warn_us: AtomicU64,
     suppressed: AtomicU64,
 }
@@ -57,13 +117,9 @@ impl Timer {
         Self {
             name,
             registered: AtomicBool::new(false),
-            count: AtomicU64::new(0),
-            total_us: AtomicU64::new(0),
-            max_us: AtomicU64::new(0),
-            over_16ms: AtomicU64::new(0),
-            over_100ms: AtomicU64::new(0),
-            over_1s: AtomicU64::new(0),
-            histogram: histogram::AtomicHistogram::new(),
+            active: AtomicUsize::new(0),
+            drain_lock: Mutex::new(()),
+            slots: [TimerSlot::new(), TimerSlot::new()],
             last_warn_us: AtomicU64::new(0),
             suppressed: AtomicU64::new(0),
         }
@@ -89,19 +145,19 @@ impl Timer {
 
     fn record_unregistered(&self, elapsed: Duration) {
         let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
-        self.total_us.fetch_add(us, Ordering::Relaxed);
-        self.max_us.fetch_max(us, Ordering::Relaxed);
-        if us >= 16_000 {
-            self.over_16ms.fetch_add(1, Ordering::Relaxed);
-        }
-        if us >= 100_000 {
-            self.over_100ms.fetch_add(1, Ordering::Relaxed);
-        }
-        if us >= 1_000_000 {
-            self.over_1s.fetch_add(1, Ordering::Relaxed);
-        }
-        self.histogram.record_us(us);
-        self.count.fetch_add(1, Ordering::Release);
+        // Lock-free quiescent-slot entry: SeqCst orders inflight++ before re-reading active,
+        // matching take()'s SeqCst flip + inflight load so each sample lands in one complete window.
+        let slot = loop {
+            let idx = self.active.load(Ordering::Acquire);
+            let slot = &self.slots[idx];
+            slot.inflight.fetch_add(1, Ordering::SeqCst);
+            if self.active.load(Ordering::SeqCst) == idx {
+                break slot;
+            }
+            slot.inflight.fetch_sub(1, Ordering::Release);
+        };
+        slot.record_us(us);
+        slot.inflight.fetch_sub(1, Ordering::Release);
     }
 
     /// Records one operation and logs a WARN naming it when it took
@@ -163,22 +219,13 @@ impl Timer {
     }
 
     pub(crate) fn take(&self) -> Option<TimerWindow> {
-        let count = self.count.swap(0, Ordering::Acquire);
-        let buckets = self.histogram.take();
-        let bucket_sum: u64 = buckets.iter().copied().sum();
-        if count == 0 && bucket_sum == 0 {
-            return None;
+        let _drain = self.drain_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let prev = self.active.fetch_xor(1, Ordering::SeqCst);
+        let slot = &self.slots[prev];
+        while slot.inflight.load(Ordering::SeqCst) != 0 {
+            std::hint::spin_loop();
         }
-        let window = TimerWindow {
-            count,
-            total_us: self.total_us.swap(0, Ordering::Relaxed),
-            max_us: self.max_us.swap(0, Ordering::Relaxed),
-            over_16ms: self.over_16ms.swap(0, Ordering::Relaxed),
-            over_100ms: self.over_100ms.swap(0, Ordering::Relaxed),
-            over_1s: self.over_1s.swap(0, Ordering::Relaxed),
-            buckets,
-        };
-        Some(window)
+        slot.drain_quiescent()
     }
 }
 

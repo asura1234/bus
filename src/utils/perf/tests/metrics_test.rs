@@ -230,8 +230,19 @@ fn concurrent_timer_drains_preserve_all_histogram_buckets() {
     let mut total_buckets = 0u64;
     loop {
         if let Some(win) = TIMER.take() {
+            let bucket_sum: u64 = win.buckets.iter().copied().sum();
+            assert_eq!(
+                win.count, bucket_sum,
+                "each emitted window must have consistent count and buckets: {win:?}"
+            );
+            assert_eq!(
+                win.total_us,
+                win.count * 12_000,
+                "each emitted window must have exact total_us: {win:?}"
+            );
+            assert_eq!(win.max_us, 12_000, "each window max_us: {win:?}");
             total_count += win.count;
-            total_buckets += win.buckets.iter().copied().sum::<u64>();
+            total_buckets += bucket_sum;
         }
         if done.load(std::sync::atomic::Ordering::Acquire) {
             break;
@@ -239,8 +250,11 @@ fn concurrent_timer_drains_preserve_all_histogram_buckets() {
     }
     producer.join().unwrap();
     if let Some(win) = TIMER.take() {
+        let bucket_sum: u64 = win.buckets.iter().copied().sum();
+        assert_eq!(win.count, bucket_sum);
+        assert_eq!(win.total_us, win.count * 12_000);
         total_count += win.count;
-        total_buckets += win.buckets.iter().copied().sum::<u64>();
+        total_buckets += bucket_sum;
     }
     assert_eq!(total_count, 20_000);
     assert_eq!(total_buckets, 20_000);

@@ -400,13 +400,13 @@ fn a_frame_coalesced_behind_an_active_write_keeps_its_first_enqueue_age() {
     output.frame(frame("C", 4), false, false).unwrap();
     assert_eq!(METRICS.coalesced.take(), Some(1));
     METRICS.pending_age_ms.take();
-    handle.complete(active, Ok(Some(false)));
+    handle.complete(active, Ok(WriteOutcome::Presented(false)));
     assert!(
         METRICS.pending_age_ms.take().unwrap().last >= 20,
         "after the active write completes, the queue front keeps the replaced frame's enqueue time"
     );
     let queued = handle.next().unwrap();
-    handle.complete(queued, Ok(Some(false)));
+    handle.complete(queued, Ok(WriteOutcome::Presented(false)));
     assert_eq!(METRICS.pending_age_ms.take().unwrap().last, 0);
 }
 

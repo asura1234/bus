@@ -9,6 +9,7 @@ fn coalesce_preserves_oldest_read_timestamp_and_worst_stages() {
         handle_us: 500,
         compose_us: 2_000,
         present_us: 300,
+        output_wait_us: 0,
         present_queued_at: base + Duration::from_millis(15),
     };
     let newer = InputTrace {
@@ -17,6 +18,7 @@ fn coalesce_preserves_oldest_read_timestamp_and_worst_stages() {
         handle_us: 1_500,
         compose_us: 1_000,
         present_us: 700,
+        output_wait_us: 0,
         present_queued_at: base + Duration::from_millis(25),
     };
     let merged = InputTrace::coalesce(older, newer);

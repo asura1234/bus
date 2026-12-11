@@ -268,6 +268,33 @@ fn records_are_appended_as_jsonl_under_the_session_perf_dir() {
 }
 
 #[test]
+fn first_window_measures_actual_elapsed_time_since_recording_started() {
+    let registry = Registry::new();
+    let (mut recorder, dir) = recorder(
+        "perf-first-window-elapsed",
+        PerfHooks {
+            sample: no_sample,
+            machine: || None,
+            capture_stacks: no_capture,
+        },
+    );
+    let started = Instant::now();
+    let first = recorder.window_record(started + Duration::from_millis(1_460), None, &registry);
+    let first_ms = first["window_ms"].as_f64().expect("window_ms");
+    assert!(
+        (1_400.0..=1_600.0).contains(&first_ms),
+        "expected ~1460ms for delayed first window, got {first_ms}"
+    );
+    let second = recorder.window_record(started + Duration::from_millis(4_710), None, &registry);
+    let second_ms = second["window_ms"].as_f64().expect("window_ms");
+    assert!(
+        (second_ms - 3_250.0).abs() < 1.0,
+        "expected 3250ms for second window, got {second_ms}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn watchdog_writes_stall_records_and_captures_stacks_once_per_cooldown() {
     static WATCH: LoopWatch = LoopWatch::new("test.rec.loop");
     let registry = Registry::new();
