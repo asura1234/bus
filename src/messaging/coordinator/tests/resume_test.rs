@@ -1266,7 +1266,6 @@ fn check_agy_cold_restore(pending_prior_start: bool) {
     const REPLACEMENT_SHELL_PID: u32 = 42202;
 
     struct RecordingTerminal {
-        native: crate::terminal::TerminalState,
         observe_session_reports: bool,
         info: schema::AgentInfo,
         inputs: Arc<Mutex<Vec<(String, String)>>>,
@@ -1309,23 +1308,12 @@ fn check_agy_cold_restore(pending_prior_start: bool) {
                         params.agent_session_id,
                         params.agent_session_path,
                     );
-                    self.native.set_agent_session_ref_for_session_start(
-                        params.source,
-                        params.agent,
-                        session,
-                        params.seq,
-                        params.session_start_source,
-                        &[],
-                    );
-                    self.info.agent_session =
-                        self.native.persisted_agent_session.as_ref().map(|s| {
-                            schema::AgentSessionInfo {
-                                source: s.source.clone(),
-                                agent: s.agent.clone(),
-                                kind: schema::AgentSessionRefKind::Id,
-                                value: s.session_ref.value.clone(),
-                            }
-                        });
+                    self.info.agent_session = session.map(|session_ref| schema::AgentSessionInfo {
+                        source: params.source,
+                        agent: params.agent,
+                        kind: schema::AgentSessionRefKind::Id,
+                        value: session_ref.value,
+                    });
                     Ok(ResponseResult::Ok {})
                 }
                 Method::AgentPromptIfIdleAtGeneration(params) if self.observe_session_reports => {
@@ -1407,15 +1395,9 @@ fn check_agy_cold_restore(pending_prior_start: bool) {
     crate::messaging::orchestration::write_prompt(&spool, role).unwrap();
     let inputs = Arc::new(Mutex::new(Vec::new()));
     let open = |info| {
-        let mut native = crate::terminal::TerminalState::new(
-            crate::utils::ids::TerminalId::alloc(),
-            root.join("project"),
-        );
-        native.detected_agent = Some(crate::agents::AgentKind::Antigravity);
         Worker::open(
             root.clone(),
             Box::new(RecordingTerminal {
-                native,
                 observe_session_reports: pending_prior_start,
                 info,
                 inputs: Arc::clone(&inputs),
