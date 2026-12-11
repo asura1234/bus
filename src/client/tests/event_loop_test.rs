@@ -482,3 +482,197 @@ fn a_deferred_mouse_press_precedes_later_keyboard_and_mouse_input() {
         );
     });
 }
+
+#[cfg(unix)]
+fn server_title_update() -> ClientLoopEvent {
+    ClientLoopEvent::ServerMessage {
+        connection_id: 0,
+        message: Box::new(crate::protocol::wire::ServerMessage::WindowTitle {
+            title: Some("build".into()),
+        }),
+        payload_bytes: 5,
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn first_key_after_server_only_traffic_precedes_a_newly_due_timer() {
+    let (keys, mut stdin) = crate::utils::perf::queue::channel(2);
+    let (updates, mut server) = crate::utils::perf::queue::channel(2);
+    let (mut deferred, mut open, mut fairness) = (None, true, StdinFairness::default());
+    let deadline = Instant::now() + Duration::from_millis(50);
+    for _ in 0..12 {
+        updates.try_send(server_title_update()).unwrap();
+        let event = next_stdin_or_select(
+            &mut deferred,
+            &mut stdin,
+            &mut open,
+            &mut server,
+            deadline,
+            &mut fairness,
+        )
+        .await;
+        assert!(matches!(event, ClientLoopEvent::ServerMessage { .. }));
+    }
+    keys.try_send(ClientLoopEvent::StdinInput(b"k".to_vec()))
+        .unwrap();
+    tokio::time::sleep_until(deadline.into()).await;
+    let first = next_stdin_or_select(
+        &mut deferred,
+        &mut stdin,
+        &mut open,
+        &mut server,
+        deadline,
+        &mut fairness,
+    )
+    .await;
+    assert_eq!(
+        perf::event_stage(&first),
+        "stdin_input",
+        "first key after server-only traffic"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn first_key_after_idle_ticks_precedes_a_new_server_frame() {
+    let (keys, mut stdin) = crate::utils::perf::queue::channel(2);
+    let (updates, mut server) = crate::utils::perf::queue::channel(2);
+    let (mut deferred, mut open, mut fairness) = (None, true, StdinFairness::default());
+    for _ in 0..12 {
+        let event = next_stdin_or_select(
+            &mut deferred,
+            &mut stdin,
+            &mut open,
+            &mut server,
+            Instant::now(),
+            &mut fairness,
+        )
+        .await;
+        assert!(matches!(event, ClientLoopEvent::Timer));
+    }
+    keys.try_send(ClientLoopEvent::StdinInput(b"k".to_vec()))
+        .unwrap();
+    updates.try_send(server_title_update()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let first = next_stdin_or_select(
+        &mut deferred,
+        &mut stdin,
+        &mut open,
+        &mut server,
+        deadline,
+        &mut fairness,
+    )
+    .await;
+    assert_eq!(
+        perf::event_stage(&first),
+        "stdin_input",
+        "first key after timer-only idle"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn successive_valid_pastes_stay_within_the_pane_message_budget() {
+    use crate::protocol::keys::host::RawInputByteFramer;
+    use crate::protocol::wire::{ClientPaneInputEvent, MAX_INPUT_PAYLOAD};
+
+    let (mut driver, sent) = driver(80);
+    let shell = driver.state.shell.as_mut().unwrap();
+    shell.bus = None;
+    shell.set_snapshot(Box::new(crate::client::compositor::tests::snapshot()));
+    let mut timer = timer::ClientLoopTimer::new();
+    let paste_size = 600 * 1024;
+    let mut framer = RawInputByteFramer::for_host_input();
+    let mut frames = Vec::new();
+    for character in ["a", "b"] {
+        let paste = format!("\x1b[200~{}\x1b[201~", character.repeat(paste_size));
+        frames.extend(framer.push(paste.as_bytes()));
+    }
+    assert_eq!(frames.len(), 2);
+    let message_sizes = || {
+        sent.lock()
+            .unwrap()
+            .drain(..)
+            .filter_map(|message| {
+                let ClientMessage::ClientShellPaneInput { events, .. } = message else {
+                    return None;
+                };
+                Some(
+                    events
+                        .into_iter()
+                        .map(|event| match event {
+                            ClientPaneInputEvent::Paste(text) => text.len(),
+                            _ => panic!("expected a pane paste"),
+                        })
+                        .sum::<usize>(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    for frame in &frames {
+        driver
+            .handle_event(
+                ClientLoopEvent::StdinInput(frame.clone()),
+                Instant::now(),
+                &mut timer,
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        message_sizes(),
+        [paste_size, paste_size],
+        "individual paste frames"
+    );
+
+    let (keys, mut stdin) = crate::utils::perf::queue::channel(4);
+    let (_updates, mut server) = crate::utils::perf::queue::channel(2);
+    for frame in frames {
+        keys.try_send(ClientLoopEvent::StdinInput(frame)).unwrap();
+    }
+    let (mut deferred, mut open, mut fairness) = (None, true, StdinFairness::default());
+    while stdin.len() > 0 || deferred.is_some() {
+        let event = next_stdin_or_select(
+            &mut deferred,
+            &mut stdin,
+            &mut open,
+            &mut server,
+            Instant::now() + Duration::from_secs(1),
+            &mut fairness,
+        )
+        .await;
+        driver
+            .handle_event(event, Instant::now(), &mut timer)
+            .unwrap();
+    }
+    let sizes = message_sizes();
+    assert_eq!(sizes.iter().sum::<usize>(), 2 * paste_size);
+    assert!(
+        sizes.iter().all(|size| *size <= MAX_INPUT_PAYLOAD),
+        "coalesced pane message sizes {sizes:?} exceed {MAX_INPUT_PAYLOAD} bytes"
+    );
+}
+
+#[test]
+fn push_target_event_splits_pane_batches_at_server_event_count_limit() {
+    use crate::protocol::wire::{ClientPaneInputEvent, MAX_INPUT_EVENT_BATCH};
+
+    let mut outcome = shell::ClientShellInput::default();
+    let total = MAX_INPUT_EVENT_BATCH + 5;
+    for _ in 0..total {
+        shell::push_target_event(
+            shell::ClientInputTarget::Pane("pane-1".into()),
+            ClientPaneInputEvent::TextCommit("a".into()),
+            &mut outcome,
+        );
+    }
+    let counts = outcome
+        .requests
+        .into_iter()
+        .map(|message| match message {
+            ClientMessage::ClientShellPaneInput { events, .. } => events.len(),
+            other => panic!("unexpected message: {other:?}"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(counts, vec![MAX_INPUT_EVENT_BATCH, 5]);
+}
