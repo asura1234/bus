@@ -108,18 +108,34 @@ impl BusState {
             .map(|room| room.id)
             .collect();
         self.reconciled_archive_rooms
+            .rooms
             .retain(|room| staffed_rooms.contains(room));
         let newly_staffed: Vec<RoomId> = staffed_rooms
             .into_iter()
-            .filter(|room| !self.reconciled_archive_rooms.contains(room))
+            .filter(|room| !self.reconciled_archive_rooms.rooms.contains(room))
             .collect();
+        let due_deferred: Vec<RequestId> = self
+            .reconciled_archive_rooms
+            .restart_deferred
+            .iter()
+            .filter(|(_, retry_after)| now_ms > **retry_after)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &due_deferred {
+            self.reconciled_archive_rooms.restart_deferred.remove(id);
+        }
         let archived_backfill = newly_staffed.iter().flat_map(|room| {
             self.history
                 .abandoned_outcomes_in_room(*room, self.routing_before_ms)
         });
+        let due_archived = due_deferred
+            .iter()
+            .filter(|id| !self.requests.contains_key(id))
+            .filter_map(|id| self.history.request(*id));
         let requests: Vec<_> = self
             .live_requests()
             .chain(archived_backfill)
+            .chain(due_archived)
             .filter(|r| !retired_automation(r))
             // A cancelled reply wake is not an unanswered request to this worker.
             .filter(|r| !(r.bus_generated && matches!(r.prompt.author, Author::Agent(_))))
@@ -141,7 +157,7 @@ impl BusState {
             })
             .cloned()
             .collect();
-        self.reconciled_archive_rooms.extend(newly_staffed);
+        self.reconciled_archive_rooms.rooms.extend(newly_staffed);
         let before = self.worker_events.len();
         for request in requests {
             // Whoever interrupted or deleted the agent ended these requests on purpose;
@@ -152,6 +168,17 @@ impl BusState {
             ) || self
                 .agent(request.agent_id)
                 .is_none_or(|a| a.deletion_pending);
+            if request.phase == RequestPhase::Abandoned
+                && !expected_end
+                && !self.posted_class(&request, "ended")
+                && self.named_abandon_reason(&request) == "reply_not_captured"
+            {
+                if let Some(until) = self.restart_coverage_until(&request, now_ms) {
+                    self.reconciled_archive_rooms
+                        .restart_deferred
+                        .insert(request.id, until);
+                }
+            }
             let outcome = self.outcome_to_post(&request, now_ms, expected_end);
             if let Some((class, reason)) = outcome {
                 let idle = request.turn_ended_at_ms.map_or("", |_| "; went idle");

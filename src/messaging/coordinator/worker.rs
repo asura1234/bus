@@ -296,6 +296,8 @@ impl Worker {
         changed |= state.prune_attention();
         if changed {
             self.save(state)?;
+        } else {
+            self.state.retain_reconciliation_cache(&state);
         }
         Ok(())
     }

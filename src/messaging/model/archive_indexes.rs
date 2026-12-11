@@ -98,7 +98,10 @@ impl ArchiveIndexes {
                 settled_at_ms(previous),
                 previous.id,
             ));
-            if previous.prompt.id != request.prompt.id || previous.room_id != request.room_id {
+            if previous.prompt.id != request.prompt.id
+                || previous.room_id != request.room_id
+                || !request.visible_in_history()
+            {
                 self.repair_visible_prompt_after_replace(previous, messages);
             }
         } else {

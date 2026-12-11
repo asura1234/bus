@@ -16,6 +16,8 @@ impl Worker {
         state.retain_worker_outcomes(now_ms);
         if state != self.state {
             self.save(state)?;
+        } else {
+            self.state.retain_reconciliation_cache(&state);
         }
         if let Some(previous) = previous {
             diagnostics::queued_expiries(&previous, &self.state, &expired, now_ms);
@@ -68,6 +70,8 @@ impl Worker {
         state.retain_worker_outcomes(now_ms);
         if state != self.state {
             self.save(state)?;
+        } else {
+            self.state.retain_reconciliation_cache(&state);
         }
         Ok(())
     }

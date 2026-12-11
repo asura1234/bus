@@ -11,11 +11,16 @@ use {
 };
 
 /// Ephemeral per-process cache of rooms whose archived worker outcomes have
-/// already been reconciled while staffed. Always compares equal so it never
-/// perturbs `BusState` equality (e.g. disk recovery comparing reloaded state
-/// against `durable_state`).
+/// already been reconciled while staffed, plus any temporarily restart-suppressed
+/// request IDs awaiting the end of their 15-minute restart grace window.
+/// Always compares equal so it never perturbs `BusState` equality (e.g. disk
+/// recovery comparing reloaded state against `durable_state`).
 #[derive(Clone, Debug, Default)]
-pub(super) struct ReconciledArchiveRooms(BTreeSet<RoomId>);
+pub(super) struct ReconciledArchiveRooms {
+    pub(super) rooms: BTreeSet<RoomId>,
+    /// Requests temporarily suppressed by a restart grace window: `(request_id, retry_after_ms)`.
+    pub(super) restart_deferred: BTreeMap<RequestId, u64>,
+}
 
 impl PartialEq for ReconciledArchiveRooms {
     fn eq(&self, _: &Self) -> bool {
@@ -25,16 +30,10 @@ impl PartialEq for ReconciledArchiveRooms {
 
 impl Eq for ReconciledArchiveRooms {}
 
-impl std::ops::Deref for ReconciledArchiveRooms {
-    type Target = BTreeSet<RoomId>;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl std::ops::DerefMut for ReconciledArchiveRooms {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+impl ReconciledArchiveRooms {
+    pub(super) fn absorb(&mut self, other: &Self) {
+        self.rooms = other.rooms.clone();
+        self.restart_deferred = other.restart_deferred.clone();
     }
 }
 
@@ -444,6 +443,13 @@ impl BusState {
             }
         }
         out
+    }
+
+    /// Copies ephemeral archive-reconciliation progress from `other` into `self`
+    /// without mutating durable state or bumping revisions.
+    pub(crate) fn retain_reconciliation_cache(&mut self, other: &Self) {
+        self.reconciled_archive_rooms
+            .absorb(&other.reconciled_archive_rooms);
     }
 
     /// O(1) signature of `room`'s prompt-recall sources (live + archived prompts,

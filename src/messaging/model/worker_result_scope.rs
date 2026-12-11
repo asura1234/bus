@@ -34,8 +34,16 @@ impl BusState {
 
     /// A restart line covers only requests that already existed when it was posted.
     pub(super) fn restart_covers(&self, request: &Request, now_ms: u64) -> bool {
+        self.restart_coverage_until(request, now_ms).is_some()
+    }
+
+    /// Timestamp when the active 15-minute restart grace covering `request`
+    /// expires, if any.
+    pub(super) fn restart_coverage_until(&self, request: &Request, now_ms: u64) -> Option<u64> {
+        const WINDOW_MS: u64 = 15 * 60 * 1000;
         self.latest_restart_ms(request.room_id, now_ms)
-            .is_some_and(|restart_at| request.prompt.submitted_at_ms <= restart_at)
+            .filter(|restart_at| request.prompt.submitted_at_ms <= *restart_at)
+            .map(|restart_at| restart_at.saturating_add(WINDOW_MS))
     }
 
     fn latest_restart_ms(&self, room: RoomId, now_ms: u64) -> Option<u64> {
