@@ -717,13 +717,13 @@ fn refreshing_idle_worker_notices_is_independent_of_archive_size() {
             .unwrap();
         let mut alerted = Default::default();
         state
-            .notify_idle_agents(100, 60, 4_300_000, &mut alerted)
+            .notify_idle_agents(Some(100), Some(60), 4_300_000, &mut alerted)
             .unwrap();
         assert!(state.agent(id).unwrap().sitting_idle_since_ms.is_some());
         let started = std::time::Instant::now();
         for _ in 0..8 {
             assert!(!state
-                .notify_idle_agents(100, 60, 4_300_000, &mut alerted)
+                .notify_idle_agents(Some(100), Some(60), 4_300_000, &mut alerted)
                 .unwrap());
         }
         started.elapsed()

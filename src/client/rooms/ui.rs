@@ -163,14 +163,28 @@ pub(in crate::client) struct BusUi {
     pub(super) outer_focused: Option<bool>,
 }
 
+pub(super) type SearchCacheKey = (
+    RoomId,
+    (
+        usize,
+        Option<RequestId>,
+        usize,
+        Option<crate::messaging::model::PromptId>,
+        Option<crate::messaging::model::PromptId>,
+        Option<crate::messaging::model::PromptId>,
+    ),
+    usize,
+    String,
+);
+
 #[derive(Clone, Debug)]
 pub(super) struct HistorySearch {
     pub query: String,
     pub selected: usize,
     pub live_draft: String,
-    /// Cached match list for `(room, snapshot_revision, recall_len, query)` so
-    /// repaints and Ctrl+T cycling never rescan room history on unchanged state.
-    pub cache_key: Option<(RoomId, u64, usize, String)>,
+    /// Cached match list keyed by `(room, room_prompt_cache_version, recall_len, query)`
+    /// so repaints and draft-only snapshot bumps never rescan room history.
+    pub cache_key: Option<SearchCacheKey>,
     pub matches: Vec<String>,
 }
 

@@ -10,6 +10,34 @@ use {
     crate::messaging::model::RoomAgent,
 };
 
+/// Ephemeral per-process cache of rooms whose archived worker outcomes have
+/// already been reconciled while staffed. Always compares equal so it never
+/// perturbs `BusState` equality (e.g. disk recovery comparing reloaded state
+/// against `durable_state`).
+#[derive(Clone, Debug, Default)]
+pub(super) struct ReconciledArchiveRooms(BTreeSet<RoomId>);
+
+impl PartialEq for ReconciledArchiveRooms {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ReconciledArchiveRooms {}
+
+impl std::ops::Deref for ReconciledArchiveRooms {
+    type Target = BTreeSet<RoomId>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ReconciledArchiveRooms {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct BusState {
     pub(super) next_id: u64,
@@ -79,7 +107,7 @@ pub(crate) struct BusState {
     /// reconciled while staffed with a live orchestrator (cleared on reload so
     /// legacy upgrades backfill once per room).
     #[serde(skip)]
-    pub(super) reconciled_archive_rooms: BTreeSet<RoomId>,
+    pub(super) reconciled_archive_rooms: ReconciledArchiveRooms,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -215,7 +243,7 @@ impl BusState {
             attention_delivery: super::AttentionDelivery::default(),
             feishu: super::feishu::FeishuState::default(),
             history: Arc::default(),
-            reconciled_archive_rooms: BTreeSet::new(),
+            reconciled_archive_rooms: ReconciledArchiveRooms::default(),
         }
     }
 
@@ -416,6 +444,47 @@ impl BusState {
             }
         }
         out
+    }
+
+    /// O(1) signature of `room`'s prompt-recall sources (live + archived prompts,
+    /// latest notice, and room latest_prompt) so Ctrl+T search caching ignores
+    /// unrelated draft-only snapshot bumps while refreshing on any new prompt.
+    pub(crate) fn room_prompt_cache_version(
+        &self,
+        room: RoomId,
+    ) -> (
+        usize,
+        Option<RequestId>,
+        usize,
+        Option<PromptId>,
+        Option<PromptId>,
+        Option<PromptId>,
+    ) {
+        let live_count = self.requests.room_count(room);
+        let live_last = self.requests.room_last_request_id(room);
+        let (archived_count, archived_last) = self.history.visible_room_prompt_summary(room);
+        let latest_prompt = self
+            .rooms
+            .get(&room)
+            .and_then(|r| r.latest_prompt.as_ref().map(|p| p.id));
+        let latest_notice = self
+            .rooms
+            .get(&room)
+            .and_then(|r| r.notices.last().map(|p| p.id))
+            .or_else(|| {
+                self.history
+                    .notices
+                    .get(&room)
+                    .and_then(|map| map.last_key_value().map(|(id, _)| *id))
+            });
+        (
+            live_count,
+            live_last,
+            archived_count,
+            archived_last,
+            latest_prompt,
+            latest_notice,
+        )
     }
 
     pub(crate) fn history(&self) -> &Arc<History> {

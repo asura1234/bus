@@ -158,9 +158,14 @@ impl BusUi {
         &self,
         room: RoomId,
         query: &str,
-    ) -> (RoomId, u64, usize, String) {
+    ) -> super::super::SearchCacheKey {
         let recall_len = self.locals.get(&room).map_or(0, |local| local.recall.len());
-        (room, self.snapshot.revision, recall_len, query.to_owned())
+        (
+            room,
+            self.snapshot.state.room_prompt_cache_version(room),
+            recall_len,
+            query.to_owned(),
+        )
     }
 
     pub(in crate::client::rooms) fn refresh_history_search_cache(&mut self, room: RoomId) {

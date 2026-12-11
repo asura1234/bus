@@ -80,6 +80,14 @@ impl RequestMap {
             .filter_map(|id| self.records.get(id))
     }
 
+    pub(super) fn room_count(&self, room: RoomId) -> usize {
+        self.rooms.get(&room).map_or(0, BTreeSet::len)
+    }
+
+    pub(super) fn room_last_request_id(&self, room: RoomId) -> Option<RequestId> {
+        self.rooms.get(&room).and_then(|ids| ids.last().copied())
+    }
+
     pub(super) fn history_index(&self) -> Arc<HistoryIndex> {
         let mut cache = self.groups.lock().unwrap_or_else(|e| e.into_inner());
         if !cache.dirty.is_empty() {

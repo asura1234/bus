@@ -238,6 +238,15 @@ impl History {
             .filter_map(|id| self.request(*id).map(|request| &request.prompt))
     }
 
+    pub(super) fn visible_room_prompt_summary(&self, room: RoomId) -> (usize, Option<PromptId>) {
+        self.indexes
+            .visible_room_prompts
+            .get(&room)
+            .map_or((0, None), |prompts| {
+                (prompts.len(), prompts.last_key_value().map(|(id, _)| *id))
+            })
+    }
+
     pub(super) fn agent_summary(&self, agent: AgentId) -> Option<AgentHistorySummary> {
         self.indexes.agent_summaries.get(&agent).copied()
     }
