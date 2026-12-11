@@ -160,7 +160,7 @@ command/option position:
 | Cursor | `-p`, `--print` | These select script/noninteractive output instead of the interactive terminal Bus drives. |
 | Kimi | `-p`, `--prompt`, `--agent`, `--agent-file`, `--continue`, `-c`, `--plan`, `--help`, `-h`, `--version`, `-V`, or positional input | These replace Bus's interactive prompt, agent file, session, or version/help ownership. |
 | Kimi | `--auto` with `--yolo` or `-y` | Kimi rejects this permission combination; Bus also rejects Bus `--yolo` with saved `--auto` on resume. |
-| AGY | `-p`, `--print`, `--prompt`, `-i`, `--prompt-interactive`, `-c`, `--continue`, `--remote-agent`, `-h`, `--help`, `-v`, `--version`, `--`, subcommands, or positional input | These select noninteractive/remote execution or replace Bus's local TUI prompt and conversation ownership. AGY is supported as a work-room worker only. |
+| AGY | `-p`, `--print`, `--prompt`, `-i`, `--prompt-interactive`, `-c`, `--continue`, `--remote-agent`, `-h`, `--help`, `-v`, `--version`, `--`, subcommands, or positional input | These select noninteractive/remote execution or replace Bus's local TUI prompt and conversation ownership. |
 | All | A NUL byte inside a token | Operating-system process argv cannot contain NUL. Unclosed quotes or a trailing escape also cannot be tokenized. |
 
 Evidence checked locally on 2026-10-15: `codex --help` (0.162.0) labels `exec`

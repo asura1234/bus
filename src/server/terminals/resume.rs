@@ -10,6 +10,12 @@ use crate::server::app::App;
 use crate::utils::ids::{PaneId, TerminalId};
 use tokio::sync::oneshot;
 
+mod argv;
+use argv::{
+    derived_pending_agent_resume_pane_infos, env_value, managed_resume_label,
+    queue_resumed_agent_launch, resume_argv, resume_launch_inputs, shell_command_from_argv,
+};
+
 type ResumeInputs = (Vec<String>, Vec<(String, String)>);
 // Four panes keep restart responsive without a burst of provider probes and startups.
 const MAX_CONCURRENT_AGENT_RESUMES: usize = 4;
@@ -23,26 +29,6 @@ fn terminal_resume_facts(terminal: &crate::terminal::TerminalState) -> NativeRes
             .map(str::to_owned),
         session: terminal.persisted_agent_session.clone(),
     }
-}
-
-fn managed_resume_label(kind: crate::agents::AgentKind, argv: Option<&[String]>) -> &'static str {
-    // The Claude process has a shared native kind. The recorded launch argv
-    // distinguishes the wrapper until the room and callback owner are verified.
-    if kind == crate::agents::AgentKind::Claude {
-        let executable = argv
-            .and_then(|argv| argv.first())
-            .and_then(|command| std::path::Path::new(command).file_name());
-        for provider in [
-            crate::agents::providers::ProviderKind::ClaudeDs,
-            crate::agents::providers::ProviderKind::ClaudeArgon,
-            crate::agents::providers::ProviderKind::ClaudeGpt,
-        ] {
-            if executable.is_some_and(|name| name == provider.executable()) {
-                return provider.label();
-            }
-        }
-    }
-    crate::agents::agent_label(kind)
 }
 
 pub(crate) fn unstarted_restore_plan(
@@ -140,6 +126,7 @@ pub(in crate::server) struct PreparingResume {
     candidate: PendingAgentResumeCandidate,
     facts: NativeResumeFacts,
     context: NativeResumeContext,
+    rebuilt_from_launch_id: Option<String>,
     result: oneshot::Receiver<Result<PreparedResume, String>>,
 }
 
@@ -175,9 +162,9 @@ impl PreparedResume {
             crate::agents::providers::launch::preflight_gateway,
         );
         let provider_argv = matches!(plan.agent.as_str(), "grok" | "kimi")
-            .then(|| resume_argv(plan, &extras))
+            .then(|| resume_argv(plan, &extras.args, &extras.env))
             .transpose()?;
-        let (mut argv, env) = resume_launch_inputs(plan, extras);
+        let (mut argv, env) = resume_launch_inputs(plan, extras.args, extras.env);
         if gateway.is_ok() && plan.agent == "claude-gpt" {
             argv[0] = crate::agents::providers::launch::selected_executable(
                 crate::agents::providers::ProviderKind::ClaudeGpt,
@@ -269,25 +256,7 @@ impl App {
         let facts = terminal_resume_facts(&self.state.terminals[&candidate.terminal_id]);
         match native_resume_context(&facts, &candidate.cwd) {
             Ok(Some(context)) => {
-                let (sender, result) = oneshot::channel();
-                let worker_context = context.clone();
-                let worker_facts = facts.clone();
-                let plan = candidate.plan.clone();
-                let wake = self.render_notify.clone();
-                tokio::task::spawn_blocking(move || {
-                    let _ =
-                        sender.send(prepare_native_resume(worker_context, &worker_facts, &plan));
-                    wake.notify_one();
-                });
-                self.agent_resumes_in_flight.insert(
-                    candidate.terminal_id.clone(),
-                    AgentResumeInFlight::Preparing(Box::new(PreparingResume {
-                        candidate,
-                        facts,
-                        context,
-                        result,
-                    })),
-                );
+                self.spawn_resume_preparation(candidate, facts, context, None);
                 false
             }
             Ok(None) => {
@@ -296,6 +265,34 @@ impl App {
             }
             Err(reason) => self.start_prepared_agent_resume(candidate, Err(reason)),
         }
+    }
+
+    fn spawn_resume_preparation(
+        &mut self,
+        candidate: PendingAgentResumeCandidate,
+        facts: NativeResumeFacts,
+        context: NativeResumeContext,
+        rebuilt_from_launch_id: Option<String>,
+    ) {
+        let (sender, result) = oneshot::channel();
+        let worker_context = context.clone();
+        let worker_facts = facts.clone();
+        let plan = candidate.plan.clone();
+        let wake = self.render_notify.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = sender.send(prepare_native_resume(worker_context, &worker_facts, &plan));
+            wake.notify_one();
+        });
+        self.agent_resumes_in_flight.insert(
+            candidate.terminal_id.clone(),
+            AgentResumeInFlight::Preparing(Box::new(PreparingResume {
+                candidate,
+                facts,
+                context,
+                rebuilt_from_launch_id,
+                result,
+            })),
+        );
     }
 
     fn finish_prepared_agent_resumes(&mut self) -> bool {
@@ -327,6 +324,7 @@ impl App {
                 candidate,
                 facts,
                 context,
+                rebuilt_from_launch_id,
                 ..
             } = *job;
             // The loop still owns every PTY and applies the result only to the
@@ -343,19 +341,22 @@ impl App {
             {
                 continue;
             }
-            let result = result.and_then(|prepared| {
-                resume::revalidate(
-                    &context,
-                    &facts,
-                    &candidate.plan,
-                    prepared.session.as_ref(),
-                    prepared.discard_session.as_deref(),
-                    prepared.claude_evidence_stamp,
-                    &prepared.inputs.1,
-                )?;
-                Ok(prepared)
-            });
-            changed |= self.start_prepared_agent_resume(candidate, result);
+            match revalidate_prepared_resume(
+                &context,
+                &facts,
+                &candidate.plan,
+                result,
+                rebuilt_from_launch_id.as_deref(),
+            ) {
+                RevalidateOutcome::RebuildAgy { launch_id } => {
+                    // Offload the single AGY late-UUID rebuild onto the blocking
+                    // pool so Git project discovery never stalls the server loop.
+                    self.spawn_resume_preparation(candidate, facts, context, Some(launch_id));
+                }
+                RevalidateOutcome::Ready(result) => {
+                    changed |= self.start_prepared_agent_resume(candidate, result);
+                }
+            }
         }
         changed
     }
@@ -611,164 +612,57 @@ impl App {
     }
 }
 
-fn queue_resumed_agent_launch(
-    terminal: Option<&mut crate::terminal::TerminalState>,
-    runtime: &crate::terminal::TerminalRuntime,
-    launch_env: &crate::terminal::runtime::PaneLaunchEnv,
-    argv: &[String],
-    gateway_url: Option<&str>,
-) -> std::io::Result<()> {
-    #[cfg(unix)]
-    super::native_input::bind(runtime, launch_env);
-    #[cfg(not(unix))]
-    let _ = launch_env;
-    if let Some(terminal) = terminal {
-        guard_resumed_agent_launch(terminal, runtime);
-    }
-    #[cfg(unix)]
-    let argv = &runtime.launch_shared_codex(argv.to_vec())?;
-    runtime.queue_shell_command_with_env(
-        argv,
-        super::agents::DEFAULT_AGENT_START_TIMEOUT,
-        gateway_url.map(|url| (crate::agents::providers::launch::ARGON_BASE_URL, url)),
-    )
+enum RevalidateOutcome {
+    RebuildAgy { launch_id: String },
+    Ready(Result<PreparedResume, String>),
 }
 
-fn guard_resumed_agent_launch(
-    terminal: &mut crate::terminal::TerminalState,
-    runtime: &crate::terminal::TerminalRuntime,
-) {
-    let (Some(name), Some(kind)) = (terminal.agent_name.clone(), terminal.managed_agent_kind())
-    else {
-        return;
+fn revalidate_prepared_resume(
+    context: &NativeResumeContext,
+    facts: &NativeResumeFacts,
+    plan: &AgentResumePlan,
+    result: Result<PreparedResume, String>,
+    rebuilt_from_launch_id: Option<&str>,
+) -> RevalidateOutcome {
+    let prepared = match result {
+        Ok(prepared) => prepared,
+        Err(error) => return RevalidateOutcome::Ready(Err(error)),
     };
-    // The restored Idle label describes the old process. Require fresh
-    // detection and the same readiness guard as AgentStart.
-    let now = Instant::now();
-    terminal.set_detected_state_with_screen_signals_at(
-        None,
-        crate::agents::AgentState::Unknown,
-        false,
-        false,
-        None,
-        now,
-    );
-    terminal.bind_managed_launch_pending(runtime.managed_launch_pending_signal());
-    terminal.begin_managed_agent(
-        name,
-        kind,
-        now,
-        super::agents::AGENT_START_SETTLE_DELAY,
-        super::agents::DEFAULT_AGENT_START_TIMEOUT,
-    );
-}
-
-fn resume_launch_inputs(
-    plan: &crate::agents::resume::catalog::AgentResumePlan,
-    extras: LaunchExtras,
-) -> (Vec<String>, Vec<(String, String)>) {
-    use crate::agents::providers::launch;
-    let mut argv = plan.argv.clone();
-    let mut env = extras.env;
-    if let Some(provider) = launch::native_provider(&plan.agent) {
-        // Runtime safety is independent of room capture ownership. Keep the
-        // executable outside argument insertion around a literal `--` tail.
-        let mut args = argv.split_off(1);
-        launch::extend_generated_args(provider, &mut args, extras.args);
-        launch::extend_generated_args(provider, &mut args, launch::runtime_args(provider));
-        argv.extend(args);
-        let mut defaults = launch::runtime_env(provider);
-        defaults.extend(env);
-        env = defaults;
-    } else {
-        argv.extend(extras.args);
-    }
-    (argv, env)
-}
-
-fn derived_pending_agent_resume_pane_infos(
-    tab: &crate::server::workspaces::Tab,
-    terminal_area: Rect,
-    pane_borders: crate::utils::config::PaneBordersConfig,
-    pane_gaps: bool,
-    pane_outer_borders: bool,
-) -> Vec<crate::server::workspaces::layout::PaneInfo> {
-    crate::server::rendering::surface::apply_pane_chrome(
-        tab.layout.panes(terminal_area),
-        pane_borders,
-        pane_gaps,
-        pane_outer_borders,
-    )
-    .into_iter()
-    .map(|mut info| {
-        let pane_inner =
-            crate::server::rendering::surface::pane_inner_rect(info.rect, info.borders);
-        info.inner_rect = stable_terminal_inner_rect(pane_inner);
-        info
-    })
-    .collect()
-}
-
-fn stable_terminal_inner_rect(pane_inner: Rect) -> Rect {
-    if pane_inner.width <= 4 {
-        return pane_inner;
-    }
-
-    Rect::new(
-        pane_inner.x,
-        pane_inner.y,
-        pane_inner.width.saturating_sub(1),
-        pane_inner.height,
-    )
-}
-
-fn shell_command_from_argv(argv: &[String]) -> String {
-    argv.iter()
-        .map(|part| shell_quote(part))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn resume_argv(
-    plan: &crate::agents::resume::catalog::AgentResumePlan,
-    extras: &LaunchExtras,
-) -> Result<Vec<String>, String> {
-    let mut argv = plan.argv.clone();
-    if matches!(plan.agent.as_str(), "grok" | "kimi") && !extras.env.is_empty() {
-        if argv.first().map(String::as_str) != Some(plan.agent.as_str()) {
-            return Err("Provider resume plan has an unexpected executable".into());
+    if let Some(expected_launch) = rebuilt_from_launch_id {
+        let same_launch = env_value(&prepared.inputs.1, "BUS_LAUNCH_ID") == Some(expected_launch);
+        if prepared.session.is_none() || !same_launch {
+            return RevalidateOutcome::Ready(Err(
+                "Bus resume owner changed during preparation".into()
+            ));
         }
-        let env = extras.env.iter().cloned().collect();
-        argv[0] = crate::agents::providers::launch::selected_executable(
-            if plan.agent == "grok" {
-                crate::agents::providers::ProviderKind::Grok
-            } else {
-                crate::agents::providers::ProviderKind::Kimi
-            },
-            &env,
-        )?
-        .ok_or("Provider resume has no selected executable")?;
     }
-    argv.extend(extras.args.iter().cloned());
-    if plan.agent == "grok" && !extras.env.is_empty() {
-        let home = extras
-            .env
-            .iter()
-            .find(|(key, _)| key == "GROK_HOME")
-            .map(|(_, value)| value)
-            .ok_or("Grok resume has no validated home")?;
-        argv = crate::agents::providers::grok::launch::bind_home(argv, std::path::Path::new(home))?;
+    match resume::revalidate(
+        context,
+        facts,
+        plan,
+        prepared.session.as_ref(),
+        prepared.discard_session.as_deref(),
+        prepared.claude_evidence_stamp,
+        &prepared.inputs.1,
+    ) {
+        Ok(()) => RevalidateOutcome::Ready(Ok(prepared)),
+        Err(_)
+            if rebuilt_from_launch_id.is_none()
+                && facts.session.is_none()
+                && facts.managed_agent.as_deref() == Some("agy")
+                && prepared.session.is_none() =>
+        {
+            match env_value(&prepared.inputs.1, "BUS_LAUNCH_ID") {
+                Some(launch_id) => RevalidateOutcome::RebuildAgy {
+                    launch_id: launch_id.to_owned(),
+                },
+                None => RevalidateOutcome::Ready(Err(
+                    "Bus resume owner changed during preparation".into(),
+                )),
+            }
+        }
+        Err(error) => RevalidateOutcome::Ready(Err(error)),
     }
-    if plan.agent == "kimi" && !extras.env.is_empty() {
-        let home = extras
-            .env
-            .iter()
-            .find(|(key, _)| key == "KIMI_CODE_HOME")
-            .map(|(_, value)| value)
-            .ok_or("Kimi resume has no private home")?;
-        argv = crate::agents::providers::kimi::launch::bind_home(argv, std::path::Path::new(home))?;
-    }
-    Ok(argv)
 }
 
 #[cfg(test)]
@@ -777,30 +671,7 @@ fn resume_argv_for_test(
     env: Vec<(String, String)>,
     args: Vec<String>,
 ) -> Result<Vec<String>, String> {
-    resume_argv(
-        plan,
-        &LaunchExtras {
-            env,
-            args,
-            ..Default::default()
-        },
-    )
-}
-
-fn shell_quote(value: &str) -> String {
-    if value.is_empty() {
-        return "''".to_string();
-    }
-    if value.bytes().all(|byte| {
-        byte.is_ascii_alphanumeric()
-            || matches!(
-                byte,
-                b'_' | b'-' | b'.' | b'/' | b':' | b'@' | b'%' | b'+' | b'='
-            )
-    }) {
-        return value.to_string();
-    }
-    format!("'{}'", value.replace('\'', "'\\''"))
+    resume_argv(plan, &args, &env)
 }
 
 #[cfg(test)]
@@ -821,14 +692,7 @@ fn native_resume_launch_inputs_for_test(
     args: Vec<String>,
     env: Vec<(String, String)>,
 ) -> (Vec<String>, Vec<(String, String)>) {
-    resume_launch_inputs(
-        plan,
-        LaunchExtras {
-            args,
-            env,
-            ..Default::default()
-        },
-    )
+    resume_launch_inputs(plan, args, env)
 }
 
 #[cfg(test)]
@@ -873,6 +737,38 @@ fn kept_resume_fixture_for_test(
     deleted: bool,
 ) -> (String, NativeResumeContext) {
     resume::kept_owner_fixture::save(root, deleted)
+}
+
+#[cfg(all(test, unix))]
+fn agy_resume_fixture_for_test(
+    root: &std::path::Path,
+    launch_id: &str,
+    session: Option<&str>,
+) -> (String, NativeResumeContext) {
+    resume::kept_owner_fixture::save_agy_unstarted_and_bind(root, launch_id, session)
+}
+
+#[cfg(all(test, unix))]
+fn agy_unstarted_facts_for_test(agent_name: String) -> NativeResumeFacts {
+    NativeResumeFacts {
+        agent_name: Some(agent_name),
+        managed_agent: Some("agy".into()),
+        session: None,
+    }
+}
+
+#[cfg(all(test, unix))]
+fn prepare_launch_id_only_resume_for_test(
+    plan: &AgentResumePlan,
+    launch_id: &str,
+) -> Result<PreparedResume, String> {
+    PreparedResume::new(
+        plan,
+        LaunchExtras {
+            env: vec![("BUS_LAUNCH_ID".into(), launch_id.into())],
+            ..Default::default()
+        },
+    )
 }
 
 #[cfg(test)]

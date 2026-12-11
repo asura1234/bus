@@ -89,12 +89,29 @@ pub(crate) fn load(
         return Ok(LaunchExtras::default());
     }
     let state = load_state(context)?;
-    let CapturedOwner {
-        agent,
-        corrected,
-        hooks,
-        discard_session,
-    } = verified_owner(context, facts, plan, &state)?;
+    let owner = verified_owner(context, facts, plan, &state)?;
+    // The coordinator commits a newly bound session to state.json before
+    // unlinking the callback file (`finish_batch`). If `load_state` ran just
+    // before that commit and the spool scan ran just after unlink, re-reading
+    // state.json once observes the newly bound AGY conversation UUID instead of
+    // returning a stale bare launch that would later fail revalidation.
+    let recheck_state = (facts.session.is_none()
+        && owner.corrected.is_none()
+        && owner.agent.provider == crate::messaging::model::Provider::Agy)
+        .then(|| load_state(context))
+        .transpose()?;
+    let (
+        CapturedOwner {
+            agent,
+            corrected,
+            hooks,
+            discard_session,
+        },
+        _owner_state,
+    ) = match &recheck_state {
+        Some(fresh) => (verified_owner(context, facts, plan, fresh)?, fresh),
+        None => (owner, &state),
+    };
     let mut extras = prepare_capture(context, facts, agent, corrected, &hooks)?;
     if let Some(session) = discard_session {
         let stamp = spool_stamp(&hooks.spool)?;
@@ -176,7 +193,7 @@ fn verified_owner<'a>(
     plan: &AgentResumePlan,
     state: &'a crate::messaging::model::BusState,
 ) -> Result<CapturedOwner<'a>, String> {
-    let (agent, corrected) = if facts.session.is_none() {
+    let (agent, mut corrected) = if facts.session.is_none() {
         if super::unstarted_plan(facts, Some(&plan.argv)).as_ref() != Some(plan) {
             return Err("Bus resume has no saved provider session".into());
         }
@@ -207,8 +224,15 @@ fn verified_owner<'a>(
             .flatten()
             .cloned();
     if facts.session.is_none()
+        && corrected.is_none()
+        && agent.provider == crate::messaging::model::Provider::Agy
+    {
+        corrected = ownership::pending_agy_session(state, agent, &hooks)?;
+    }
+    if facts.session.is_none()
         && agent.runtime_identity.session_id.is_some()
         && discard_session.is_none()
+        && corrected.is_none()
     {
         return Err("Bus resume cannot discard a saved provider conversation".into());
     }
@@ -231,7 +255,7 @@ fn prepare_capture(
         identity::provider_kind(agent.provider),
         &hooks.spool,
     )?;
-    if facts.session.is_some() {
+    if facts.session.is_some() || corrected.is_some() {
         args = crate::agents::providers::launch::resumable_options(
             identity::provider_kind(agent.provider),
             &args,

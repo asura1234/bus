@@ -465,18 +465,6 @@ impl Worker {
         orchestrator: Option<&OrchestratorSpec>,
     ) -> Result<std::path::PathBuf, String> {
         let orchestrates = orchestrator.map(|spec| spec.room);
-        if input.provider == Provider::Agy
-            && (orchestrates.is_some()
-                || self
-                    .state
-                    .room(input.room)
-                    .is_some_and(|room| room.kind == RoomKind::Master))
-        {
-            return Err(
-                "agy is supported as a work-room worker only; choose another provider for MASTER orchestrators"
-                    .into(),
-            );
-        }
         let cwd = launch::canonical_directory(&input.cwd)?;
         if input.provider == Provider::Codex {
             let project = launch::effective_project_directory(

@@ -17,6 +17,7 @@ pub(in crate::messaging::coordinator) fn provider_binaries() -> ProviderBinaries
         "claude-gpt",
         "codex",
         "cursor-agent",
+        "agy",
     ] {
         let path = root.join(name);
         std::fs::write(&path, "#!/bin/sh\nexit 91\n").unwrap();

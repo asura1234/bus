@@ -144,11 +144,15 @@ fn master_guard_worker_can_send_in_own_and_other_work_rooms() {
 }
 
 #[test]
-fn master_guard_rejects_agy_as_orchestrator_or_master_agent() {
+fn master_guard_allows_agy_orchestrator_in_master_and_enforces_room_rules() {
     use crate::messaging::coordinator::{AddAgent, BusCommand};
     use crate::messaging::orchestration::OrchestratorSpec;
+    let _providers = provider_binaries();
     let (mut worker, home, _, dir) = fixture();
+    worker.transport = Box::new(NoTabs);
     let master = worker.state.master_room().unwrap().id;
+    let second = worker.state.create_room("second").unwrap();
+    let adopted_uuid = "160d1f8b-9023-44b8-9bc7-24333effb185";
 
     let via_control = call(
         &mut worker,
@@ -163,13 +167,92 @@ fn master_guard_rejects_agy_as_orchestrator_or_master_agent() {
             "consent_project_hooks": true,
         }),
     );
-    assert!(!via_control.ok, "{via_control:?}");
-    assert!(via_control
-        .error
-        .unwrap()
-        .message
-        .contains("work-room worker only"));
+    assert!(
+        error_message(&via_control).contains("no tabs in tests"),
+        "{via_control:?}"
+    );
+    let lead = worker
+        .state
+        .agents()
+        .find(|agent| agent.name == "agy-lead")
+        .expect("AGY orchestrator persisted before tab creation");
+    assert_eq!(lead.provider, Provider::Agy);
+    assert_eq!(lead.room_id, master);
+    assert_eq!(lead.orchestrates, Some(home));
+    assert!(
+        messages_to(&worker, lead.id).is_empty(),
+        "AGY orchestrator prompt delivers via out-of-history launch prompt, not room history"
+    );
+    let spool = launch_spool(&worker, lead.id);
+    let saved_prompt =
+        std::fs::read_to_string(spool.join(crate::messaging::orchestration::PROMPT_FILE)).unwrap();
+    assert!(
+        saved_prompt.contains(&format!(
+            "Your room: test (id {}). Your agent name: agy-lead.",
+            home.0
+        )),
+        "{saved_prompt}"
+    );
+    assert!(
+        saved_prompt.contains(&format!(
+            "you are agy-lead (agent {}, room {})",
+            lead.id.0, master.0
+        )),
+        "{saved_prompt}"
+    );
+    assert!(!saved_prompt.contains("{{ROOM_NAME}}"));
+    assert!(!saved_prompt.contains("{{ROOM_ID}}"));
+    assert!(!saved_prompt.contains("{{AGENT_NAME}}"));
+    assert!(!saved_prompt.contains("{{DOCS}}"));
+    assert!(!saved_prompt.contains("{{WORKFLOWS_DIR}}"));
 
+    let adopted = call(
+        &mut worker,
+        "agy-orch-adopted",
+        "agent.add",
+        json!({
+            "room": master.0.to_string(),
+            "name": "agy-adopted",
+            "provider": "agy",
+            "cwd": dir.to_string_lossy(),
+            "orchestrates": second.0.to_string(),
+            "extra_args": format!("--conversation {adopted_uuid}"),
+            "consent_project_hooks": true,
+        }),
+    );
+    assert!(
+        error_message(&adopted).contains("no tabs in tests"),
+        "{adopted:?}"
+    );
+    let adopted_agent = worker
+        .state
+        .agents()
+        .find(|agent| agent.name == "agy-adopted")
+        .expect("adopted AGY orchestrator persisted");
+    assert_eq!(adopted_agent.provider, Provider::Agy);
+    assert_eq!(adopted_agent.room_id, master);
+    assert_eq!(adopted_agent.orchestrates, Some(second));
+    assert_eq!(
+        adopted_agent.runtime_identity.session_id.as_deref(),
+        Some(adopted_uuid)
+    );
+    let adopted_spool = launch_spool(&worker, adopted_agent.id);
+    assert_eq!(
+        crate::agents::providers::launch::reserved_session(&adopted_spool).as_deref(),
+        Some(adopted_uuid)
+    );
+    let adopted_prompt =
+        std::fs::read_to_string(adopted_spool.join(crate::messaging::orchestration::PROMPT_FILE))
+            .unwrap();
+    assert!(
+        adopted_prompt.contains(&format!(
+            "Your room: second (id {}). Your agent name: agy-adopted.",
+            second.0
+        )),
+        "{adopted_prompt}"
+    );
+
+    // Standard MASTER and orchestrator room guards still apply to AGY.
     let via_master_command = worker.control_command(BusCommand::AddAgent(AddAgent {
         room: master,
         name: "agy-master".into(),
@@ -180,7 +263,7 @@ fn master_guard_rejects_agy_as_orchestrator_or_master_agent() {
     }));
     assert!(via_master_command
         .unwrap_err()
-        .contains("work-room worker only"));
+        .contains("orchestrates exactly one work room"));
 
     let via_orch_command = worker.control_command(BusCommand::AddOrchestrator(
         AddAgent {
@@ -196,9 +279,7 @@ fn master_guard_rejects_agy_as_orchestrator_or_master_agent() {
             system_prompt: None,
         },
     ));
-    assert!(via_orch_command
-        .unwrap_err()
-        .contains("work-room worker only"));
+    assert!(via_orch_command.unwrap_err().contains("MASTER"));
 
     drop(worker);
     std::fs::remove_dir_all(dir).unwrap();

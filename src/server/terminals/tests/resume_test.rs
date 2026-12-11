@@ -1728,3 +1728,155 @@ async fn magpie_outage_preserves_the_verified_session_for_native_failure_project
     assert!(!info.interactive_ready);
     assert!(prepare_native_resume_for_test(&plan).is_err());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pending_resume_terminal_ignores_retired_session_report_until_launch() {
+    use crate::agents::AgentKind;
+    use crate::protocol::api::schema::{Method, PaneReportAgentSessionParams, Request};
+
+    const PRIOR_SESSION: &str = "33333333-1234-4567-89ab-333333333333";
+
+    let mut app = test_app();
+    let workspace = crate::server::workspaces::Workspace::test_new("agy-reverse");
+    let pane = workspace.tabs[0].root_pane;
+    let terminal_id = workspace.terminal_id(pane).unwrap().clone();
+    app.state.workspaces = vec![workspace];
+    app.state.active = Some(0);
+    app.state.ensure_test_terminals();
+    let plan = super::unstarted_restore_plan(Some("bus-r0-a3"), Some(AgentKind::Antigravity), None)
+        .unwrap();
+    assert_eq!(plan.argv, ["agy"]);
+    {
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.restore_managed_agent("bus-r0-a3".into(), AgentKind::Antigravity);
+        terminal.pending_agent_resume_plan = Some(plan.clone());
+    }
+
+    let facts_before = super::terminal_resume_facts(&app.state.terminals[&terminal_id]);
+    assert!(facts_before.session.is_none());
+
+    let pane_id = app.public_pane_id(0, pane).unwrap();
+    let report_resp = app.handle_api_request(Request {
+        id: "late-session-report".into(),
+        method: Method::PaneReportAgentSession(PaneReportAgentSessionParams {
+            pane_id,
+            source: "herdr:agy".into(),
+            agent: "agy".into(),
+            seq: Some(1),
+            agent_session_id: Some(PRIOR_SESSION.into()),
+            agent_session_path: None,
+            session_start_source: Some("startup".into()),
+            reporter: Vec::new(),
+        }),
+    });
+    assert!(report_resp.contains("\"type\":\"ok\""), "{report_resp}");
+
+    let facts_after = super::terminal_resume_facts(&app.state.terminals[&terminal_id]);
+    assert_eq!(facts_after, facts_before);
+    assert_eq!(
+        app.state.terminals[&terminal_id].pending_agent_resume_plan,
+        Some(plan)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_revalidate_rebuilds_once_when_first_uuid_binds_during_prepare() {
+    use crate::agents::AgentKind;
+
+    const BOUND_SESSION: &str = "22222222-1234-4567-89ab-222222222222";
+    let root = crate::utils::test_temp::unique_temp_path("agy-overlap-rebuild");
+    let (agent_name, context) = super::agy_resume_fixture_for_test(&root, "agy-overlap", None);
+    let plan = super::unstarted_restore_plan(Some(&agent_name), Some(AgentKind::Antigravity), None)
+        .unwrap();
+    let facts = super::agy_unstarted_facts_for_test(agent_name.clone());
+
+    // Preparation saw neither a saved UUID nor a pending spool record.
+    let prepared = super::prepare_native_resume(context.clone(), &facts, &plan).unwrap();
+    assert!(prepared.session.is_none());
+    assert!(!prepared.inputs.0.iter().any(|arg| arg == "--conversation"));
+
+    // Coordinator binds the retired SessionStart into state.json before revalidation.
+    let _ = super::agy_resume_fixture_for_test(&root, "agy-overlap", Some(BOUND_SESSION));
+
+    // First revalidation requests an off-loop rebuild on the blocking pool for
+    // the same launch ID instead of running Git project discovery synchronously.
+    let rebuild_launch =
+        match super::revalidate_prepared_resume(&context, &facts, &plan, Ok(prepared), None) {
+            super::RevalidateOutcome::RebuildAgy { launch_id } => launch_id,
+            super::RevalidateOutcome::Ready(_) => {
+                panic!("late-bound AGY UUID must schedule an async rebuild")
+            }
+        };
+    assert_eq!(rebuild_launch, "agy-overlap");
+
+    // Second pass runs with the rebuilt result from the blocking pool and succeeds.
+    let rebuilt_candidate = super::prepare_native_resume(context.clone(), &facts, &plan);
+    let rebuilt = match super::revalidate_prepared_resume(
+        &context,
+        &facts,
+        &plan,
+        rebuilt_candidate,
+        Some(&rebuild_launch),
+    ) {
+        super::RevalidateOutcome::Ready(Ok(rebuilt)) => rebuilt,
+        super::RevalidateOutcome::Ready(Err(err)) => panic!("rebuilt resume failed: {err}"),
+        super::RevalidateOutcome::RebuildAgy { .. } => {
+            panic!("AGY rebuild must be bounded to one retry")
+        }
+    };
+    assert_eq!(
+        rebuilt
+            .session
+            .as_ref()
+            .map(|s| s.session_ref.value.as_str()),
+        Some(BOUND_SESSION)
+    );
+    assert!(
+        rebuilt
+            .inputs
+            .0
+            .windows(2)
+            .any(|pair| pair[0] == "--conversation" && pair[1] == BOUND_SESSION),
+        "{:?}",
+        rebuilt.inputs.0
+    );
+
+    // A launch-ID change (different owner/launch) on the rebuilt pass fails closed.
+    let _ = super::agy_resume_fixture_for_test(&root, "agy-different-launch", Some(BOUND_SESSION));
+    let mismatched_rebuilt = super::prepare_native_resume(context.clone(), &facts, &plan);
+    let err = match super::revalidate_prepared_resume(
+        &context,
+        &facts,
+        &plan,
+        mismatched_rebuilt,
+        Some("agy-overlap"),
+    ) {
+        super::RevalidateOutcome::Ready(Err(err)) => err,
+        _ => panic!("mismatched launch ID must fail closed"),
+    };
+    assert!(
+        err.contains("Bus resume owner changed during preparation"),
+        "{err}"
+    );
+
+    // A bare (still-sessionless) rebuilt result also fails closed instead of looping.
+    let bare_rebuilt = super::prepare_launch_id_only_resume_for_test(&plan, "agy-overlap");
+    let err = match super::revalidate_prepared_resume(
+        &context,
+        &facts,
+        &plan,
+        bare_rebuilt,
+        Some("agy-overlap"),
+    ) {
+        super::RevalidateOutcome::Ready(Err(err)) => err,
+        _ => panic!("sessionless rebuilt pass must fail closed"),
+    };
+    assert!(
+        err.contains("Bus resume owner changed during preparation"),
+        "{err}"
+    );
+
+    std::fs::remove_dir_all(root).unwrap();
+}

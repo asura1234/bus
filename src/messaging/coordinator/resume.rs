@@ -182,6 +182,18 @@ fn claude_startup_only(state: &BusState, agent: &RoomAgent) -> bool {
             .is_some_and(crate::agents::providers::launch::is_session_uuid)
 }
 
+/// An AGY launch whose first `SessionStart` was consumed by the coordinator
+/// after restart while the terminal snapshot still held a bare unstarted plan.
+fn agy_bootstrap_bound(state: &BusState, agent: &RoomAgent) -> bool {
+    agent.provider == super::Provider::Agy
+        && no_request_reached_provider(state, agent)
+        && agent
+            .runtime_identity
+            .session_id
+            .as_deref()
+            .is_some_and(crate::agents::providers::launch::is_session_uuid)
+}
+
 impl super::Worker {
     pub(super) fn reconcile_fresh_claude_startup(
         &mut self,

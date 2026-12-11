@@ -1245,3 +1245,287 @@ fn startup_timeout_sessionless_resume_rebinds_every_provider() {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[test]
+fn cold_resume_delivers_role_to_new_agy_conversation_after_bootstrap_attempt() {
+    check_agy_cold_restore(false);
+}
+
+#[test]
+fn restored_agy_does_not_bind_an_unconsumed_session_start_from_the_retired_terminal() {
+    check_agy_cold_restore(true);
+}
+
+fn check_agy_cold_restore(pending_prior_start: bool) {
+    use crate::agents::providers::agy;
+    use crate::messaging::coordinator::resume::{
+        for_native_resume, unstarted_plan, NativeResumeContext, NativeResumeFacts,
+    };
+
+    const PRIOR_SESSION: &str = "22222222-1234-4567-89ab-222222222222";
+    const REPLACEMENT_SHELL_PID: u32 = 42202;
+
+    struct RecordingTerminal {
+        observe_session_reports: bool,
+        info: schema::AgentInfo,
+        inputs: Arc<Mutex<Vec<(String, String)>>>,
+    }
+    impl Transport for RecordingTerminal {
+        fn request(&mut self, method: Method) -> Result<ResponseResult, TransportError> {
+            match method {
+                Method::AgentList(_) | Method::AgentListWithDetectionContext(_) => {
+                    Ok(ResponseResult::AgentList {
+                        agents: vec![self.info.clone()],
+                    })
+                }
+                Method::AgentGet(_) => Ok(ResponseResult::AgentInfo {
+                    agent: self.info.clone(),
+                }),
+                Method::AgentPromptIfUnboundAtGeneration(params) => {
+                    assert_eq!(params.expected_terminal_id, self.info.terminal_id);
+                    assert_eq!(Some(&params.expected_managed_name), self.info.name.as_ref());
+                    self.inputs
+                        .lock()
+                        .unwrap()
+                        .push((params.expected_terminal_id, params.text));
+                    Ok(ResponseResult::AgentPrompted {
+                        agent: self.info.clone(),
+                        timestamps: Default::default(),
+                        discarded_aborted_payload: false,
+                    })
+                }
+                Method::PaneReportAgentSession(params) if self.observe_session_reports => {
+                    assert_eq!(params.pane_id, self.info.pane_id);
+                    // The retired hook cannot name the replacement shell in its ancestry.
+                    assert!(!params.reporter.is_empty());
+                    assert!(params
+                        .reporter
+                        .iter()
+                        .all(|p| p.pid != REPLACEMENT_SHELL_PID));
+                    let session = crate::agents::resume::catalog::session_ref_from_report(
+                        &params.source,
+                        &params.agent,
+                        params.agent_session_id,
+                        params.agent_session_path,
+                    );
+                    self.info.agent_session = session.map(|session_ref| schema::AgentSessionInfo {
+                        source: params.source,
+                        agent: params.agent,
+                        kind: schema::AgentSessionRefKind::Id,
+                        value: session_ref.value,
+                    });
+                    Ok(ResponseResult::Ok {})
+                }
+                Method::AgentPromptIfIdleAtGeneration(params) if self.observe_session_reports => {
+                    assert_eq!(params.expected_terminal_id, self.info.terminal_id);
+                    assert_eq!(params.expected_pane_id, self.info.pane_id);
+                    assert_eq!(params.expected_generation, Some(self.info.generation));
+                    assert_eq!(
+                        Some(params.expected_agent.as_str()),
+                        self.info.agent.as_deref()
+                    );
+                    assert_eq!(
+                        Some(params.expected_session_id.as_str()),
+                        self.info.agent_session.as_ref().map(|s| s.value.as_str()),
+                    );
+                    self.inputs
+                        .lock()
+                        .unwrap()
+                        .push((params.expected_terminal_id, params.text));
+                    Ok(ResponseResult::AgentPrompted {
+                        agent: self.info.clone(),
+                        timestamps: Default::default(),
+                        discarded_aborted_payload: false,
+                    })
+                }
+                _ => Ok(ResponseResult::Ok {}),
+            }
+        }
+    }
+
+    let _providers = provider_binaries();
+    let root = crate::utils::test_temp::unique_temp_path("agy-role-restore");
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let mut state = BusState::new();
+    let work_room = state.create_room("team").unwrap();
+    let master = state.ensure_master_room();
+    let id = state
+        .create_agent(master, "lead", Provider::Agy, project.clone(), None)
+        .unwrap();
+    state.bind_orchestrator(id, work_room).unwrap();
+    let name = crate::messaging::identity::managed_name(master, id);
+    let launch = "agy-role";
+    let mut original = resumed_info(Provider::Agy);
+    original.name = Some(name.clone());
+    original.terminal_id = "first-terminal".into();
+    original.generation = 1;
+    original.agent_session = None;
+    original.native_ready = true;
+    state
+        .set_agent_runtime_identity(
+            id,
+            AgentRuntimeIdentity {
+                launch_id: Some(launch.into()),
+                terminal_id: Some(original.terminal_id.clone()),
+                pane_id: Some(original.pane_id.clone()),
+                session_id: None,
+            },
+        )
+        .unwrap();
+    state.confirm_hook_setup(id).unwrap();
+    JsonStore::new(root.join("state.json"))
+        .save(&state)
+        .unwrap();
+
+    let spool = root.join("callbacks").join(launch);
+    callbacks::initialize(
+        &spool,
+        &callbacks::Manifest {
+            routing_key: callbacks::RoutingKey(id.0),
+            provider: Provider::Agy,
+            launch_id: launch.into(),
+        },
+    )
+    .unwrap();
+    let binary = std::env::current_exe().unwrap();
+    agy::project_hooks::install(&project, &binary).unwrap();
+    let settings = agy::statusline::install(&spool, &project, &binary, &[], false).unwrap();
+    let role = "Coordinate the team room as lead.";
+    crate::messaging::orchestration::write_prompt(&spool, role).unwrap();
+    let inputs = Arc::new(Mutex::new(Vec::new()));
+    let open = |info| {
+        Worker::open(
+            root.clone(),
+            Box::new(RecordingTerminal {
+                observe_session_reports: pending_prior_start,
+                info,
+                inputs: Arc::clone(&inputs),
+            }),
+        )
+        .unwrap()
+    };
+
+    let mut first = open(original.clone());
+    first.tick().unwrap();
+    assert!(spool.join("launch-prompt-attempted").is_file());
+    assert_eq!(inputs.lock().unwrap().len(), 1);
+    assert!(inputs.lock().unwrap()[0].1.contains(role));
+    assert!(first
+        .state
+        .agent(id)
+        .unwrap()
+        .runtime_identity
+        .session_id
+        .is_none());
+    if pending_prior_start {
+        // This is the normal capture entry point used by AGY's SessionStart hook.
+        // The last coordinator tick and the saved terminal snapshot both predate the hook.
+        callbacks::append(
+            &spool,
+            launch,
+            Provider::Agy,
+            json!({"hookEventName": "SessionStart", "conversationId": PRIOR_SESSION}),
+            &[
+                crate::platform::ProcessInstance {
+                    pid: 42103,
+                    birth: 8,
+                },
+                crate::platform::ProcessInstance {
+                    pid: 42102,
+                    birth: 7,
+                },
+                crate::platform::ProcessInstance {
+                    pid: 42101,
+                    birth: 6,
+                },
+            ],
+            false,
+        )
+        .unwrap();
+        assert_eq!(callbacks::records(&spool).unwrap().len(), 1);
+    }
+    drop(first);
+
+    // The terminal snapshot has the managed launch, but no first SessionStart yet.
+    let facts = NativeResumeFacts {
+        agent_name: Some(name),
+        managed_agent: Some("agy".into()),
+        session: None,
+    };
+    let saved_argv = vec![
+        "agy".into(),
+        "--settings".into(),
+        settings.to_string_lossy().into(),
+    ];
+    let plan = unstarted_plan(&facts, Some(&saved_argv)).unwrap();
+    let ctx = NativeResumeContext {
+        root: Some(root.clone()),
+        session_name: Some("bus".into()),
+        config_root: root.join("herdr-config"),
+        project,
+        binary,
+    };
+    let extras = for_native_resume(&ctx, &facts, &plan).unwrap();
+    assert_eq!(plan.argv, ["agy"]);
+    assert!(extras
+        .env
+        .iter()
+        .any(|(key, value)| key == "BUS_LAUNCH_ID" && value == launch));
+    assert!(extras
+        .args
+        .windows(2)
+        .any(|args| args[0] == "--settings" && args[1] == settings.to_string_lossy()));
+    if let Some(saved) = &extras.session {
+        assert!(pending_prior_start);
+        assert_eq!(saved.session_ref.value, PRIOR_SESSION);
+        let recovered =
+            crate::agents::resume::catalog::plan(&saved.source, &saved.agent, &saved.session_ref)
+                .unwrap();
+        assert_eq!(recovered.argv, ["agy", "--conversation", PRIOR_SESSION]);
+        std::fs::remove_dir_all(&root).unwrap();
+        return;
+    }
+    assert!(extras.session.is_none());
+    assert!(!extras.args.iter().any(|arg| arg == "--conversation"));
+
+    let mut restored = original;
+    restored.terminal_id = "new-terminal".into();
+    restored.generation = 2;
+    let mut second = open(restored);
+    let req = queue(&mut second, master, id, "First room task after restart.");
+    for _ in 0..100 {
+        second.tick().unwrap();
+        if inputs.lock().unwrap().len() > 1 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let restored = second.state.agent(id).unwrap();
+    assert_eq!(
+        restored.runtime_identity.terminal_id.as_deref(),
+        Some("new-terminal")
+    );
+    assert_eq!(restored.orchestrates, Some(work_room));
+    let bound = restored.runtime_identity.session_id.clone();
+    let observed = inputs.lock().unwrap().clone();
+    let phase = second.state.request(req).unwrap().phase;
+    drop(second);
+    std::fs::remove_dir_all(root).unwrap();
+    if pending_prior_start {
+        assert!(
+            bound.as_deref() != Some(PRIOR_SESSION),
+            "bare AGY restore selected no conversation; binding after retired hook: {bound:?}; first input on replacement: {:?}; room request: {phase:?}",
+            observed.get(1)
+        );
+    }
+    assert!(
+        observed.len() > 1,
+        "the restored terminal received no input, request phase {phase:?}"
+    );
+    assert!(
+        observed.get(1).is_some_and(|(terminal, text)| terminal == "new-terminal" && text.contains(role)),
+        "the fresh AGY process needs its role before the room task; first input on new terminal: {:?}; room request: {phase:?}",
+        observed.get(1)
+    );
+}
