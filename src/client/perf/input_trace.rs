@@ -45,8 +45,8 @@ pub(in crate::client) struct InputTrace {
     pub(in crate::client) queue_us: u64,
     pub(in crate::client) handle_us: u64,
     pub(in crate::client) compose_us: u64,
-    pub(in crate::client) compose_done_at: Instant,
     pub(in crate::client) present_us: u64,
+    /// Holds `compose_done_at` until `mark_admitted` replaces it with mailbox admission time.
     pub(in crate::client) present_queued_at: Instant,
 }
 
@@ -59,7 +59,6 @@ impl InputTrace {
             queue_us: older.queue_us.max(newer.queue_us),
             handle_us: older.handle_us.max(newer.handle_us),
             compose_us: older.compose_us.max(newer.compose_us),
-            compose_done_at: older.compose_done_at.min(newer.compose_done_at),
             present_us: older.present_us.max(newer.present_us),
             present_queued_at: older.present_queued_at.min(newer.present_queued_at),
         }
@@ -68,7 +67,7 @@ impl InputTrace {
     /// Marks actual mailbox admission on `host-output`: measures `present_ms` from
     /// compose completion to queue admission and anchors `output_ms` from admission.
     pub(in crate::client) fn mark_admitted(&mut self, admitted_at: Instant) {
-        let present = admitted_at.saturating_duration_since(self.compose_done_at);
+        let present = admitted_at.saturating_duration_since(self.present_queued_at);
         self.present_us = u64::try_from(present.as_micros()).unwrap_or(u64::MAX);
         self.present_queued_at = admitted_at;
         INPUT_PRESENT.record_quiet(present);
