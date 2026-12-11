@@ -304,7 +304,8 @@ fn focus_in_does_not_record_keystroke_and_deferred_key_records_once_on_next_pain
     driver.state.present_frame(seed);
     entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
-    // Type 'x' while output is busy: compose defers, trace retained.
+    // Type 'x' while output is busy: compose defers, trace retained with deferred_by_output_busy=true.
+    let _ = crate::client::perf::input_trace::INPUT_COMPOSE.take();
     let _ = crate::client::perf::input_trace::INPUT_OUTPUT.take();
     driver
         .handle_event(
@@ -316,15 +317,17 @@ fn focus_in_does_not_record_keystroke_and_deferred_key_records_once_on_next_pain
             &mut timer,
         )
         .unwrap();
-    assert!(driver
+    let pending = driver
         .state
         .shell
         .as_ref()
         .unwrap()
         .pending_input_trace
-        .is_some());
+        .expect("deferred trace retained");
+    assert!(pending.deferred_by_output_busy);
 
-    // Hold output backpressure for 60ms so the deferred wait clearly exceeds the 5ms queue time.
+    // Hold output backpressure for 60ms: compose_ms measures input_done..compose_done,
+    // while output_ms stays strictly admission..flush (<25ms).
     std::thread::sleep(Duration::from_millis(60));
     *gate.0.lock().unwrap() = true;
     gate.1.notify_all();
@@ -343,13 +346,20 @@ fn focus_in_does_not_record_keystroke_and_deferred_key_records_once_on_next_pain
     let e2e = crate::client::perf::input_trace::INPUT_E2E
         .take()
         .expect("deferred keystroke emitted e2e sample");
+    let comp = crate::client::perf::input_trace::INPUT_COMPOSE
+        .take()
+        .expect("deferred compose sample");
     let out = crate::client::perf::input_trace::INPUT_OUTPUT
         .take()
-        .expect("deferred keystroke attributed backpressure wait to output");
+        .expect("deferred output sample");
     assert_eq!(e2e.count, 1);
     assert!(
-        out.max_us >= 50_000,
-        "output_ms must include deferred backpressure wait (>=50ms), got {out:?}"
+        comp.max_us >= 50_000,
+        "compose_ms must span input_done..compose_done (>=50ms), got {comp:?}"
+    );
+    assert!(
+        out.max_us < 25_000,
+        "output_ms must measure only admission..flush (<25ms), got {out:?}"
     );
 
     // Subsequent unrelated repaint must emit zero additional e2e samples.

@@ -475,7 +475,8 @@ impl ClientLoopDriver {
             shell.invalidate_pane_surface();
             outcome.resize = true;
         }
-        let compose_started = outcome.repaint.then(std::time::Instant::now);
+        let output_busy_before_compose =
+            outcome.repaint && crate::client::host_terminal::output::busy();
         let frame = outcome
             .repaint
             .then(|| {
@@ -502,7 +503,7 @@ impl ClientLoopDriver {
                         0
                     },
                     present_us: 0,
-                    output_wait_us: 0,
+                    deferred_by_output_busy: frame.is_none() && output_busy_before_compose,
                     present_queued_at: if frame.is_some() { compose_done } else { done },
                 })
             }
@@ -510,14 +511,7 @@ impl ClientLoopDriver {
         };
         let input_trace = if frame.is_some() {
             let pending = shell.pending_input_trace.take().map(|mut older| {
-                if let Some(started) = compose_started {
-                    older.finish_deferred_wait(started);
-                    let compose = compose_done.saturating_duration_since(started);
-                    older.compose_us = older
-                        .compose_us
-                        .max(u64::try_from(compose.as_micros()).unwrap_or(u64::MAX));
-                }
-                older.present_queued_at = compose_done;
+                older.finish_compose(compose_done);
                 older
             });
             let mut merged = match (pending, new_trace) {
@@ -600,25 +594,12 @@ impl ClientLoopDriver {
         }
         // The Bus view draws locally, so show it at the new size now
         // instead of keeping the old width until the next event.
-        let compose_started = std::time::Instant::now();
         let frame = state
             .shell
             .as_mut()
             .filter(|shell| shell.has_bus())
             .and_then(|shell| shell.compose(new_cols, new_rows));
         if let Some(frame) = frame {
-            let compose_done = std::time::Instant::now();
-            if let Some(shell) = state.shell.as_mut() {
-                if let Some(trace) = shell.pending_input_trace.as_mut() {
-                    trace.finish_deferred_wait(compose_started);
-                    let compose = compose_done.saturating_duration_since(compose_started);
-                    trace.compose_us = trace
-                        .compose_us
-                        .max(u64::try_from(compose.as_micros()).unwrap_or(u64::MAX));
-                    trace.present_queued_at = compose_done;
-                    perf::INPUT_COMPOSE.record_quiet(Duration::from_micros(trace.compose_us));
-                }
-            }
             state.present_frame(frame);
         }
         Ok(())

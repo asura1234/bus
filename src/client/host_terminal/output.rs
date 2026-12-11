@@ -120,16 +120,18 @@ impl TerminalOutput {
         let mut latest = frame.clone();
         latest.graphics.clear();
         self.sequence = self.sequence.wrapping_add(1);
-        self.handle.push(Command::Frame(Box::new(Frame {
-            data: frame,
-            repaint,
-            invalidate: self.invalidate,
-            drawn_cursor,
-            sequence: self.sequence,
-            epoch: self.handle.frame_epoch(),
-            patch,
+        self.handle.push_traced(
+            Command::Frame(Frame {
+                data: frame,
+                repaint,
+                invalidate: self.invalidate,
+                drawn_cursor,
+                sequence: self.sequence,
+                epoch: self.handle.frame_epoch(),
+                patch,
+            }),
             input_trace,
-        })))?;
+        )?;
         self.latest = Some(latest);
         self.invalidate = false;
         Ok(())
@@ -216,6 +218,7 @@ fn run(mut writer: impl Write, handle: &Handle, host_grid: impl Fn() -> Option<(
                 &mut encoder,
                 &mut sequence,
                 &command.command,
+                command.input_trace,
                 handle,
                 &host_grid,
             )
@@ -230,6 +233,7 @@ fn write_command(
     encoder: &mut BlitEncoder,
     sequence: &mut u64,
     command: &Command,
+    input_trace: Option<crate::client::perf::InputTrace>,
     handle: &Handle,
     host_grid: &impl Fn() -> Option<(u16, u16)>,
 ) -> io::Result<WriteOutcome> {
@@ -305,7 +309,7 @@ fn write_command(
                 let _flush = metrics.frame.flush.start();
                 writer.flush()?;
             }
-            if let Some(trace) = request.input_trace {
+            if let Some(trace) = input_trace {
                 crate::client::perf::complete_input_trace(trace, std::time::Instant::now());
             }
             if !is_current() {

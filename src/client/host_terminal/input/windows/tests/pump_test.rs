@@ -6,15 +6,65 @@ fn vti_physical_escape_preserves_original_read_time_across_idle_release() {
     let mut mapper = WindowsInputMapper::default();
     let mut pump = WindowsInputPump::default();
     let read_at = Instant::now() - Duration::from_millis(65);
-    let items = mapper.translate(key_vk_with_scan_unicode(0x1b, 0x01, '\x1b', 0));
-    for item in items {
-        let (events, _) = pump.process_at(item, read_at);
-        assert!(events.is_empty(), "physical Escape buffers until idle");
+    for (item, ts) in mapper.translate_at(key_vk_with_scan_unicode(0x1b, 0x01, '\x1b', 0), read_at)
+    {
+        assert!(pump.process_stamped(item, ts).is_empty());
     }
-    let now = Instant::now();
-    let (released, released_at) = pump.idle_at(now);
+    let released = pump.idle_stamped();
     assert_eq!(released.len(), 1);
-    assert_eq!(released_at, read_at);
+    assert_eq!(released[0].1, read_at);
+
+    // Scan-code-zero Escape buffered in mapper keeps original read_at across idle release.
+    let raw_esc_at = Instant::now() - Duration::from_millis(55);
+    assert!(mapper
+        .translate_at(key_vk_with_scan_unicode(0x1b, 0x00, '\x1b', 0), raw_esc_at)
+        .is_empty());
+    let mut raw_batches = Vec::new();
+    for (item, ts) in mapper.idle_stamped() {
+        raw_batches.extend(pump.process_stamped(item, ts));
+    }
+    raw_batches.extend(pump.idle_stamped());
+    assert_eq!(raw_batches.len(), 1);
+    assert_eq!(raw_batches[0].1, raw_esc_at);
+
+    // Ctrl+[ buffered in mapper keeps original read_at when released by a following semantic key.
+    let ctrl_bracket_at = Instant::now() - Duration::from_millis(50);
+    let next_key_at = Instant::now();
+    assert!(mapper
+        .translate_at(
+            key_vk_with_scan_unicode(0xdb, 0x1a, '\x1b', 0x08),
+            ctrl_bracket_at
+        )
+        .is_empty());
+    let mut pair_batches = Vec::new();
+    for (item, ts) in mapper.translate_at(key_vk(0x26, 0), next_key_at) {
+        pair_batches.extend(pump.process_stamped(item, ts));
+    }
+    pair_batches.extend(pump.idle_stamped());
+    assert_eq!(pair_batches.len(), 2, "{pair_batches:?}");
+    assert_eq!(pair_batches[0].1, ctrl_bracket_at);
+    assert_eq!(pair_batches[1].1, next_key_at);
+
+    // Discarded partial SGR mouse fragment must not lend its earlier timestamp to a fresh Up key.
+    let mouse_frag_at = Instant::now() - Duration::from_millis(70);
+    let up_key_at = Instant::now();
+    for ch in "\x1b[<35;10".chars() {
+        for (item, ts) in mapper.translate_at(key_char(ch), mouse_frag_at) {
+            let _ = pump.process_stamped(item, ts);
+        }
+    }
+    let mut after_mouse = Vec::new();
+    for (item, ts) in mapper.idle_stamped() {
+        after_mouse.extend(pump.process_stamped(item, ts));
+    }
+    after_mouse.extend(pump.idle_stamped());
+    assert!(after_mouse.is_empty(), "incomplete SGR mouse discarded");
+    let mut up_batches = Vec::new();
+    for (item, ts) in mapper.translate_at(key_vk(0x26, 0), up_key_at) {
+        up_batches.extend(pump.process_stamped(item, ts));
+    }
+    assert_eq!(up_batches.len(), 1);
+    assert_eq!(up_batches[0].1, up_key_at);
 }
 
 #[test]

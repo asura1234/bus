@@ -50,10 +50,10 @@ pub(in crate::client) struct InputTrace {
     pub(in crate::client) handle_us: u64,
     pub(in crate::client) compose_us: u64,
     pub(in crate::client) present_us: u64,
-    /// Terminal output backpressure wait while composition was deferred (`output::busy()`),
-    /// folded into `output_ms` on completion so all five stages account for `e2e_ms`.
-    pub(in crate::client) output_wait_us: u64,
-    /// Anchor timestamp: holds deferral start while deferred, `compose_done_at` until
+    /// True when composition was deferred specifically because `host-output` was busy
+    /// (terminal backpressure), as opposed to waiting on a pane snapshot while output was idle.
+    pub(in crate::client) deferred_by_output_busy: bool,
+    /// Anchor timestamp: holds `input_done` while deferred, `compose_done` until
     /// `mark_admitted`, then actual mailbox admission time until `stdout.flush()` completes.
     pub(in crate::client) present_queued_at: Instant,
 }
@@ -68,17 +68,19 @@ impl InputTrace {
             handle_us: older.handle_us.max(newer.handle_us),
             compose_us: older.compose_us.max(newer.compose_us),
             present_us: older.present_us.max(newer.present_us),
-            output_wait_us: older.output_wait_us.max(newer.output_wait_us),
+            deferred_by_output_busy: older.deferred_by_output_busy || newer.deferred_by_output_busy,
             present_queued_at: older.present_queued_at.min(newer.present_queued_at),
         }
     }
 
-    /// Accumulates elapsed backpressure wait when a previously deferred trace is finally composed.
-    pub(in crate::client) fn finish_deferred_wait(&mut self, compose_started: Instant) {
-        let wait = compose_started.saturating_duration_since(self.present_queued_at);
-        self.output_wait_us = self
-            .output_wait_us
-            .saturating_add(u64::try_from(wait.as_micros()).unwrap_or(u64::MAX));
+    /// Finalizes `compose_us` from original `input_done` through `compose_done` when a
+    /// deferred trace completes composition, and re-anchors `present_queued_at` at `compose_done`.
+    pub(in crate::client) fn finish_compose(&mut self, compose_done: Instant) {
+        let compose = compose_done.saturating_duration_since(self.present_queued_at);
+        self.compose_us = self
+            .compose_us
+            .max(u64::try_from(compose.as_micros()).unwrap_or(u64::MAX));
+        self.present_queued_at = compose_done;
     }
 
     /// Marks actual mailbox admission on `host-output`: measures `present_ms` from
@@ -148,6 +150,7 @@ pub(crate) struct SlowInputStages {
     pub(crate) compose_ms: f64,
     pub(crate) present_ms: f64,
     pub(crate) output_ms: f64,
+    pub(crate) deferred_by_output_busy: bool,
     pub(crate) last_slow_ui_ms: Option<f64>,
     pub(crate) watchdog_lag_ms: f64,
 }
@@ -180,6 +183,9 @@ pub(crate) fn classify_slow_input(s: &SlowInputStages) -> SlowInputCause {
         return SlowInputCause::UiLoopBlocked;
     }
     if render_ms >= s.output_ms && render_ms >= s.handle_ms {
+        if s.deferred_by_output_busy {
+            return SlowInputCause::TerminalOutputBound;
+        }
         return SlowInputCause::RenderBound;
     }
     if s.output_ms >= s.handle_ms {
@@ -192,8 +198,7 @@ pub(crate) fn classify_slow_input(s: &SlowInputStages) -> SlowInputCause {
 /// on `host-output`, updates the live overlay keystroke histogram, and emits a rate-limited
 /// `slow_input` record when `e2e_ms >= 50 ms`.
 pub(in crate::client) fn complete_input_trace(trace: InputTrace, flushed_at: Instant) {
-    let flush_wait = flushed_at.saturating_duration_since(trace.present_queued_at);
-    let output = flush_wait.saturating_add(Duration::from_micros(trace.output_wait_us));
+    let output = flushed_at.saturating_duration_since(trace.present_queued_at);
     let e2e = flushed_at.saturating_duration_since(trace.read_at);
     INPUT_OUTPUT.record_quiet(output);
     INPUT_E2E.record_quiet(e2e);
@@ -229,6 +234,7 @@ pub(in crate::client) fn complete_input_trace(trace: InputTrace, flushed_at: Ins
         compose_ms,
         present_ms,
         output_ms,
+        deferred_by_output_busy: trace.deferred_by_output_busy,
         last_slow_ui_ms,
         watchdog_lag_ms,
     });

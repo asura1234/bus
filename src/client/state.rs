@@ -101,8 +101,9 @@ impl ClientState {
             .as_mut()
             .and_then(|shell| shell.pending_input_trace.take())
             .map(|mut trace| {
-                trace.finish_deferred_wait(now);
-                trace.present_queued_at = now;
+                trace.finish_compose(now);
+                super::perf::INPUT_COMPOSE
+                    .record_quiet(std::time::Duration::from_micros(trace.compose_us));
                 trace
             });
         self.present_frame_with_input_trace(frame_data, pending);
@@ -113,10 +114,17 @@ impl ClientState {
         mut frame_data: FrameData,
         input_trace: Option<super::perf::InputTrace>,
     ) {
+        let now = std::time::Instant::now();
         let input_trace = match (
             self.shell
                 .as_mut()
-                .and_then(|shell| shell.pending_input_trace.take()),
+                .and_then(|shell| shell.pending_input_trace.take())
+                .map(|mut trace| {
+                    trace.finish_compose(now);
+                    super::perf::INPUT_COMPOSE
+                        .record_quiet(std::time::Duration::from_micros(trace.compose_us));
+                    trace
+                }),
             input_trace,
         ) {
             (Some(older), Some(newer)) => Some(super::perf::InputTrace::coalesce(older, newer)),

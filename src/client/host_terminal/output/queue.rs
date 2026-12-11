@@ -23,7 +23,6 @@ pub(super) struct Frame {
     pub(super) sequence: u64,
     pub(super) epoch: u64,
     pub(super) patch: Option<Patch>,
-    pub(super) input_trace: Option<crate::client::perf::InputTrace>,
 }
 
 pub(super) struct Patch {
@@ -33,7 +32,7 @@ pub(super) struct Patch {
 }
 
 pub(super) enum Command {
-    Frame(Box<Frame>),
+    Frame(Frame),
     EncodedFrame(Vec<u8>),
     Bytes(Vec<u8>),
     Graphics(Vec<u8>),
@@ -83,6 +82,7 @@ fn frame_cost(frame: &FrameData) -> usize {
 
 pub(super) struct Queued {
     pub(super) command: Command,
+    pub(super) input_trace: Option<crate::client::perf::InputTrace>,
     cost: usize,
     since: Instant,
 }
@@ -182,7 +182,15 @@ impl Handle {
         self.check()
     }
 
-    pub(super) fn push(&self, mut command: Command) -> io::Result<()> {
+    pub(super) fn push(&self, command: Command) -> io::Result<()> {
+        self.push_traced(command, None)
+    }
+
+    pub(super) fn push_traced(
+        &self,
+        mut command: Command,
+        mut input_trace: Option<crate::client::perf::InputTrace>,
+    ) -> io::Result<()> {
         let cost = command.cost();
         let mut state = self.lock();
         check(&state)?;
@@ -192,8 +200,14 @@ impl Handle {
                 "host output closed",
             ));
         }
-        if let Command::Frame(frame) = &mut command {
-            if let Some(trace) = frame.input_trace.as_mut() {
+        if matches!(&command, Command::Frame(_)) {
+            if let Some(discarded) = state.feedback.discarded_input_trace.take() {
+                input_trace = Some(match input_trace {
+                    Some(newer) => crate::client::perf::InputTrace::coalesce(discarded, newer),
+                    None => discarded,
+                });
+            }
+            if let Some(trace) = input_trace.as_mut() {
                 trace.mark_admitted(Instant::now());
             }
         }
@@ -205,12 +219,12 @@ impl Handle {
             && (new.data.width, new.data.height) == (old.data.width, old.data.height));
         let retired = if replace {
             let old = state.pending.pop_back();
-            if let (Command::Frame(new), Some(Command::Frame(old))) =
-                (&mut command, old.as_ref().map(|old| &old.command))
-            {
-                new.repaint |= old.repaint;
-                new.invalidate |= old.invalidate;
-                new.input_trace = match (old.input_trace, new.input_trace) {
+            if let (Command::Frame(new), Some(old_queued)) = (&mut command, old.as_ref()) {
+                if let Command::Frame(old_frame) = &old_queued.command {
+                    new.repaint |= old_frame.repaint;
+                    new.invalidate |= old_frame.invalidate;
+                }
+                input_trace = match (old_queued.input_trace, input_trace) {
                     (Some(older), Some(newer)) => {
                         Some(crate::client::perf::InputTrace::coalesce(older, newer))
                     }
@@ -240,6 +254,7 @@ impl Handle {
         state.bytes += cost;
         state.pending.push_back(Queued {
             command,
+            input_trace,
             cost,
             since,
         });
@@ -260,6 +275,7 @@ impl Handle {
         state.active.is_some()
             || !state.pending.is_empty()
             || state.feedback.discarded_frame
+            || state.feedback.discarded_input_trace.is_some()
             || state.feedback.discarded_graphics.is_some()
     }
 
@@ -335,7 +351,7 @@ impl Handle {
                         state.feedback.discarded_frame = true;
                     }
                     if matches!(outcome, WriteOutcome::DiscardedBeforeWrite) {
-                        if let Some(trace) = frame.input_trace {
+                        if let Some(trace) = queued.input_trace {
                             state.feedback.discarded_input_trace =
                                 Some(match state.feedback.discarded_input_trace.take() {
                                     Some(older) => {

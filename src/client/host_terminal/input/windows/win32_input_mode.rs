@@ -1,9 +1,11 @@
 //! Streaming Win32-input-mode CSI key records and timeout flushes.
 use crate::protocol::keys::WindowsKeyRecord;
+use std::time::Instant;
 
 #[derive(Default)]
 pub(super) struct WindowsWin32InputModeFramer {
     buffer: Vec<u8>,
+    timestamps: Vec<Instant>,
 }
 
 pub(super) enum WindowsWin32InputModeItem {
@@ -15,8 +17,13 @@ pub(super) enum WindowsWin32InputModeItem {
 }
 
 impl WindowsWin32InputModeFramer {
-    pub(super) fn push(&mut self, bytes: &[u8]) -> Vec<WindowsWin32InputModeItem> {
+    pub(super) fn push_at(
+        &mut self,
+        bytes: &[u8],
+        read_at: Instant,
+    ) -> Vec<(WindowsWin32InputModeItem, Instant)> {
         self.buffer.extend_from_slice(bytes);
+        self.timestamps.resize(self.buffer.len(), read_at);
 
         let mut items = Vec::new();
         while let Some(item) = self.next_item() {
@@ -25,7 +32,7 @@ impl WindowsWin32InputModeFramer {
         items
     }
 
-    fn next_item(&mut self) -> Option<WindowsWin32InputModeItem> {
+    fn next_item(&mut self) -> Option<(WindowsWin32InputModeItem, Instant)> {
         if self.buffer.is_empty() {
             return None;
         }
@@ -48,6 +55,11 @@ impl WindowsWin32InputModeFramer {
 
             if self.buffer[cursor] == b'_' {
                 let bytes = self.buffer[..=cursor].to_vec();
+                let earliest = self.timestamps[..=cursor]
+                    .iter()
+                    .copied()
+                    .min()
+                    .unwrap_or_else(Instant::now);
                 let body = String::from_utf8_lossy(&self.buffer[2..cursor]);
                 let item = parse_win32_input_mode_key_record(&body).map(|record| {
                     WindowsWin32InputModeItem::Key {
@@ -56,20 +68,25 @@ impl WindowsWin32InputModeFramer {
                     }
                 });
                 self.buffer.drain(..=cursor);
-                return Some(item.unwrap_or(WindowsWin32InputModeItem::Bytes(bytes)));
+                self.timestamps.drain(..=cursor);
+                return Some((
+                    item.unwrap_or(WindowsWin32InputModeItem::Bytes(bytes)),
+                    earliest,
+                ));
             }
         }
 
-        Some(WindowsWin32InputModeItem::Bytes(vec![self
-            .buffer
-            .remove(0)]))
+        let byte = self.buffer.remove(0);
+        let ts = self.timestamps.remove(0);
+        Some((WindowsWin32InputModeItem::Bytes(vec![byte]), ts))
     }
 
-    pub(super) fn flush_timeout(&mut self) -> Vec<Vec<u8>> {
+    pub(super) fn flush_timeout(&mut self) -> Vec<(Vec<u8>, Instant)> {
         if self.buffer.is_empty() {
             Vec::new()
         } else {
-            vec![std::mem::take(&mut self.buffer)]
+            let earliest = self.timestamps.drain(..).min().unwrap_or_else(Instant::now);
+            vec![(std::mem::take(&mut self.buffer), earliest)]
         }
     }
 }

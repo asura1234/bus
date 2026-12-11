@@ -23,21 +23,41 @@ struct WindowsMouseButtons {
 }
 
 impl WindowsInputMapper {
+    #[cfg(test)]
     pub(super) fn idle(&mut self) -> Vec<PlatformInputItem> {
-        self.win32_input
-            .flush_timeout()
+        self.idle_stamped()
             .into_iter()
-            .map(PlatformInputItem::Bytes)
+            .map(|(item, _)| item)
             .collect()
     }
 
+    pub(super) fn idle_stamped(&mut self) -> Vec<(PlatformInputItem, std::time::Instant)> {
+        self.win32_input
+            .flush_timeout()
+            .into_iter()
+            .map(|(bytes, ts)| (PlatformInputItem::Bytes(bytes), ts))
+            .collect()
+    }
+
+    #[cfg(test)]
     pub(super) fn translate(&mut self, record: WindowsInputRecord) -> Vec<PlatformInputItem> {
+        self.translate_at(record, std::time::Instant::now())
+            .into_iter()
+            .map(|(item, _)| item)
+            .collect()
+    }
+
+    pub(super) fn translate_at(
+        &mut self,
+        record: WindowsInputRecord,
+        read_at: std::time::Instant,
+    ) -> Vec<(PlatformInputItem, std::time::Instant)> {
         match record {
-            WindowsInputRecord::Key(key) => self.translate_key(key),
+            WindowsInputRecord::Key(key) => self.translate_key(key, read_at),
             WindowsInputRecord::Mouse(mouse) => {
                 let items = self
                     .translate_mouse(mouse)
-                    .map(PlatformInputItem::Semantic)
+                    .map(|ev| (PlatformInputItem::Semantic(ev), read_at))
                     .into_iter()
                     .collect();
                 self.with_pending_win32_flush(items)
@@ -49,16 +69,23 @@ impl WindowsInputMapper {
                 if !focused {
                     self.mouse_buttons = WindowsMouseButtons::default();
                 }
-                self.with_pending_win32_flush(vec![PlatformInputItem::Semantic(if focused {
-                    crate::protocol::wire::ClientInputEvent::FocusGained
-                } else {
-                    crate::protocol::wire::ClientInputEvent::FocusLost
-                })])
+                self.with_pending_win32_flush(vec![(
+                    PlatformInputItem::Semantic(if focused {
+                        crate::protocol::wire::ClientInputEvent::FocusGained
+                    } else {
+                        crate::protocol::wire::ClientInputEvent::FocusLost
+                    }),
+                    read_at,
+                )])
             }
         }
     }
 
-    fn translate_key(&mut self, key: WindowsKeyRecord) -> Vec<PlatformInputItem> {
+    fn translate_key(
+        &mut self,
+        key: WindowsKeyRecord,
+        read_at: std::time::Instant,
+    ) -> Vec<(PlatformInputItem, std::time::Instant)> {
         if windows_input_trace_enabled() {
             tracing::info!(
                 key_down = key.key_down,
@@ -76,7 +103,7 @@ impl WindowsInputMapper {
         }
 
         if self.key_record_is_raw_escape(key) {
-            return self.translate_win32_input_mode_bytes(&[0x1b]);
+            return self.translate_win32_input_mode_bytes(&[0x1b], read_at);
         }
 
         let repeat_count = key.repeat_count.max(1);
@@ -87,13 +114,16 @@ impl WindowsInputMapper {
                 let kind = Self::semantic_key_kind(key, false, repeat_idx);
                 if let Some((bytes, event)) = self.synthetic_modified_key_event(key, kind) {
                     flush_pending_win32_before_items = true;
-                    items.push(PlatformInputItem::PasteAwareKey {
-                        win32_paste_bytes: bytes.clone(),
-                        bytes,
-                        events: vec![event],
-                    });
+                    items.push((
+                        PlatformInputItem::PasteAwareKey {
+                            win32_paste_bytes: bytes.clone(),
+                            bytes,
+                            events: vec![event],
+                        },
+                        read_at,
+                    ));
                 } else if let Some(bytes) = self.synthetic_utf16_unit_to_bytes(key.unicode) {
-                    items.extend(self.translate_win32_input_mode_bytes(&bytes));
+                    items.extend(self.translate_win32_input_mode_bytes(&bytes, read_at));
                 }
             }
             return if flush_pending_win32_before_items {
@@ -105,15 +135,18 @@ impl WindowsInputMapper {
 
         let events = self.translate_semantic_key_events(key, resolve_ctrl_oem_char(key));
         let items = if let Some(bytes) = self.paste_payload_bytes_for_key(key) {
-            vec![PlatformInputItem::PasteAwareKey {
-                win32_paste_bytes: bytes.clone(),
-                bytes,
-                events,
-            }]
+            vec![(
+                PlatformInputItem::PasteAwareKey {
+                    win32_paste_bytes: bytes.clone(),
+                    bytes,
+                    events,
+                },
+                read_at,
+            )]
         } else {
             events
                 .into_iter()
-                .map(PlatformInputItem::Semantic)
+                .map(|ev| (PlatformInputItem::Semantic(ev), read_at))
                 .collect()
         };
         self.with_pending_win32_flush(items)
@@ -140,29 +173,39 @@ impl WindowsInputMapper {
         bare_escape || ctrl_bracket
     }
 
-    fn translate_win32_input_mode_bytes(&mut self, bytes: &[u8]) -> Vec<PlatformInputItem> {
+    fn translate_win32_input_mode_bytes(
+        &mut self,
+        bytes: &[u8],
+        read_at: std::time::Instant,
+    ) -> Vec<(PlatformInputItem, std::time::Instant)> {
         let mut items = Vec::new();
-        for item in self.win32_input.push(bytes) {
+        for (item, ts) in self.win32_input.push_at(bytes, read_at) {
             match item {
                 WindowsWin32InputModeItem::Bytes(bytes) => {
-                    items.push(PlatformInputItem::Bytes(bytes))
+                    items.push((PlatformInputItem::Bytes(bytes), ts))
                 }
                 WindowsWin32InputModeItem::Key { bytes, record } => {
                     let win32_paste_bytes =
                         self.paste_payload_bytes_for_key(record).unwrap_or_default();
                     if let Some(raw_bytes) = self.win32_input_mode_key_record_raw_bytes(record) {
-                        items.push(PlatformInputItem::PasteAwareBytes {
-                            paste_bytes: bytes,
-                            raw_bytes,
-                            win32_paste_bytes,
-                        });
+                        items.push((
+                            PlatformInputItem::PasteAwareBytes {
+                                paste_bytes: bytes,
+                                raw_bytes,
+                                win32_paste_bytes,
+                            },
+                            ts,
+                        ));
                     } else {
                         let oem_char = resolve_ctrl_oem_char(record);
-                        items.push(PlatformInputItem::PasteAwareKey {
-                            bytes,
-                            win32_paste_bytes,
-                            events: self.translate_semantic_key_events(record, oem_char),
-                        })
+                        items.push((
+                            PlatformInputItem::PasteAwareKey {
+                                bytes,
+                                win32_paste_bytes,
+                                events: self.translate_semantic_key_events(record, oem_char),
+                            },
+                            ts,
+                        ))
                     }
                 }
             }
@@ -198,9 +241,9 @@ impl WindowsInputMapper {
 
     fn with_pending_win32_flush(
         &mut self,
-        mut items: Vec<PlatformInputItem>,
-    ) -> Vec<PlatformInputItem> {
-        let mut pending = self.idle();
+        mut items: Vec<(PlatformInputItem, std::time::Instant)>,
+    ) -> Vec<(PlatformInputItem, std::time::Instant)> {
+        let mut pending = self.idle_stamped();
         pending.append(&mut items);
         pending
     }

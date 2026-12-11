@@ -587,7 +587,7 @@ fn coalesced_frames_keep_oldest_input_read_timestamp() {
         handle_us: 500,
         compose_us: 1_000,
         present_us: 200,
-        output_wait_us: 0,
+        deferred_by_output_busy: false,
         present_queued_at: older_read + Duration::from_millis(12),
     };
     let newer = crate::client::perf::InputTrace {
@@ -596,7 +596,7 @@ fn coalesced_frames_keep_oldest_input_read_timestamp() {
         handle_us: 400,
         compose_us: 1_200,
         present_us: 300,
-        output_wait_us: 0,
+        deferred_by_output_busy: false,
         present_queued_at: newer_read + Duration::from_millis(3),
     };
     // Drain prior e2e samples so we isolate this test's measurement.
@@ -641,7 +641,7 @@ fn ui_thread_delay_before_mailbox_admission_is_charged_to_present_not_output() {
         handle_us: 500,
         compose_us: 1_000,
         present_us: 0,
-        output_wait_us: 0,
+        deferred_by_output_busy: false,
         present_queued_at: now - Duration::from_millis(30),
     };
     output
@@ -681,7 +681,7 @@ fn pre_write_resize_discard_returns_input_trace_in_feedback() {
         handle_us: 500,
         compose_us: 1_000,
         present_us: 0,
-        output_wait_us: 0,
+        deferred_by_output_busy: false,
         present_queued_at: now,
     };
     // Frame width 4 mismatches host grid width 8 -> discarded before write.
@@ -708,5 +708,36 @@ fn pre_write_resize_discard_returns_input_trace_in_feedback() {
         .take()
         .expect("recovery flush recorded e2e");
     assert_eq!(e2e.count, 1);
+
+    // Pre-write discard during resize invalidation (epoch already bumped) must stay busy
+    // and transfer the returned trace directly onto the replacement frame on push!
+    output.invalidate();
+    let t2 = crate::client::perf::InputTrace {
+        read_at: std::time::Instant::now() - Duration::from_millis(50),
+        queue_us: 1_000,
+        handle_us: 500,
+        compose_us: 1_000,
+        present_us: 0,
+        deferred_by_output_busy: false,
+        present_queued_at: std::time::Instant::now(),
+    };
+    // Queue width-4 frame against host width 8 -> pre-write discard, epoch differs after invalidate().
+    output
+        .frame_with_input_trace(frame("X", 4), false, false, Some(t2))
+        .unwrap();
+    output.invalidate();
+    output.wait_idle();
+    assert!(
+        output.handle.busy(),
+        "mailbox must stay busy while a returned pre-write discard trace awaits recovery"
+    );
+    // Replacement frame submitted without pulling feedback first still adopts t2 atomically.
+    output.frame(frame("X", 8), false, false).unwrap();
+    output.wait_idle();
+    let e2e2 = crate::client::perf::input_trace::INPUT_E2E
+        .take()
+        .expect("replacement frame adopted returned trace before flush");
+    assert_eq!(e2e2.count, 1);
+    assert!(output.feedback().unwrap().discarded_input_trace.is_none());
     output.finish().unwrap();
 }

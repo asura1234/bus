@@ -22,14 +22,13 @@ pub(in crate::client::host_terminal::input) fn raw_console_reader_loop(
     while !should_quit.load(Ordering::Acquire) {
         match windows_console_input_items(handle, &mut mapper) {
             WindowsInputItems::Items(items) => {
-                let read_at = std::time::Instant::now();
-                process_platform_input_items(items, read_at, &mut pump, &mut handoff);
+                process_platform_input_items(items, &mut pump, &mut handoff);
             }
             WindowsInputItems::Idle => {
-                let now = std::time::Instant::now();
-                process_platform_input_items(mapper.idle(), now, &mut pump, &mut handoff);
-                let (idle_events, idle_read_at) = pump.idle_at(now);
-                handoff.push_at(idle_events, idle_read_at);
+                process_platform_input_items(mapper.idle_stamped(), &mut pump, &mut handoff);
+                for (idle_events, idle_read_at) in pump.idle_stamped() {
+                    handoff.push_at(idle_events, idle_read_at);
+                }
             }
             WindowsInputItems::Closed => return,
         }
@@ -41,14 +40,14 @@ pub(in crate::client::host_terminal::input) fn raw_console_reader_loop(
 
 #[cfg(windows)]
 fn process_platform_input_items(
-    items: Vec<PlatformInputItem>,
-    read_at: std::time::Instant,
+    items: Vec<(PlatformInputItem, std::time::Instant)>,
     pump: &mut WindowsInputPump,
     handoff: &mut WindowsInputHandoff,
 ) {
-    for item in items {
-        let (events, event_read_at) = pump.process_at(item, read_at);
-        handoff.push_at(events, event_read_at);
+    for (item, read_at) in items {
+        for (events, event_read_at) in pump.process_stamped(item, read_at) {
+            handoff.push_at(events, event_read_at);
+        }
     }
 }
 
@@ -78,7 +77,7 @@ pub(in crate::client::host_terminal::input) fn virtual_terminal_input_enabled(
 
 #[cfg(windows)]
 enum WindowsInputItems {
-    Items(Vec<PlatformInputItem>),
+    Items(Vec<(PlatformInputItem, std::time::Instant)>),
     Idle,
     Closed,
 }
@@ -231,10 +230,11 @@ fn windows_console_input_items(
         return WindowsInputItems::Closed;
     }
 
+    let read_at = std::time::Instant::now();
     let mut items = Vec::new();
     for record in records.iter().take(read as usize) {
         if let Some(record) = windows_console_input_record_from_os(*record) {
-            items.extend(mapper.translate(record));
+            items.extend(mapper.translate_at(record, read_at));
         }
     }
     WindowsInputItems::Items(items)

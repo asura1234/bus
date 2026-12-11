@@ -48,7 +48,7 @@ impl RawInputFramer {
         Self::events_from_chunks(self.byte_framer.push(data))
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, all(test, not(target_os = "macos"))))]
     pub(crate) fn has_pending_input(&self) -> bool {
         self.byte_framer.has_pending_input()
     }
@@ -58,41 +58,69 @@ impl RawInputFramer {
         self.byte_framer.has_pending_bracketed_paste()
     }
 
+    #[cfg(any(windows, test))]
+    pub(crate) fn push_stamped(
+        &mut self,
+        data: &[u8],
+        read_at: std::time::Instant,
+    ) -> Vec<(RawInputEvent, std::time::Instant)> {
+        Self::stamped_events_from_chunks(self.byte_framer.push_stamped(data, read_at))
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn flush_timeout_stamped(&mut self) -> Vec<(RawInputEvent, std::time::Instant)> {
+        Self::stamped_events_from_chunks(self.byte_framer.flush_timeout_stamped())
+    }
+
     pub(crate) fn flush_timeout(&mut self) -> Vec<RawInputEvent> {
         Self::events_from_chunks(self.byte_framer.flush_timeout())
+    }
+
+    #[cfg(any(windows, test))]
+    fn stamped_events_from_chunks(
+        chunks: Vec<(Vec<u8>, std::time::Instant)>,
+    ) -> Vec<(RawInputEvent, std::time::Instant)> {
+        chunks
+            .into_iter()
+            .filter_map(|(chunk, ts)| Self::event_from_chunk(chunk).map(|ev| (ev, ts)))
+            .collect()
     }
 
     fn events_from_chunks(chunks: Vec<Vec<u8>>) -> Vec<RawInputEvent> {
         chunks
             .into_iter()
-            .filter_map(|chunk| {
-                if chunk.as_slice() == [ESC] {
-                    return Some(RawInputEvent::Key(
-                        TerminalKey::new(crossterm::event::KeyCode::Esc, KeyModifiers::empty())
-                            .with_vt_bytes(chunk),
-                    ));
-                }
-                match extract_one_event(&chunk) {
-                    Some((event, _)) => {
-                        if matches!(event, RawInputEvent::Unsupported) {
-                            log_unparsed_input(&chunk, "unsupported");
-                        }
-                        tracing::debug!(raw_bytes = ?chunk, event = ?event, "raw input event parsed");
-                        Some(event)
-                    }
-                    None => {
-                        log_unparsed_input(&chunk, "rejected");
-                        None
-                    }
-                }
-            })
+            .filter_map(Self::event_from_chunk)
             .collect()
+    }
+
+    fn event_from_chunk(chunk: Vec<u8>) -> Option<RawInputEvent> {
+        if chunk.as_slice() == [ESC] {
+            return Some(RawInputEvent::Key(
+                TerminalKey::new(crossterm::event::KeyCode::Esc, KeyModifiers::empty())
+                    .with_vt_bytes(chunk),
+            ));
+        }
+        match extract_one_event(&chunk) {
+            Some((event, _)) => {
+                if matches!(event, RawInputEvent::Unsupported) {
+                    log_unparsed_input(&chunk, "unsupported");
+                }
+                tracing::debug!(raw_bytes = ?chunk, event = ?event, "raw input event parsed");
+                Some(event)
+            }
+            None => {
+                log_unparsed_input(&chunk, "rejected");
+                None
+            }
+        }
     }
 }
 
 #[derive(Default)]
 pub(crate) struct RawInputByteFramer {
     buffer: Vec<u8>,
+    /// Per-byte read timestamps synced when stamped APIs are used (empty otherwise).
+    byte_timestamps: Vec<std::time::Instant>,
     discard_until: Option<ControlStringFamily>,
     discarded_tail_bytes: usize,
     lone_escape_recently_flushed: bool,
@@ -127,8 +155,50 @@ impl RawInputByteFramer {
     }
 
     pub(crate) fn push(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
+        self.byte_timestamps.clear();
         self.buffer.extend_from_slice(data);
         self.drain_available_chunks()
+            .into_iter()
+            .map(|(chunk, _)| chunk)
+            .collect()
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn push_stamped(
+        &mut self,
+        data: &[u8],
+        read_at: std::time::Instant,
+    ) -> Vec<(Vec<u8>, std::time::Instant)> {
+        self.buffer.extend_from_slice(data);
+        self.byte_timestamps.resize(self.buffer.len(), read_at);
+        self.drain_available_chunks()
+            .into_iter()
+            .map(|(chunk, ts)| (chunk, ts.unwrap_or(read_at)))
+            .collect()
+    }
+
+    /// Trims `byte_timestamps` from the front after any helper shortened `buffer` from the front.
+    fn sync_timestamps_front(&mut self) {
+        if self.byte_timestamps.len() > self.buffer.len() {
+            let dropped = self.byte_timestamps.len() - self.buffer.len();
+            self.byte_timestamps.drain(..dropped);
+        }
+    }
+
+    /// Takes the earliest timestamp for `len` front bytes and drains them from `byte_timestamps`.
+    fn take_front_timestamp(&mut self, len: usize) -> Option<std::time::Instant> {
+        if self.byte_timestamps.len() < len {
+            self.byte_timestamps.clear();
+            return None;
+        }
+        let earliest = self.byte_timestamps[..len].iter().copied().min();
+        self.byte_timestamps.drain(..len);
+        earliest
+    }
+
+    /// Takes the earliest timestamp across the entire buffer and clears `byte_timestamps`.
+    fn take_all_timestamp(&mut self) -> Option<std::time::Instant> {
+        self.byte_timestamps.drain(..).min()
     }
 
     /// Hold a lone trailing ESC for one idle flush so an OSC 10/11 reply split
@@ -190,6 +260,23 @@ impl RawInputByteFramer {
     }
 
     pub(crate) fn flush_timeout(&mut self) -> Vec<Vec<u8>> {
+        self.byte_timestamps.clear();
+        self.flush_timeout_inner()
+            .into_iter()
+            .map(|(chunk, _)| chunk)
+            .collect()
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn flush_timeout_stamped(&mut self) -> Vec<(Vec<u8>, std::time::Instant)> {
+        let now = std::time::Instant::now();
+        self.flush_timeout_inner()
+            .into_iter()
+            .map(|(chunk, ts)| (chunk, ts.unwrap_or(now)))
+            .collect()
+    }
+
+    fn flush_timeout_inner(&mut self) -> Vec<(Vec<u8>, Option<std::time::Instant>)> {
         let mut chunks = self.drain_available_chunks();
 
         if let Some(family) = self.discard_until {
@@ -211,6 +298,7 @@ impl RawInputByteFramer {
                 &mut self.discard_until,
                 &mut self.discarded_tail_bytes,
             );
+            self.sync_timestamps_front();
             self.held_incomplete = false;
             self.lone_escape_recently_flushed = false;
             return chunks;
@@ -242,14 +330,16 @@ impl RawInputByteFramer {
             );
             self.note_sequence_completed(self.buffer.len());
             self.lone_escape_recently_flushed = true;
-            chunks.push(std::mem::take(&mut self.buffer));
+            let ts = self.take_all_timestamp();
+            chunks.push((std::mem::take(&mut self.buffer), ts));
             return chunks;
         }
 
         if let Ok(text) = std::str::from_utf8(&self.buffer) {
             if parse_terminal_key_sequence(text).is_some() {
                 self.note_sequence_completed(self.buffer.len());
-                chunks.push(std::mem::take(&mut self.buffer));
+                let ts = self.take_all_timestamp();
+                chunks.push((std::mem::take(&mut self.buffer), ts));
                 return chunks;
             }
         }
@@ -276,11 +366,13 @@ impl RawInputByteFramer {
         self.held_incomplete = false;
         self.lone_escape_recently_flushed = false;
         self.buffer.clear();
+        self.byte_timestamps.clear();
         chunks
     }
 
     fn discard_incomplete_sgr_mouse(&mut self) {
         let discarded = std::mem::take(&mut self.buffer);
+        self.byte_timestamps.clear();
         tracing::debug!(
             bytes = ?discarded,
             "discarding incomplete SGR mouse sequence after input timeout"
@@ -336,10 +428,15 @@ impl RawInputByteFramer {
 
         self.discarded_tail_bytes = self.discarded_tail_bytes.saturating_add(self.buffer.len());
         self.held_incomplete = false;
+        let last_ts = self.byte_timestamps.last().copied();
         self.buffer.clear();
+        self.byte_timestamps.clear();
         if keep_discarding && self.discarded_tail_bytes <= MAX_DISCARDED_CONTROL_TAIL_BYTES {
             if keep_split_st {
                 self.buffer.push(ESC);
+                if let Some(ts) = last_ts {
+                    self.byte_timestamps.push(ts);
+                }
             }
         } else {
             self.discard_until = None;
@@ -450,9 +547,10 @@ impl RawInputByteFramer {
         }
         self.held_incomplete = false;
         self.buffer.clear();
+        self.byte_timestamps.clear();
     }
 
-    fn drain_available_chunks(&mut self) -> Vec<Vec<u8>> {
+    fn drain_available_chunks(&mut self) -> Vec<(Vec<u8>, Option<std::time::Instant>)> {
         let mut chunks = Vec::new();
 
         loop {
@@ -462,6 +560,7 @@ impl RawInputByteFramer {
                     break;
                 }
                 if discard_complete_orphaned_sgr_mouse_tail(&mut self.buffer) {
+                    self.sync_timestamps_front();
                     self.lone_escape_recently_flushed = false;
                     continue;
                 }
@@ -470,8 +569,12 @@ impl RawInputByteFramer {
 
             if let Some(family) = self.discard_until {
                 if family == ControlStringFamily::HostReplyCsi {
-                    if discard_host_reply_csi_tail(&mut self.buffer, &mut self.discarded_tail_bytes)
-                    {
+                    let done = discard_host_reply_csi_tail(
+                        &mut self.buffer,
+                        &mut self.discarded_tail_bytes,
+                    );
+                    self.sync_timestamps_front();
+                    if done {
                         self.discard_until = None;
                         self.discarded_tail_bytes = 0;
                         continue;
@@ -479,10 +582,12 @@ impl RawInputByteFramer {
                     break;
                 }
                 if family == ControlStringFamily::OrphanedSgrMouseTail {
-                    if discard_orphaned_sgr_mouse_tail(
+                    let done = discard_orphaned_sgr_mouse_tail(
                         &mut self.buffer,
                         &mut self.discarded_tail_bytes,
-                    ) {
+                    );
+                    self.sync_timestamps_front();
+                    if done {
                         self.discard_until = None;
                         self.discarded_tail_bytes = 0;
                         continue;
@@ -496,13 +601,15 @@ impl RawInputByteFramer {
                     break;
                 };
                 self.buffer.drain(..terminator_len);
+                self.sync_timestamps_front();
                 self.discard_until = None;
                 self.discarded_tail_bytes = 0;
                 continue;
             }
 
             if self.split_coalesced_escape && self.buffer.starts_with(b"\x1b\x1b") {
-                chunks.push(vec![ESC]);
+                let ts = self.take_front_timestamp(1);
+                chunks.push((vec![ESC], ts));
                 self.buffer.drain(..1);
                 continue;
             }
@@ -512,7 +619,8 @@ impl RawInputByteFramer {
                 self.host_color_replies_awaited =
                     self.host_color_replies_awaited.saturating_sub(replies);
                 self.held_pending_host_reply_esc = false;
-                chunks.extend(paste_chunks);
+                let ts = self.take_front_timestamp(consumed);
+                chunks.extend(paste_chunks.into_iter().map(|c| (c, ts)));
                 self.buffer.drain(..consumed);
                 continue;
             }
@@ -541,7 +649,8 @@ impl RawInputByteFramer {
                 }
             }
             self.held_pending_host_reply_esc = false;
-            chunks.push(self.buffer[..consumed].to_vec());
+            let ts = self.take_front_timestamp(consumed);
+            chunks.push((self.buffer[..consumed].to_vec(), ts));
             self.buffer.drain(..consumed);
         }
 

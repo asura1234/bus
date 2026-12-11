@@ -9,7 +9,7 @@ fn coalesce_preserves_oldest_read_timestamp_and_worst_stages() {
         handle_us: 500,
         compose_us: 2_000,
         present_us: 300,
-        output_wait_us: 0,
+        deferred_by_output_busy: false,
         present_queued_at: base + Duration::from_millis(15),
     };
     let newer = InputTrace {
@@ -18,7 +18,7 @@ fn coalesce_preserves_oldest_read_timestamp_and_worst_stages() {
         handle_us: 1_500,
         compose_us: 1_000,
         present_us: 700,
-        output_wait_us: 0,
+        deferred_by_output_busy: false,
         present_queued_at: base + Duration::from_millis(25),
     };
     let merged = InputTrace::coalesce(older, newer);
@@ -41,13 +41,14 @@ fn classifier_distinguishes_all_five_causes_deterministically() {
             compose_ms: 18.0,
             present_ms: 1.5,
             output_ms: 5.0,
+            deferred_by_output_busy: false,
             last_slow_ui_ms: Some(510.0),
             watchdog_lag_ms: 4.0,
         }),
         SlowInputCause::UiLoopBlocked
     );
 
-    // 2. render_bound: compose + present dominates.
+    // 2. render_bound: compose + present dominates while writer was idle (e.g. snapshot wait).
     assert_eq!(
         classify_slow_input(&SlowInputStages {
             e2e_ms: 120.0,
@@ -56,10 +57,27 @@ fn classifier_distinguishes_all_five_causes_deterministically() {
             compose_ms: 95.0,
             present_ms: 14.0,
             output_ms: 5.0,
+            deferred_by_output_busy: false,
             last_slow_ui_ms: None,
             watchdog_lag_ms: 2.0,
         }),
         SlowInputCause::RenderBound
+    );
+
+    // 2b. terminal_output_bound: compose waited specifically because host-output was busy.
+    assert_eq!(
+        classify_slow_input(&SlowInputStages {
+            e2e_ms: 150.0,
+            queue_ms: 5.0,
+            handle_ms: 1.0,
+            compose_ms: 140.0,
+            present_ms: 1.0,
+            output_ms: 3.0,
+            deferred_by_output_busy: true,
+            last_slow_ui_ms: None,
+            watchdog_lag_ms: 2.0,
+        }),
+        SlowInputCause::TerminalOutputBound
     );
 
     // 3. terminal_output_bound: stdout flush/write dominates.
@@ -71,6 +89,7 @@ fn classifier_distinguishes_all_five_causes_deterministically() {
             compose_ms: 4.0,
             present_ms: 1.0,
             output_ms: 81.0,
+            deferred_by_output_busy: false,
             last_slow_ui_ms: None,
             watchdog_lag_ms: 3.0,
         }),
@@ -86,6 +105,7 @@ fn classifier_distinguishes_all_five_causes_deterministically() {
             compose_ms: 40.0,
             present_ms: 10.0,
             output_ms: 30.0,
+            deferred_by_output_busy: false,
             last_slow_ui_ms: None,
             watchdog_lag_ms: 85.0,
         }),
@@ -101,6 +121,7 @@ fn classifier_distinguishes_all_five_causes_deterministically() {
             compose_ms: 4.0,
             present_ms: 1.0,
             output_ms: 3.0,
+            deferred_by_output_busy: false,
             last_slow_ui_ms: None,
             watchdog_lag_ms: 1.0,
         }),
