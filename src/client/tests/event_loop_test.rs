@@ -68,6 +68,7 @@ fn driver(cols: u16) -> (ClientLoopDriver, Arc<Mutex<Vec<ClientMessage>>>) {
             will_query_host_cell_size: false,
             connection_id: 0,
             resize_settle_deadline: None,
+            pending_input_trace: None,
         },
         sent,
     )
@@ -227,4 +228,111 @@ fn a_disconnect_from_the_replacement_is_not_mistaken_for_the_old_reader() {
         !driver.write_stream.is_connected(),
         "a disconnect from the active replacement must close its connection"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn focus_in_does_not_record_keystroke_and_deferred_key_records_once_on_next_paint() {
+    use std::sync::{Condvar, Mutex};
+
+    struct BlockingWriter(
+        Arc<(Mutex<bool>, Condvar)>,
+        Option<std::sync::mpsc::Sender<()>>,
+    );
+    impl io::Write for BlockingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if let Some(tx) = self.1.take() {
+                let _ = tx.send(());
+            }
+            let mut open = self.0 .0.lock().unwrap();
+            while !*open {
+                open = self.0 .1.wait(open).unwrap();
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let (mut driver, _) = driver(80);
+    driver.state.redraw_on_focus_gained = true;
+    driver.state.output =
+        crate::client::host_terminal::output::TerminalOutput::with_writer(io::sink()).unwrap();
+    let _route = driver.state.output.route();
+    let mut timer = timer::ClientLoopTimer::new();
+
+    // Drain any prior global samples.
+    let _ = crate::client::perf::input_trace::INPUT_E2E.take();
+    let _ = crate::client::perf::input_trace::INPUT_QUEUE.take();
+
+    // Focus-in (CSI I) must emit zero keystroke samples.
+    driver
+        .handle_event(
+            ClientLoopEvent::StdinInput {
+                data: b"\x1b[I".to_vec(),
+                read_at: Instant::now(),
+            },
+            Instant::now(),
+            &mut timer,
+        )
+        .unwrap();
+    driver.state.output.wait_idle();
+    assert!(crate::client::perf::input_trace::INPUT_QUEUE
+        .take()
+        .is_none());
+    assert!(crate::client::perf::input_trace::INPUT_E2E.take().is_none());
+
+    // Now block host output so composition defers when typing 'x'.
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    driver.state.output = crate::client::host_terminal::output::TerminalOutput::with_writer(
+        BlockingWriter(gate.clone(), Some(entered_tx)),
+    )
+    .unwrap();
+    let _route2 = driver.state.output.route();
+    // Kick off a blocking frame so output::busy() is true.
+    let seed = driver
+        .state
+        .shell
+        .as_mut()
+        .unwrap()
+        .compose(80, 40)
+        .unwrap();
+    driver.state.present_frame(seed);
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Type 'x' while output is busy: compose defers, trace retained.
+    driver
+        .handle_event(
+            ClientLoopEvent::StdinInput {
+                data: b"x".to_vec(),
+                read_at: Instant::now() - Duration::from_millis(20),
+            },
+            Instant::now(),
+            &mut timer,
+        )
+        .unwrap();
+    assert!(driver.pending_input_trace.is_some());
+
+    // Release output; next tick paints deferred frame and emits exactly 1 e2e sample.
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+    driver.state.output.wait_idle();
+    driver
+        .handle_event(ClientLoopEvent::Timer, Instant::now(), &mut timer)
+        .unwrap();
+    driver.state.output.wait_idle();
+    assert!(driver.pending_input_trace.is_none());
+    let e2e = crate::client::perf::input_trace::INPUT_E2E
+        .take()
+        .expect("deferred keystroke emitted e2e sample");
+    assert_eq!(e2e.count, 1);
+
+    // Subsequent unrelated repaint must emit zero additional e2e samples.
+    driver
+        .handle_event(ClientLoopEvent::Timer, Instant::now(), &mut timer)
+        .unwrap();
+    driver.state.output.wait_idle();
+    assert!(crate::client::perf::input_trace::INPUT_E2E.take().is_none());
 }

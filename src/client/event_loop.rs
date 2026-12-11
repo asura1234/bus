@@ -29,7 +29,7 @@ use {
             bootstrap as endpoint, handshake, requests as endpoint_commands,
             start_endpoint_transport, write_to_server,
         },
-        effects::{client_shell_resize_message, finish_client_shell_input},
+        effects::{client_shell_resize_message, finish_client_shell_input_traced},
         errors::ClientError,
         events::ClientLoopEvent,
         host_terminal::{
@@ -167,6 +167,8 @@ struct ClientLoopDriver {
     /// Identifies the reader whose events belong to the active connection.
     connection_id: u64,
     resize_settle_deadline: Option<std::time::Instant>,
+    /// Retained oldest keystroke trace when output backpressure deferred composition.
+    pending_input_trace: Option<perf::InputTrace>,
 }
 
 const RESIZE_SETTLE_DELAY: Duration = Duration::from_millis(220);
@@ -234,6 +236,7 @@ fn start_client_loop(
         will_query_host_cell_size: cell_size_query,
         connection_id: 0,
         resize_settle_deadline: None,
+        pending_input_trace: None,
     })
 }
 
@@ -367,22 +370,27 @@ impl ClientLoopDriver {
         self.state.check_output().map_err(ClientError::HostOutput)?;
         match event {
             #[cfg(unix)]
-            ClientLoopEvent::StdinInput(data) => {
+            ClientLoopEvent::StdinInput { data, read_at } => {
+                let events = crate::protocol::keys::host::parse_raw_input_bytes_sync(&data);
                 if self.state.shell.is_some() && self.will_query_host_cell_size {
-                    let events = crate::protocol::keys::host::parse_raw_input_bytes_sync(&data);
                     if let Some((width_px, height_px)) = reported_cell_size_from_events(&events) {
                         store_reported_cell_size(&self.reported_cell_size, width_px, height_px);
                     }
                 }
-                return self.apply_shell_input(|shell| shell.handle_input_bytes(&data));
+                let has_keystroke = events.iter().any(perf::is_keystroke_raw_event);
+                let timing = has_keystroke.then_some((read_at, now));
+                return self
+                    .apply_shell_input_traced(timing, |shell| shell.handle_raw_events(events));
             }
             #[cfg(unix)]
             ClientLoopEvent::PixelMouse(data, geometry) => {
                 return self.apply_shell_input(|shell| shell.handle_pixel_mouse(&data, geometry));
             }
             #[cfg(windows)]
-            ClientLoopEvent::StdinEvents(events) => {
-                return self.apply_shell_input(|shell| shell.handle_client_events(&events));
+            ClientLoopEvent::StdinEvents { events, read_at } => {
+                let timing = perf::has_keystroke_client_event(&events).then_some((read_at, now));
+                return self
+                    .apply_shell_input_traced(timing, |shell| shell.handle_client_events(&events));
             }
             ClientLoopEvent::TerminalUnavailable(err) => {
                 info!(err = %err, "client terminal unavailable; detaching");
@@ -449,17 +457,28 @@ impl ClientLoopDriver {
         &mut self,
         input: impl FnOnce(&mut shell::ClientShellState) -> shell::ClientShellInput,
     ) -> Result<bool, ClientError> {
+        self.apply_shell_input_traced(None, input)
+    }
+
+    fn apply_shell_input_traced(
+        &mut self,
+        stdin_timing: Option<(std::time::Instant, std::time::Instant)>,
+        input: impl FnOnce(&mut shell::ClientShellState) -> shell::ClientShellInput,
+    ) -> Result<bool, ClientError> {
         let Some(shell) = self.state.shell.as_mut() else {
             return Ok(false);
         };
         let (cols, rows) = self.state.reported_size;
         let previous_size = shell.surface_size(cols, rows);
+        let handle_started = stdin_timing.map(|(_, pickup)| pickup);
         let mut outcome = input(shell);
+        let input_done = stdin_timing.map(|_| std::time::Instant::now());
         if previous_size != shell.surface_size(cols, rows) {
             // Settings changes alter the pane geometry without a host resize.
             shell.invalidate_pane_surface();
             outcome.resize = true;
         }
+        let compose_started = outcome.repaint.then(std::time::Instant::now);
         let frame = outcome
             .repaint
             .then(|| {
@@ -468,10 +487,65 @@ impl ClientLoopDriver {
                 shell.compose(self.state.reported_size.0, self.state.reported_size.1)
             })
             .flatten();
-        finish_client_shell_input(
+        let compose_done = std::time::Instant::now();
+        let new_trace = match (stdin_timing, handle_started, input_done) {
+            (Some((read_at, pickup)), Some(handle_start), Some(done)) => {
+                let queue = pickup.saturating_duration_since(read_at);
+                let handle = done.saturating_duration_since(handle_start);
+                let compose = compose_done.saturating_duration_since(done);
+                perf::INPUT_QUEUE.record_quiet(queue);
+                perf::INPUT_HANDLE.record_quiet(handle);
+                (frame.is_some() || outcome.repaint).then(|| perf::InputTrace {
+                    read_at,
+                    queue_us: u64::try_from(queue.as_micros()).unwrap_or(u64::MAX),
+                    handle_us: u64::try_from(handle.as_micros()).unwrap_or(u64::MAX),
+                    compose_us: if frame.is_some() {
+                        u64::try_from(compose.as_micros()).unwrap_or(u64::MAX)
+                    } else {
+                        0
+                    },
+                    compose_done_at: compose_done,
+                    present_us: 0,
+                    present_queued_at: compose_done,
+                })
+            }
+            _ => None,
+        };
+        let input_trace = if frame.is_some() {
+            let mut merged = match (self.pending_input_trace.take(), new_trace) {
+                (Some(older), Some(newer)) => Some(perf::InputTrace::coalesce(older, newer)),
+                (Some(mut older), None) => {
+                    if let Some(started) = compose_started {
+                        let compose = compose_done.saturating_duration_since(started);
+                        older.compose_us = older
+                            .compose_us
+                            .max(u64::try_from(compose.as_micros()).unwrap_or(u64::MAX));
+                    }
+                    older.compose_done_at = compose_done;
+                    older.present_queued_at = compose_done;
+                    Some(older)
+                }
+                (None, newer) => newer,
+            };
+            if let Some(trace) = merged.as_mut() {
+                perf::INPUT_COMPOSE.record_quiet(Duration::from_micros(trace.compose_us));
+                trace.compose_done_at = compose_done;
+            }
+            merged
+        } else {
+            if let Some(newer) = new_trace {
+                self.pending_input_trace = Some(match self.pending_input_trace.take() {
+                    Some(older) => perf::InputTrace::coalesce(older, newer),
+                    None => newer,
+                });
+            }
+            None
+        };
+        finish_client_shell_input_traced(
             &mut self.state,
             outcome,
             frame,
+            input_trace,
             &mut self.write_stream,
             &mut self.endpoint_commands,
         )

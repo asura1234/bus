@@ -12,6 +12,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 #[cfg(unix)]
 use std::io::{self, Read};
@@ -118,6 +119,7 @@ fn unix_stdin_reader_loop(
                 return;
             }
             Ok(n) => {
+                let read_at = Instant::now();
                 let sgr_pixels = *pending_mode
                     .get_or_insert_with(|| host_sgr_pixels_active.load(Ordering::Acquire));
                 if sgr_pixels {
@@ -132,6 +134,7 @@ fn unix_stdin_reader_loop(
                 }
                 if !send_unix_input_chunks(
                     chunks,
+                    read_at,
                     &event_tx,
                     &mut pending_palette,
                     &host_palette_query_pending,
@@ -145,6 +148,7 @@ fn unix_stdin_reader_loop(
                 if !flush_unix_idle_input(
                     &mut framer,
                     &reader,
+                    read_at,
                     &event_tx,
                     &mut pending_palette,
                     &host_palette_query_pending,
@@ -180,6 +184,7 @@ fn report_terminal_unavailable(event_tx: &crate::utils::perf::queue::Sender<Clie
 fn flush_unix_idle_input(
     framer: &mut crate::protocol::keys::host::RawInputByteFramer,
     reader: &impl AsRawFd,
+    read_at: Instant,
     event_tx: &crate::utils::perf::queue::Sender<ClientLoopEvent>,
     pending_palette: &mut Vec<Vec<u8>>,
     host_palette_query_pending: &AtomicBool,
@@ -202,6 +207,7 @@ fn flush_unix_idle_input(
         }
         let chunks_sent = send_unix_input_chunks(
             chunks,
+            read_at,
             event_tx,
             pending_palette,
             host_palette_query_pending,
@@ -226,6 +232,7 @@ fn flush_unix_idle_input(
             }
             if !send_unix_input_chunks(
                 chunks,
+                read_at,
                 event_tx,
                 pending_palette,
                 host_palette_query_pending,
@@ -243,6 +250,7 @@ fn flush_unix_idle_input(
 #[cfg(unix)]
 fn send_unix_input_chunks(
     chunks: Vec<Vec<u8>>,
+    read_at: Instant,
     event_tx: &crate::utils::perf::queue::Sender<ClientLoopEvent>,
     pending_palette: &mut Vec<Vec<u8>>,
     host_palette_query_pending: &AtomicBool,
@@ -276,7 +284,7 @@ fn send_unix_input_chunks(
         {
             return false;
         }
-        let Some(event) = classify_unix_input(data, sgr_pixels, geometry) else {
+        let Some(event) = classify_unix_input(data, read_at, sgr_pixels, geometry) else {
             continue;
         };
         if event_tx.blocking_send(event).is_err() {
@@ -300,13 +308,14 @@ fn retain_geometry(
 #[cfg(unix)]
 fn classify_unix_input(
     data: Vec<u8>,
+    read_at: Instant,
     sgr_pixels: bool,
     geometry: Option<crate::protocol::keys::mouse::HostGeometry>,
 ) -> Option<ClientLoopEvent> {
     if sgr_pixels && crate::protocol::keys::mouse::parse_report(&data).is_some() {
         return geometry.map(|geometry| ClientLoopEvent::PixelMouse(data, geometry));
     }
-    Some(ClientLoopEvent::StdinInput(data))
+    Some(ClientLoopEvent::StdinInput { data, read_at })
 }
 
 #[cfg(unix)]
@@ -320,7 +329,10 @@ fn flush_unix_palette_input(
     }
     let data = std::mem::take(pending_palette).concat();
     let delivered = event_tx
-        .blocking_send(ClientLoopEvent::StdinInput(data))
+        .blocking_send(ClientLoopEvent::StdinInput {
+            data,
+            read_at: Instant::now(),
+        })
         .is_ok();
     delivered || host_palette_query_pending.load(Ordering::Acquire)
 }
@@ -369,7 +381,7 @@ fn windows_crossterm_reader_loop(
             Ok(false) => {
                 if framer.has_pending_input() {
                     tracing::debug!("windows input raw sequence timed out; flushing");
-                    if !send_windows_raw_events(framer.flush_timeout(), &event_tx) {
+                    if !send_windows_raw_events(framer.flush_timeout(), Instant::now(), &event_tx) {
                         return;
                     }
                 }
@@ -382,6 +394,7 @@ fn windows_crossterm_reader_loop(
             Ok(event) => event,
             Err(_) => break,
         };
+        let read_at = Instant::now();
 
         let raw_sequence_pending = framer.has_pending_input();
         if let Some(bytes) = windows_key_raw_bytes(&event, raw_sequence_pending) {
@@ -390,7 +403,7 @@ fn windows_crossterm_reader_loop(
                 pending_before = raw_sequence_pending,
                 "windows input routed through raw framer"
             );
-            if !send_windows_raw_events(framer.push(&bytes), &event_tx) {
+            if !send_windows_raw_events(framer.push(&bytes), read_at, &event_tx) {
                 return;
             }
             continue;
@@ -398,7 +411,7 @@ fn windows_crossterm_reader_loop(
 
         if raw_sequence_pending {
             tracing::debug!("windows input raw sequence interrupted by semantic event; flushing");
-            if !send_windows_raw_events(framer.flush_timeout(), &event_tx) {
+            if !send_windows_raw_events(framer.flush_timeout(), read_at, &event_tx) {
                 return;
             }
         }
@@ -411,7 +424,10 @@ fn windows_crossterm_reader_loop(
             continue;
         };
         if event_tx
-            .blocking_send(ClientLoopEvent::StdinEvents(vec![event]))
+            .blocking_send(ClientLoopEvent::StdinEvents {
+                events: vec![event],
+                read_at,
+            })
             .is_err()
         {
             return;
@@ -419,7 +435,7 @@ fn windows_crossterm_reader_loop(
     }
 
     if framer.has_pending_input() {
-        let _ = send_windows_raw_events(framer.flush_timeout(), &event_tx);
+        let _ = send_windows_raw_events(framer.flush_timeout(), Instant::now(), &event_tx);
     }
 }
 
@@ -503,6 +519,7 @@ fn windows_key_raw_bytes(
 #[cfg(windows)]
 fn send_windows_raw_events(
     events: Vec<crate::protocol::keys::host::RawInputEvent>,
+    read_at: Instant,
     event_tx: &crate::utils::perf::queue::Sender<ClientLoopEvent>,
 ) -> bool {
     let raw_event_count = events.len();
@@ -520,7 +537,7 @@ fn send_windows_raw_events(
         "windows raw-framed input events forwarded"
     );
     event_tx
-        .blocking_send(ClientLoopEvent::StdinEvents(events))
+        .blocking_send(ClientLoopEvent::StdinEvents { events, read_at })
         .is_ok()
 }
 
@@ -654,9 +671,16 @@ mod tests {
     #[test]
     fn stdin_input_event_carries_raw_bytes() {
         let data = vec![0x1b, b'[', b'A']; // Up arrow escape sequence
-        let event = ClientLoopEvent::StdinInput(data.clone());
+        let now = Instant::now();
+        let event = ClientLoopEvent::StdinInput {
+            data: data.clone(),
+            read_at: now,
+        };
         match event {
-            ClientLoopEvent::StdinInput(d) => assert_eq!(d, data),
+            ClientLoopEvent::StdinInput { data: d, read_at } => {
+                assert_eq!(d, data);
+                assert_eq!(read_at, now);
+            }
             _ => panic!("expected StdinInput event"),
         }
     }
@@ -665,14 +689,15 @@ mod tests {
     fn pixel_mouse_classification_is_narrow_and_uses_read_geometry() {
         let geometry = crate::protocol::keys::mouse::HostGeometry::new(80, 24, 800, 480).unwrap();
         let report = b"\x1b[<35;321;241M".to_vec();
+        let now = Instant::now();
         let Some(ClientLoopEvent::PixelMouse(data, captured)) =
-            classify_unix_input(report.clone(), true, Some(geometry))
+            classify_unix_input(report.clone(), now, true, Some(geometry))
         else {
             panic!("expected dedicated pixel mouse event");
         };
         assert_eq!(data, report);
         assert_eq!(captured, geometry);
-        assert!(classify_unix_input(report, true, None).is_none());
+        assert!(classify_unix_input(report, now, true, None).is_none());
 
         for raw in [
             b"key".as_slice(),
@@ -680,12 +705,13 @@ mod tests {
             b"\x1b_Gi=7;unrelated\x1b\\".as_slice(),
             b"\x1b[<35;2;3Mtail".as_slice(),
         ] {
-            let Some(ClientLoopEvent::StdinInput(data)) =
-                classify_unix_input(raw.to_vec(), true, Some(geometry))
+            let Some(ClientLoopEvent::StdinInput { data, read_at }) =
+                classify_unix_input(raw.to_vec(), now, true, Some(geometry))
             else {
                 panic!("unrelated input must remain raw");
             };
             assert_eq!(data, raw);
+            assert_eq!(read_at, now);
         }
     }
 
@@ -706,6 +732,7 @@ mod tests {
                 b"\x1b]4;0;rgb:1111/2222/3333\x1b\\".to_vec(),
                 b"\x1b]4;1;rgb:4444/5555/6666\x1b\\".to_vec(),
             ],
+            Instant::now(),
             &tx,
             &mut pending,
             &palette_query_pending,
@@ -722,7 +749,7 @@ mod tests {
             &mut pending,
             &palette_query_pending,
         ));
-        let ClientLoopEvent::StdinInput(data) = rx.try_recv().unwrap() else {
+        let ClientLoopEvent::StdinInput { data, .. } = rx.try_recv().unwrap() else {
             panic!("expected palette input batch");
         };
         assert_eq!(
@@ -743,6 +770,7 @@ mod tests {
 
         assert!(send_unix_input_chunks(
             vec![b"\x1b]4;255;rgb:eeee/eeee/eeee\x1b\\".to_vec()],
+            Instant::now(),
             &tx,
             &mut pending,
             &palette_query_pending,
@@ -768,6 +796,7 @@ mod tests {
                 b"\x1b]4;0;rgb:1111/2222/3333\x1b\\".to_vec(),
                 b"interleaved input".to_vec(),
             ],
+            Instant::now(),
             &tx,
             &mut pending,
             &palette_query_pending,
@@ -783,6 +812,7 @@ mod tests {
                 b"\x1b]4;255;rgb:eeee/eeee/eeee\x1b\\".to_vec(),
                 b"interleaved input".to_vec(),
             ],
+            Instant::now(),
             &tx,
             &mut pending,
             &palette_query_pending,

@@ -1,4 +1,6 @@
 //! The client's perf metrics; the recorder writes them to `perf/client.jsonl`.
+pub(in crate::client) mod input_trace;
+
 use super::events::ClientLoopEvent;
 use crate::messaging::model::BusState;
 use crate::protocol::wire::FrameData;
@@ -8,8 +10,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+pub(in crate::client) use input_trace::has_keystroke_client_event;
+pub(in crate::client) use input_trace::{
+    complete_input_trace, is_keystroke_raw_event, take_overlay_key_p95_ms, InputTrace,
+    INPUT_COMPOSE, INPUT_HANDLE, INPUT_QUEUE,
+};
+
 /// One UI loop iteration: handling an input, server message, resize or timer event.
-pub(super) static UI_LOOP: LoopWatch = LoopWatch::new("client.ui_loop");
+pub(in crate::client) static UI_LOOP: LoopWatch = LoopWatch::new("client.ui_loop");
 /// How late the UI timer (animations and autoscroll) fired past its deadline.
 pub(super) static TIMER_LAG: Timer = Timer::new("client.timer_lag");
 /// Events already queued behind the one being handled.
@@ -18,15 +27,17 @@ pub(super) static EVENT_QUEUE: Gauge = Gauge::new("client.event_queue");
 pub(super) static COMPOSE: Timer = Timer::new("client.compose");
 /// Encoding a frame and writing it to the host terminal.
 pub(super) static PRESENT: Timer = Timer::new("client.present");
+/// Applying a coordinator snapshot inside `BusUi::receive_snapshot`.
+pub(in crate::client) static RECEIVE_SNAPSHOT: Timer = Timer::new("client.receive_snapshot");
 
 pub(super) fn event_stage(event: &ClientLoopEvent) -> &'static str {
     match event {
         #[cfg(unix)]
-        ClientLoopEvent::StdinInput(_) => "stdin_input",
+        ClientLoopEvent::StdinInput { .. } => "stdin_input",
         #[cfg(unix)]
         ClientLoopEvent::PixelMouse(..) => "pixel_mouse",
         #[cfg(windows)]
-        ClientLoopEvent::StdinEvents(_) => "stdin_events",
+        ClientLoopEvent::StdinEvents { .. } => "stdin_events",
         ClientLoopEvent::Resize(..) => "resize",
         ClientLoopEvent::TerminalUnavailable(_) => "terminal_unavailable",
         ClientLoopEvent::ServerMessage { .. } => "server_message",
@@ -75,9 +86,10 @@ impl OverlayMeter {
 
     pub(super) fn set_on(&self, on: bool, now: Instant, state: Option<&BusState>) {
         self.frames.store(0, Ordering::Relaxed);
+        let _ = take_overlay_key_p95_ms();
         if let Ok(mut shown) = self.shown.lock() {
             shown.since = Some(now);
-            shown.label = overlay_label(crate::utils::perf::context(), None, state);
+            shown.label = overlay_label_with_key(crate::utils::perf::context(), None, None, state);
         }
         self.on.store(on, Ordering::Relaxed);
     }
@@ -114,7 +126,8 @@ impl OverlayMeter {
         }
         let frames = self.frames.swap(0, Ordering::Relaxed);
         let fps = frames as f64 / elapsed.as_secs_f64();
-        shown.label = overlay_label(context, Some(fps), state);
+        let key_p95 = take_overlay_key_p95_ms();
+        shown.label = overlay_label_with_key(context, Some(fps), key_p95, state);
         shown.since = Some(now);
         true
     }
@@ -184,6 +197,15 @@ impl OverlayMeter {
 pub(super) fn overlay_label(
     context: Option<ContextSample>,
     fps: Option<f64>,
+    state: Option<&BusState>,
+) -> String {
+    overlay_label_with_key(context, fps, None, state)
+}
+
+pub(super) fn overlay_label_with_key(
+    context: Option<ContextSample>,
+    fps: Option<f64>,
+    key_p95_ms: Option<f64>,
     _state: Option<&BusState>,
 ) -> String {
     let cpu = context
@@ -192,8 +214,12 @@ pub(super) fn overlay_label(
     let mem = context
         .map(|context| context.rss_mb)
         .filter(|mem| mem.is_finite());
+    let key = key_p95_ms
+        .filter(|ms| ms.is_finite() && *ms >= 0.0)
+        .map(|ms| format!("KEY p95 {:.0}ms ", ms.round()))
+        .unwrap_or_default();
     format!(
-        " CPU {} MEM {} FPS {} ",
+        " {key}CPU {} MEM {} FPS {} ",
         cpu.map_or("n/a".into(), |cpu| format!("{}%", Field(Some(cpu)))),
         mem.map_or("n/a".into(), |mem| format!("{mem:.0}MB")),
         fps.map_or("n/a".into(), |fps| format!("{fps:.0}")),
@@ -201,7 +227,7 @@ pub(super) fn overlay_label(
 }
 
 #[cfg(test)]
-#[path = "tests/perf_test.rs"]
+#[path = "../tests/perf_test.rs"]
 mod tests;
 
 /// Stable message tags for perf JSONL; no payload inspection is needed.

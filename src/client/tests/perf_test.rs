@@ -50,6 +50,10 @@ fn overlay_label_shows_only_cpu_memory_and_fps() {
         overlay_label(None, None, Some(&BusState::default())),
         " CPU n/a MEM n/a FPS n/a "
     );
+    assert_eq!(
+        overlay_label_with_key(Some(sample), Some(29.6), Some(14.4), None),
+        " KEY p95 14ms CPU 12.3% MEM 92MB FPS 30 "
+    );
 }
 
 #[test]

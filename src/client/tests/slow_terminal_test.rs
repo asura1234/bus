@@ -43,7 +43,10 @@ fn paused_terminal_keeps_processing_events() {
             driver.state.present_frame(frame("X"));
             driver
                 .handle_event(
-                    ClientLoopEvent::StdinInput(b"key".to_vec()),
+                    ClientLoopEvent::StdinInput {
+                        data: b"key".to_vec(),
+                        read_at: Instant::now(),
+                    },
                     Instant::now(),
                     &mut timer,
                 )
