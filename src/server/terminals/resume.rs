@@ -11,8 +11,6 @@ use crate::utils::ids::{PaneId, TerminalId};
 use tokio::sync::oneshot;
 
 mod argv;
-#[cfg(test)]
-use argv::shell_quote;
 use argv::{
     derived_pending_agent_resume_pane_infos, env_value, managed_resume_label,
     queue_resumed_agent_launch, resume_argv, resume_launch_inputs, shell_command_from_argv,
@@ -133,10 +131,10 @@ pub(in crate::server) struct PreparingResume {
 }
 
 struct PreparedResume {
-    pub(super) session: Option<PersistedAgentSession>,
-    pub(super) discard_session: Option<String>,
-    pub(super) claude_evidence_stamp: Option<std::time::SystemTime>,
-    pub(super) inputs: ResumeInputs,
+    session: Option<PersistedAgentSession>,
+    discard_session: Option<String>,
+    claude_evidence_stamp: Option<std::time::SystemTime>,
+    inputs: ResumeInputs,
     gateway: Result<Option<String>, String>,
 }
 
