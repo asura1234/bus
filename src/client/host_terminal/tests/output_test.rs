@@ -569,3 +569,86 @@ fn output_worker_panic_is_reported_to_the_ui_loop() {
     assert!(output.frame(frame("B", 4), false, false).is_err());
     assert!(output.finish().is_err());
 }
+
+#[test]
+fn coalesced_frames_keep_oldest_input_read_timestamp() {
+    let (mut output, state, entered) = slow(false);
+    output.frame(frame("A", 4), false, false).unwrap();
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let older_read = std::time::Instant::now() - Duration::from_millis(80);
+    let newer_read = std::time::Instant::now() - Duration::from_millis(10);
+    let older = crate::client::perf::InputTrace {
+        read_at: older_read,
+        queue_us: 10_000,
+        handle_us: 500,
+        compose_us: 1_000,
+        compose_done_at: older_read + Duration::from_millis(12),
+        present_us: 200,
+        present_queued_at: older_read + Duration::from_millis(12),
+    };
+    let newer = crate::client::perf::InputTrace {
+        read_at: newer_read,
+        queue_us: 1_000,
+        handle_us: 400,
+        compose_us: 1_200,
+        compose_done_at: newer_read + Duration::from_millis(3),
+        present_us: 300,
+        present_queued_at: newer_read + Duration::from_millis(3),
+    };
+    // Drain prior e2e samples so we isolate this test's measurement.
+    let _ = crate::client::perf::input_trace::INPUT_E2E.take();
+
+    output
+        .frame_with_input_trace(frame("B", 4), false, false, Some(older))
+        .unwrap();
+    output
+        .frame_with_input_trace(frame("C", 4), false, false, Some(newer))
+        .unwrap();
+    // Follow with a non-input repaint that coalesces on top: must still retain older_read.
+    output.frame(frame("D", 4), false, false).unwrap();
+
+    release(&state);
+    output.wait_idle();
+    output.finish().unwrap();
+
+    let window = crate::client::perf::input_trace::INPUT_E2E
+        .take()
+        .expect("coalesced input frame recorded e2e latency");
+    assert_eq!(window.count, 1);
+    assert!(
+        window.max_us >= 75_000,
+        "coalesced frame must preserve oldest read_at (>=75ms), got {}us",
+        window.max_us
+    );
+}
+
+#[test]
+fn ui_thread_delay_before_mailbox_admission_is_charged_to_present_not_output() {
+    let mut output = TerminalOutput::with_writer(io::sink()).unwrap();
+    let _ = crate::client::perf::input_trace::INPUT_PRESENT.take();
+    let _ = crate::client::perf::input_trace::INPUT_OUTPUT.take();
+    let now = std::time::Instant::now();
+    let trace = crate::client::perf::InputTrace {
+        read_at: now - Duration::from_millis(35),
+        queue_us: 1_000,
+        handle_us: 500,
+        compose_us: 1_000,
+        compose_done_at: now - Duration::from_millis(30),
+        present_us: 0,
+        present_queued_at: now - Duration::from_millis(30),
+    };
+    output
+        .frame_with_input_trace(frame("P", 4), false, false, Some(trace))
+        .unwrap();
+    output.wait_idle();
+    output.finish().unwrap();
+    let present = crate::client::perf::input_trace::INPUT_PRESENT
+        .take()
+        .expect("present sample");
+    let out = crate::client::perf::input_trace::INPUT_OUTPUT
+        .take()
+        .expect("output sample");
+    assert!(present.max_us >= 25_000, "present={present:?}");
+    assert!(out.max_us < 25_000, "output={out:?}");
+}

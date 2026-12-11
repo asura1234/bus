@@ -23,6 +23,7 @@ pub(super) struct Frame {
     pub(super) sequence: u64,
     pub(super) epoch: u64,
     pub(super) patch: Option<Patch>,
+    pub(super) input_trace: Option<crate::client::perf::InputTrace>,
 }
 
 pub(super) struct Patch {
@@ -180,6 +181,11 @@ impl Handle {
                 "host output closed",
             ));
         }
+        if let Command::Frame(frame) = &mut command {
+            if let Some(trace) = frame.input_trace.as_mut() {
+                trace.mark_admitted(Instant::now());
+            }
+        }
         // A graphics transaction is already encoded by the compositor. Retain
         // it, and never coalesce text across a terminal-effect barrier.
         let replace = matches!((&command, state.pending.back()),
@@ -193,6 +199,13 @@ impl Handle {
             {
                 new.repaint |= old.repaint;
                 new.invalidate |= old.invalidate;
+                new.input_trace = match (old.input_trace, new.input_trace) {
+                    (Some(older), Some(newer)) => {
+                        Some(crate::client::perf::InputTrace::coalesce(older, newer))
+                    }
+                    (Some(older), None) => Some(older),
+                    (None, newer) => newer,
+                };
             }
             if let Some(old) = &old {
                 state.bytes -= old.cost;
